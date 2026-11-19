@@ -673,6 +673,8 @@ check('cycle GET matches computeCycle', async () => {
   const before = await api('GET', `/pay/${e}/cycle?start=2026-09-01`, c.owner);
   eq(before.status, 400, 'before go-live');
   eq(before.body.message, 'This month is before VerifyPA Cycle joined the pay account. See Payroll History for older pay.', 'message');
+  const badStart = await api('GET', `/pay/${e}/cycle?start=nope`, c.owner);
+  eq([badStart.status, badStart.body.message], [400, 'Pick a month to view.'], 'invalid start');
   const denied = await api('GET', `/pay/${e}/cycle`, c.manager);
   eq(denied.status, 403, 'owner only');
 });
@@ -735,10 +737,13 @@ check('lines: bad input is refused', async () => {
     ['no reason', { reason: '' }], ['blank reason', { reason: '   ' }], ['long reason', { reason: 'x'.repeat(201) }],
     ['zero bonus', { amount: 0 }], ['negative bonus', { amount: -5 }], ['negative fine', { kind: 'fine', amount: -5 }],
     ['zero correction', { kind: 'correction', amount: 0 }], ['3 decimals', { amount: '1.234' }], ['too big', { amount: 10000001 }],
-    ['text amount', { amount: 'abc' }], ['bad kind', { kind: 'carry' }], ['not a cycle start', { cycle_start: pc().addDays(cyc.start, 1) }],
-  ]) {
+    ['text amount', { amount: 'abc' }], ['bad kind', { kind: 'carry' }], ]) {
     const r = await post(body);
     eq([what, r.status, r.body.message], [what, 400, LINE_INPUT], what);
+  }
+  for (const [what, body] of [['not a cycle start', { cycle_start: pc().addDays(cyc.start, 1) }], ['not a date', { cycle_start: 'soon' }]]) {
+    const r = await post(body);
+    eq([what, r.status, r.body.message], [what, 400, 'Pick a month to add this to.'], what);
   }
   const noacct = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA NoAcct' });
   await makeSalary(db, noacct, 4000);
@@ -764,6 +769,34 @@ check('writes to a locked cycle are refused with 409', async () => {
   eq([d.status, d.body.message], [409, LOCKED_MSG], 'delete');
   const still = await db.prepare('SELECT id FROM pay_lines WHERE id = ?').get(line.id);
   assert(still, 'line still there');
+});
+
+check('marks: a past day with no attendance can be set half or present', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const cyc = pc().cycleFor(todayStr(), 1);
+  const get = async () => (await api('GET', `/pay/${e}/cycle?start=2026-10-01`, c.owner)).body.data.result;
+  const base = await get();
+  const past = '2026-10-14'; // a Tuesday, October is open and past
+  eq((await api('PUT', `/pay/${e}/marks`, c.owner, { date: past, mark: 'half' })).status, 200, 'half');
+  const half = await get();
+  eq(half.days_off, base.days_off - 1, 'off day became a half day');
+  eq(half.days_cut, base.days_cut - 0.5, 'net cut -0.5');
+  const sunday = '2026-10-11';
+  assert(pc().isSunday(sunday), 'is a Sunday');
+  eq((await api('PUT', `/pay/${e}/marks`, c.owner, { date: sunday, mark: 'present' })).status, 200, 'present');
+  eq((await get()).days_off, half.days_off - 1, 'Sunday no longer off');
+  assert(cyc.start, 'cycle');
+});
+
+check('people list: one failing person does not fail the list', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  await db.prepare("UPDATE employee_salaries SET pay_account_from = '2000-01-01' WHERE user_id = ?").run(e); // walks back past the limit
+  const r = await api('GET', '/pay/people', c.owner);
+  eq(r.status, 200, 'list still answers');
+  const row = r.body.data.find((x) => x.user_id === e);
+  eq([row.due, row.error], [null, true], 'failed row');
 });
 
 check('people list: due only for people on the account', async () => {

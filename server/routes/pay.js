@@ -288,6 +288,8 @@ const LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next mon
 const BEFORE_ACCOUNT_MESSAGE = (name) => `This month is before ${name} joined the pay account. See Payroll History for older pay.`;
 const NOT_ON_ACCOUNT_MESSAGE = 'This person is not on the pay account yet.';
 const LINE_INPUT_MESSAGE = 'Type an amount and a reason.';
+const PICK_MONTH_VIEW_MESSAGE = 'Pick a month to view.';
+const PICK_MONTH_ADD_MESSAGE = 'Pick a month to add this to.';
 const MARK_INPUT_MESSAGE = 'Pick a day and a mark.';
 const LINE_GONE_MESSAGE = 'That line was already removed.';
 const LINE_KIND_MESSAGE = 'Only bonus, fine and correction lines can be removed.';
@@ -328,7 +330,7 @@ router.get('/people', authorize('owner'), async (req, res, next) => {
     const rows = await db.prepare(`
       SELECT u.id, u.name, u.role, s.salary_type, s.cycle_start_day, s.payday, s.pay_account_from
       FROM users u
-      JOIN employee_salaries s ON s.user_id = u.id
+      JOIN employee_salaries s ON s.id = (SELECT MIN(id) FROM employee_salaries WHERE user_id = u.id)
       WHERE u.is_active = 1 AND u.role NOT IN ('owner', 'customer')
       ORDER BY u.name, u.id
     `).all();
@@ -344,9 +346,16 @@ router.get('/people', authorize('owner'), async (req, res, next) => {
         salary_type: r.salary_type, cycle, payday: pc.paydayFor(cycle, numOrNull(r.payday), cycleDay),
       };
       if (r.pay_account_from) {
-        const result = await pa.computeCycle(db, Number(r.id), cycle.start);
-        item.due = result.due;
-        item.locked = !!result.locked;
+        try {
+          const result = await pa.computeCycle(db, Number(r.id), cycle.start);
+          item.due = result.due;
+          item.locked = !!result.locked;
+        } catch (e) {
+          console.error(`pay people: could not work out ${r.id}: ${e.message}`);
+          item.due = null;
+          item.locked = false;
+          item.error = true;
+        }
       }
       data.push(item);
     }
@@ -368,7 +377,7 @@ router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
     const today = todayStr();
     let date = today;
     if (req.query.start !== undefined && req.query.start !== '') {
-      if (!pc.isIsoDate(String(req.query.start))) throw httpError(400, MARK_INPUT_MESSAGE);
+      if (!pc.isIsoDate(String(req.query.start))) throw httpError(400, PICK_MONTH_VIEW_MESSAGE);
       date = String(req.query.start);
     }
     const cycle = pc.cycleFor(date, cycleDay);
@@ -428,7 +437,8 @@ router.post('/:userId/lines', authorize('owner'), async (req, res, next) => {
     const amount = parseLineAmount(b.amount);
     const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
     const okAmount = amount !== null && (b.kind === 'correction' ? amount !== 0 : amount > 0);
-    if (!LINE_KINDS.includes(b.kind) || !okAmount || !reason || reason.length > 200 || !pc.isIsoDate(b.cycle_start)) {
+    if (!pc.isIsoDate(b.cycle_start)) throw httpError(400, PICK_MONTH_ADD_MESSAGE);
+    if (!LINE_KINDS.includes(b.kind) || !okAmount || !reason || reason.length > 200) {
       throw httpError(400, LINE_INPUT_MESSAGE);
     }
     const db = await getDb();
@@ -437,7 +447,7 @@ router.post('/:userId/lines', authorize('owner'), async (req, res, next) => {
     const ownerId = req.user.id;
     const line = await withMoneyTx(async (tx) => {
       const { cycle } = await writableCycle(tx, userId, user.name, b.cycle_start);
-      if (cycle.start !== b.cycle_start) throw httpError(400, LINE_INPUT_MESSAGE);
+      if (cycle.start !== b.cycle_start) throw httpError(400, PICK_MONTH_ADD_MESSAGE);
       const signed = b.kind === 'fine' ? -amount : amount;
       const row = await tx.prepare(`
         INSERT INTO pay_lines (user_id, cycle_start, kind, amount, reason, created_by)
@@ -487,5 +497,5 @@ module.exports = router;
 module.exports.MESSAGES = {
   CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE,
   CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE, LOCKED_MESSAGE, BEFORE_ACCOUNT_MESSAGE, NOT_ON_ACCOUNT_MESSAGE,
-  LINE_INPUT_MESSAGE, LINE_GONE_MESSAGE, LINE_KIND_MESSAGE,
+  LINE_INPUT_MESSAGE, PICK_MONTH_VIEW_MESSAGE, PICK_MONTH_ADD_MESSAGE, LINE_GONE_MESSAGE, LINE_KIND_MESSAGE,
 };
