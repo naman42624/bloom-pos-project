@@ -8,7 +8,7 @@
 const express = require('express');
 const { getDb, withMoneyTx } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { todayStr } = require('../utils/time');
+const { todayStr, parseServerDate } = require('../utils/time');
 const pc = require('../utils/pay-cycle');
 
 const router = express.Router();
@@ -401,7 +401,7 @@ router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
     const s = user ? await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(userId) : null;
     if (!user || !s) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const data = await buildCycleView(db, user, s, req.query.start);
-    res.json({ success: true, data });
+    res.json({ success: true, data: { ...data, ...(await ownerCycleExtras(db, user, s, data)) } });
   } catch (err) { sendError(res, next, err); }
 });
 
@@ -557,7 +557,7 @@ router.delete('/lines/:id', authorize('owner'), async (req, res, next) => {
 // ─── Pay and Lock (Task 4) ───────────────────────────────────
 const { lockOpenRegister, moveSessionCash, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { payrollShopping } = require('../utils/staff-money');
-const { lockCarryForPayroll, applyCarryAtPayroll, SETTLE_MSG: KM_MSG } = require('../utils/rider-km-data');
+const { lockCarryForPayroll, applyCarryAtPayroll, payrollKm, SETTLE_MSG: KM_MSG } = require('../utils/rider-km-data');
 const staffManagement = require('./staff-management');
 
 const PM = staffManagement.PAYROLL_MESSAGES;
@@ -606,6 +606,44 @@ async function lockOwedAdvances(tx, userId) {
     WHERE user_id = ? AND status IN ('approved', 'repaid') AND COALESCE(repaid_amount, 0) < amount
     ORDER BY id FOR UPDATE
   `).all(userId);
+}
+
+// What the owner cycle screen needs beside the figures (Task 8), read only:
+//   lines                bonus, fine and correction lines (with ids, to remove);
+//   closed_on            shop day the cycle was locked, else null;
+//   earliest_open_start  the only month Pay and Lock accept (as /pay walks it);
+//   primary_location_id  the shop a Pay defaults to (as /pay picks it);
+//   shopping_total       open shopping money a Pay can take (rupees);
+//   km                   the rider km balance as Payroll calculate gives it, else null.
+async function ownerCycleExtras(db, user, s, view) {
+  const userId = Number(user.id);
+  const cycleDay = numOrNull(s.cycle_start_day) || 1;
+  const from = dateOrNull(s.pay_account_from);
+  const lineRows = await db.prepare(`
+    SELECT id, kind, amount, reason FROM pay_lines
+    WHERE user_id = ? AND cycle_start = CAST(? AS date) AND kind IN ('bonus', 'fine', 'correction')
+    ORDER BY created_at, id
+  `).all(userId, view.cycle.start);
+  const lines = lineRows.map((l) => ({ id: Number(l.id), kind: l.kind, amount: toPaise(l.amount) / 100, reason: l.reason || '' }));
+  const lockedRow = await db.prepare(`
+    SELECT to_char(locked_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS at FROM pay_cycles
+    WHERE user_id = ? AND cycle_start = CAST(? AS date) AND locked_at IS NOT NULL
+  `).get(userId, view.cycle.start);
+  const closedOn = lockedRow ? todayStr(parseServerDate(lockedRow.at)) : null;
+  const current = pc.cycleFor(todayStr(), cycleDay).start;
+  let earliest = pc.cycleFor(from, cycleDay).start;
+  while (earliest < current && await isLockedCycle(db, userId, earliest)) earliest = pc.nextCycleStart(earliest, cycleDay);
+  const ul = await db.prepare('SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1').get(userId);
+  const shopping = await payrollShopping(db, { userId });
+  const km = user.role === 'delivery_partner' ? await payrollKm(db, userId, user.name) : null;
+  return {
+    lines,
+    closed_on: closedOn,
+    earliest_open_start: earliest,
+    primary_location_id: ul ? Number(ul.location_id) : null,
+    shopping_total: shopping.totalPaise / 100,
+    km,
+  };
 }
 
 // ─── POST /api/pay/:userId/pay ───────────────────────────────

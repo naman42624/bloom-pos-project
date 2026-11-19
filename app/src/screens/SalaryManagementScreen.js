@@ -601,6 +601,16 @@ export default function SalaryManagementScreen() {
             <Ionicons name="cash-outline" size={18} color={viewTab === 'payroll' ? '#fff' : Colors.textSecondary} />
             <Text style={[styles.tabBtnText, viewTab === 'payroll' && styles.tabBtnTextActive]}>Payroll</Text>
           </TouchableOpacity>
+          {/* The pay account list is its own screen (PayAccountScreen). */}
+          <TouchableOpacity
+            style={styles.tabBtn}
+            onPress={() => navigation.navigate('PayAccount')}
+            accessibilityRole="button"
+            accessibilityLabel="Pay account"
+          >
+            <Ionicons name="calendar-outline" size={18} color={Colors.textSecondary} />
+            <Text style={styles.tabBtnText}>Pay account</Text>
+          </TouchableOpacity>
         </View>
       )}
 

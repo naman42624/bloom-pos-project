@@ -110,4 +110,124 @@ t('errorField reads body.field', () => {
   assert.strictEqual(h.errorField({ body: { field: 'zzz' } }), null);
   assert.strictEqual(h.errorText({ body: { message: 'A' }, message: 'B' }, 'C'), 'A');
 });
+// ─── Task 8: Pay account screen helpers ───
+t('sortPeople: on the account by payday then name; others by name', () => {
+  const r = h.sortPeople([
+    { user_id: 1, name: 'Zed', on_account: true, payday: '2026-12-05' },
+    { user_id: 2, name: 'Asha', on_account: true, payday: '2026-12-10' },
+    { user_id: 3, name: 'Bina', on_account: true, payday: '2026-12-05' },
+    { user_id: 4, name: 'Om', on_account: false, payday: '2026-12-01' },
+    { user_id: 5, name: 'Ali', on_account: false },
+  ]);
+  assert.deepStrictEqual(r.onAccount.map((p) => p.name), ['Bina', 'Zed', 'Asha']);
+  assert.deepStrictEqual(r.notOn.map((p) => p.name), ['Ali', 'Om']);
+  assert.deepStrictEqual(h.sortPeople(null), { onAccount: [], notOn: [] });
+});
+t('daysToShow: off, half, short and marked days only; all when asked', () => {
+  const days = [
+    { date: '2026-11-01', kind: 'present', marked: null, partial_candidate: false },
+    { date: '2026-11-02', kind: 'off', marked: null, partial_candidate: false },
+    { date: '2026-11-03', kind: 'half', marked: 'half', partial_candidate: false },
+    { date: '2026-11-04', kind: 'present', marked: null, partial_candidate: true },
+    { date: '2026-11-05', kind: 'present', marked: 'present', partial_candidate: false },
+    { date: '2026-11-06', kind: 'future', marked: null, partial_candidate: false },
+    { date: '2026-11-07', kind: 'outside', marked: null, partial_candidate: false },
+  ];
+  assert.deepStrictEqual(h.daysToShow(days, false).map((d) => d.date.slice(8)), ['02', '03', '04', '05']);
+  assert.strictEqual(h.daysToShow(days, true).length, 7);
+  assert.deepStrictEqual(h.daysToShow(null, false), []);
+});
+t('dayRowLabel uses the mark, then the kind, and flags short days', () => {
+  assert.strictEqual(h.dayRowLabel({ kind: 'off', marked: 'leave' }), 'Leave');
+  assert.strictEqual(h.dayRowLabel({ kind: 'off', marked: 'absent' }), 'Absent');
+  assert.strictEqual(h.dayRowLabel({ kind: 'off', marked: null }), 'Day off');
+  assert.strictEqual(h.dayRowLabel({ kind: 'present', marked: null, partial_candidate: true }), 'Present · came late or left early');
+  assert.strictEqual(h.dayRowLabel({ kind: 'half', marked: 'half', partial_candidate: true }), 'Half day');
+});
+t('dayName: weekday and day without a timezone shift', () => {
+  assert.strictEqual(h.dayName('2026-11-01'), 'Sun 1 Nov');
+  assert.strictEqual(h.dayName('2026-11-30'), 'Mon 30 Nov');
+  assert.strictEqual(h.dayName(''), '');
+});
+t('markName', () => {
+  assert.deepStrictEqual(['present', 'half', 'leave', 'absent'].map(h.markName), ['Present', 'Half day', 'Leave', 'Absent']);
+});
+t('payAmountDefault: due + km applied - shopping taken, in paise', () => {
+  assert.strictEqual(h.payAmountDefault({ due: 5000.1, shoppingTotal: 200.2, take: true, kmPaise: 4000, applyKm: true }), 483990);
+  assert.strictEqual(h.payAmountDefault({ due: 5000, shoppingTotal: 200, take: false, kmPaise: -4000, applyKm: false }), 500000);
+  assert.strictEqual(h.payAmountDefault({ due: 5000, kmPaise: -4000, applyKm: true }), 496000);
+});
+t('checkPayAmount: typed rupees up to the most, never only the km part', () => {
+  const base = { due: 5000, shoppingTotal: 0, take: false, kmPaise: 0, applyKm: false };
+  assert.deepStrictEqual(h.checkPayAmount('2000', base), { paise: 200000 });
+  assert.deepStrictEqual(h.checkPayAmount('5000.00', base), { paise: 500000 });
+  assert.strictEqual(h.checkPayAmount('5000.01', base).error, 'Pay up to ₹5,000. That is all that is due.');
+  assert.strictEqual(h.checkPayAmount('0', base).error, 'Type the amount you are paying, like 2000.');
+  assert.strictEqual(h.checkPayAmount('12.345', base).error, 'Type the amount you are paying, like 2000.');
+  assert.strictEqual(h.checkPayAmount('abc', base).error, 'Type the amount you are paying, like 2000.');
+  const km = { ...base, kmPaise: 30000, applyKm: true };
+  assert.strictEqual(h.checkPayAmount('300', km).error, 'Pay more than the km balance (₹300), or untick Apply km balance.');
+  assert.deepStrictEqual(h.checkPayAmount('5300', km), { paise: 530000 });
+});
+t('dueAfterPaise and canPayAndLock', () => {
+  const p = { due: 5000, shoppingTotal: 100, take: true, kmPaise: 0, applyKm: false };
+  assert.strictEqual(h.dueAfterPaise(490000, p), 0);
+  assert.strictEqual(h.dueAfterPaise(200000, p), 290000);
+  assert.strictEqual(h.canPayAndLock(490000, p, true), true);
+  assert.strictEqual(h.canPayAndLock(490000, p, false), false);
+  assert.strictEqual(h.canPayAndLock(200000, p, true), false);
+});
+t('buildPayBody', () => {
+  const b = h.buildPayBody({ cycleStart: '2026-10-01', paise: 490000, method: 'upi', due: 5000, locationId: 4, take: true, shoppingTotal: 100, applyKm: false, kmPaise: 0 });
+  assert.deepStrictEqual(b, { cycle_start: '2026-10-01', amount: '4900.00', method: 'upi', expected_due: '5000.00', location_id: 4, take_shopping: { expected_total: '100.00' } });
+  const k = h.buildPayBody({ cycleStart: '2026-10-01', paise: 100, method: 'cash', due: 0.5, locationId: 4, take: true, shoppingTotal: 0, applyKm: true, kmPaise: -250 });
+  assert.deepStrictEqual(k, { cycle_start: '2026-10-01', amount: '1.00', method: 'cash', expected_due: '0.50', location_id: 4, apply_km: { expected_paise: -250 } });
+});
+t('buildLineBody: bonus, fine, correction with a sign', () => {
+  assert.deepStrictEqual(h.buildLineBody({ kind: 'bonus', amountText: '500', reason: ' Diwali ', cycleStart: '2026-10-01' }),
+    { body: { cycle_start: '2026-10-01', kind: 'bonus', amount: '500.00', reason: 'Diwali' } });
+  assert.deepStrictEqual(h.buildLineBody({ kind: 'correction', amountText: '20.5', reason: 'x', minus: true, cycleStart: '2026-10-01' }).body.amount, '-20.50');
+  assert.deepStrictEqual(h.buildLineBody({ kind: 'fine', amountText: '50', reason: 'late', minus: true, cycleStart: '2026-10-01' }).body.amount, '50.00');
+  assert.strictEqual(h.buildLineBody({ kind: 'bonus', amountText: '0', reason: 'x', cycleStart: 'c' }).error, 'Type an amount, like 500.');
+  assert.strictEqual(h.buildLineBody({ kind: 'bonus', amountText: '5', reason: '  ', cycleStart: 'c' }).error, 'Type a reason, like Diwali bonus.');
+  assert.strictEqual(h.buildLineBody({ kind: 'bonus', amountText: '5', reason: 'x'.repeat(201), cycleStart: 'c' }).error, 'Keep the reason under 200 letters.');
+});
+t('lineText: kind and signed amount', () => {
+  assert.strictEqual(h.lineText({ kind: 'bonus', amount: 500 }), 'Bonus +₹500');
+  assert.strictEqual(h.lineText({ kind: 'fine', amount: -50 }), 'Fine −₹50');
+  assert.strictEqual(h.lineText({ kind: 'correction', amount: -20.5 }), 'Correction −₹20.5');
+});
+t('leavePayPaise rounds once: salary x days / 30', () => {
+  assert.strictEqual(h.leavePayPaise(5000, 13), 216667);
+  assert.strictEqual(h.leavePayPaise(6000, 0), 0);
+  assert.strictEqual(h.leavePayPaise(5000, 1.5), 25000);
+});
+t('leaveChoices copy', () => {
+  assert.deepStrictEqual(h.leaveChoices({ salary: 6000, unused_leave: 2 }).map((c) => [c.value, c.label]),
+    [['lapse', 'Lapse'], ['carry', 'Carry to next month'], ['pay', 'Pay ₹400']]);
+  assert.deepStrictEqual(h.leaveChoices({ salary: 6000, unused_leave: 0 }), []);
+});
+t('pickShop: primary, then active, then the only one', () => {
+  const locs = [{ id: 4, name: 'A' }, { id: 7, name: 'B' }];
+  assert.strictEqual(h.pickShop(locs, 7, 4), 7);
+  assert.strictEqual(h.pickShop(locs, 99, 4), 4);
+  assert.strictEqual(h.pickShop(locs, null, null), 4);
+  assert.strictEqual(h.pickShop([], 7, null), 7);
+  assert.strictEqual(h.pickShop([], null, null), null);
+});
+t('isRegisterClosed matches the server copy', () => {
+  assert.strictEqual(h.isRegisterClosed("Register isn't open — open it before taking a cash payment."), true);
+  assert.strictEqual(h.isRegisterClosed('Pick a shop for this payment.'), false);
+});
+t('payOrderNote: only the earliest open month takes pay', () => {
+  assert.strictEqual(h.payOrderNote({ cycle: { start: '2026-11-01' }, locked: false, earliest_open_start: '2026-10-01' }),
+    "Pay 1 Oct's month first, then lock it.");
+  assert.strictEqual(h.payOrderNote({ cycle: { start: '2026-10-01' }, locked: false, earliest_open_start: '2026-10-01' }), '');
+  assert.strictEqual(h.payOrderNote({ cycle: { start: '2026-09-01' }, locked: true, earliest_open_start: '2026-10-01' }), '');
+});
+t('serverWords: server copy, else the plain network message', () => {
+  assert.strictEqual(h.serverWords({ body: { message: 'Pick a shop for this payment.' }, message: 'x' }, 'f'), 'Pick a shop for this payment.');
+  assert.strictEqual(h.serverWords({ status: 0, raw_message: 'TypeError: Failed to fetch', message: 'No internet.' }, 'f'), 'No internet.');
+  assert.strictEqual(h.serverWords(null, 'f'), 'f');
+});
 console.log(`${n}/${n} passed`);

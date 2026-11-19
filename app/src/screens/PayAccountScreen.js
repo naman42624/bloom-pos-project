@@ -1,0 +1,838 @@
+/**
+ * PayAccountScreen — the owner's pay account (PR 4, Task 8).
+ *
+ *   No userId param: the list of people (on the account first, soonest
+ *   payday first; then "Not on pay account yet").
+ *   With userId: one person's pay month. Opens on the earliest month that is
+ *   not closed yet, because Pay and Lock only work there (the server refuses
+ *   a later month with "Pay {D Mon}'s month first, then lock it.").
+ *
+ * Common path: Pay account tab -> person -> Pay ₹X -> Pay and lock the month
+ * = 4 taps. Server messages are shown as they come. Money is compared in paise
+ * (utils/payAccount.js).
+ */
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  View, Text, StyleSheet, ScrollView, TouchableOpacity, RefreshControl, Modal, TextInput,
+  ActivityIndicator, KeyboardAvoidingView, Platform,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
+import { useAuth } from '../context/AuthContext';
+import api from '../services/api';
+import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../constants/theme';
+import { showAlert, showConfirm } from '../utils/alert';
+import useSubmitGuard from '../hooks/useSubmitGuard';
+import { bumpActivity } from '../hooks/useIdleLock';
+import OpenRegisterSheet from '../components/OpenRegisterSheet';
+import { takeFromPayLabel } from '../utils/staffMoney';
+import { payrollKmView } from '../utils/riderKm';
+import {
+  shortDay, cycleLabel, dueLine, nextMark, breakdownRows, sortPeople, daysToShow, dayRowLabel, dayName, markName,
+  payAmountDefault, checkPayAmount, canPayAndLock, buildPayBody, buildLineBody, lineText, leaveChoices,
+  pickShop, isRegisterClosed, payOrderNote, serverWords,
+} from '../utils/payAccount';
+
+const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const toPaise = (n) => Math.round((Number(n) || 0) * 100);
+const TONE_COLOR = { due: Colors.primaryDark, zero: Colors.secondaryDark, over: Colors.info };
+const METHODS = [
+  { value: 'cash', label: 'Cash', icon: 'cash-outline' },
+  { value: 'upi', label: 'UPI', icon: 'phone-portrait-outline' },
+  { value: 'bank', label: 'Bank', icon: 'business-outline' },
+];
+const LINE_TITLES = { bonus: 'Add bonus', fine: 'Add fine', correction: 'Add correction' };
+
+export default function PayAccountScreen({ route, navigation }) {
+  const userId = route.params && route.params.userId;
+  if (userId) return <PersonPay userId={userId} name={(route.params && route.params.name) || ''} />;
+  return <PeopleList navigation={navigation} />;
+}
+
+// ─── List of people ──────────────────────────────────────────
+function PeopleList({ navigation }) {
+  const [people, setPeople] = useState(null);
+  const [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setError('');
+      const res = await api.getPayPeople();
+      setPeople(sortPeople(res.data));
+    } catch (e) {
+      setError(serverWords(e, 'Could not load the pay account.'));
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  if (!people && !error) return <View style={styles.center}><ActivityIndicator size="large" color={Colors.primary} /></View>;
+
+  return (
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} colors={[Colors.primary]} />}
+    >
+      {!!error && <ErrorBox text={error} onRetry={load} />}
+      {people && (
+        <>
+          <Text style={styles.sectionTitle}>On pay account</Text>
+          {people.onAccount.length === 0 && (
+            <Text style={styles.hint}>Nobody yet. Open a monthly salary card, set “Use the pay account from”, and save.</Text>
+          )}
+          {people.onAccount.map((p) => {
+            const line = p.error ? { text: 'Could not work out pay. Tap to open.', tone: 'due' } : dueLine(p.due);
+            return (
+              <TouchableOpacity
+                key={p.user_id}
+                style={styles.personRow}
+                onPress={() => navigation.push('PayAccount', { userId: p.user_id, name: p.name })}
+                accessibilityRole="button"
+                accessibilityLabel={`${p.name}, ${line.text}`}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.personName}>{p.name}</Text>
+                  <Text style={styles.personMeta}>{cycleLabel(p.cycle)}{p.payday ? ` · payday ${shortDay(p.payday)}` : ''}</Text>
+                </View>
+                <Text style={[styles.personDue, { color: TONE_COLOR[line.tone] }]}>{line.text}</Text>
+                <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+              </TouchableOpacity>
+            );
+          })}
+          {people.notOn.length > 0 && (
+            <>
+              <Text style={[styles.sectionTitle, { marginTop: Spacing.lg }]}>Not on pay account yet</Text>
+              <Text style={styles.hint}>Set it on their salary card.</Text>
+              {people.notOn.map((p) => (
+                <View key={p.user_id} style={[styles.personRow, styles.personRowOff]}>
+                  <Text style={[styles.personName, { flex: 1 }]}>{p.name}</Text>
+                  <Text style={styles.personMeta}>{p.salary_type === 'monthly' ? 'Monthly' : 'Not monthly'}</Text>
+                </View>
+              ))}
+            </>
+          )}
+        </>
+      )}
+    </ScrollView>
+  );
+}
+
+// ─── One person's pay month ──────────────────────────────────
+function PersonPay({ userId, name }) {
+  const { activeLocation, locations } = useAuth();
+  const [view, setView] = useState(null);
+  const [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [showAll, setShowAll] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [markBusy, setMarkBusy] = useState(null);
+  const currentStart = useRef(null); // the cycle holding today: › stops there
+  const shownStart = useRef(null);
+
+  // Pay sheet
+  const [paySheet, setPaySheet] = useState(false);
+  const [amountText, setAmountText] = useState('');
+  const [amountError, setAmountError] = useState('');
+  const [method, setMethod] = useState('cash');
+  const [shopId, setShopId] = useState(null);
+  const [take, setTake] = useState(false);
+  const [applyKm, setApplyKm] = useState(false);
+  const [regSheet, setRegSheet] = useState(false);
+  const pendingPay = useRef(null);
+  // Lock sheet
+  const [lockSheet, setLockSheet] = useState(false);
+  // Add line sheet
+  const [lineKind, setLineKind] = useState(null);
+  const [lineAmount, setLineAmount] = useState('');
+  const [lineReason, setLineReason] = useState('');
+  const [lineMinus, setLineMinus] = useState(false);
+  const [lineError, setLineError] = useState('');
+
+  const guardPay = useSubmitGuard();
+  const guardLock = useSubmitGuard();
+  const guardLine = useSubmitGuard();
+  const guardMark = useSubmitGuard();
+
+  const load = useCallback(async (start, { jumpToOpen = false } = {}) => {
+    try {
+      setError('');
+      let d = (await api.getPayCycle(userId, start)).data;
+      if (!start) currentStart.current = d.cycle.start;
+      if (jumpToOpen && d.earliest_open_start && d.earliest_open_start < d.cycle.start) {
+        d = (await api.getPayCycle(userId, d.earliest_open_start)).data;
+      }
+      shownStart.current = d.cycle.start;
+      setView(d);
+    } catch (e) {
+      setError(serverWords(e, 'Could not load pay.'));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [userId]);
+  const reload = useCallback(() => load(shownStart.current || undefined), [load]);
+
+  useEffect(() => { load(undefined, { jumpToOpen: true }); }, [load]);
+  useEffect(() => {
+    if (!notice) return undefined;
+    const t = setTimeout(() => setNotice(''), 5000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  if (!view) {
+    return (
+      <View style={styles.center}>
+        {error ? <ErrorBox text={error} onRetry={() => load(undefined, { jumpToOpen: true })} /> : <ActivityIndicator size="large" color={Colors.primary} />}
+      </View>
+    );
+  }
+
+  const r = view.result || {};
+  const cycleStart = view.cycle.start;
+  const locked = !!view.locked;
+  const isEarliest = !locked && view.earliest_open_start === cycleStart;
+  const orderNote = payOrderNote(view);
+  const due = dueLine(r.due);
+  const dueP = toPaise(r.due);
+  const canPay = isEarliest && dueP > 0 && cycleStart <= (currentStart.current || cycleStart);
+  const canLock = isEarliest && !!view.can_lock;
+  const kmPaise = view.km ? Number(view.km.carried_paise) || 0 : 0;
+  const shopping = Number(view.shopping_total) || 0;
+  const payParams = { due: r.due, shoppingTotal: shopping, take, kmPaise, applyKm };
+  const km = payrollKmView(view.km, name, toPaise(r.due) - (take ? toPaise(shopping) : 0), applyKm);
+  const shopList = (locations || []).filter((l) => l && l.id != null);
+  const days = daysToShow(r.days, showAll);
+  const lines = view.lines || [];
+
+  // ── Moving between months ──
+  const goTo = (start) => { if (start) { setShowAll(false); load(start); } };
+  const canNext = !!view.next_start && !!currentStart.current && cycleStart < currentStart.current;
+
+  // ── Pay ──
+  const resetAmount = (opts) => setAmountText((payAmountDefault({ ...payParams, ...opts }) / 100).toFixed(2).replace(/\.00$/, ''));
+  const openPay = () => {
+    setTake(false);
+    setApplyKm(false);
+    setAmountError('');
+    setShopId(pickShop(shopList, view.primary_location_id, activeLocation && activeLocation.id));
+    resetAmount({ take: false, applyKm: false });
+    setPaySheet(true);
+  };
+  const toggleTake = () => { const v = !take; setTake(v); resetAmount({ take: v }); };
+  const toggleKm = () => { const v = !applyKm; setApplyKm(v); resetAmount({ applyKm: v }); };
+
+  const sendPay = async (body, andLock) => {
+    setBusy(true);
+    try {
+      await api.payNow(userId, body);
+      setPaySheet(false);
+      let msg = `Paid ${inr(body.amount)} to ${name}.`;
+      if (andLock) {
+        if (leaveChoices(r).length > 0) {
+          // Unused leave needs a choice before the month closes.
+          setNotice(msg);
+          await reload();
+          setLockSheet(true);
+          return;
+        }
+        try {
+          await api.lockPayCycle(userId, { cycle_start: body.cycle_start, leave_choice: 'lapse' });
+          msg = `Paid ${inr(body.amount)} to ${name}. ${cycleLabel(view.cycle)} is closed.`;
+        } catch (e) {
+          showAlert('Paid, but the month is still open', serverWords(e, 'Tap Lock month to close it.'));
+        }
+      }
+      setNotice(msg);
+      await reload();
+    } catch (e) {
+      const text = serverWords(e, 'Could not pay. Try again.');
+      if (body.method === 'cash' && isRegisterClosed(text)) {
+        // Open the register right here, then carry on with the same pay.
+        pendingPay.current = { body, andLock };
+        setPaySheet(false);
+        setRegSheet(true);
+        return;
+      }
+      showAlert('Not paid', text);
+      if (e && e.status === 409) { setPaySheet(false); await reload(); }
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submitPay = (andLock) => guardPay(async () => {
+    const chk = checkPayAmount(amountText, payParams);
+    if (chk.error) { setAmountError(chk.error); return; }
+    if (!shopId) { setAmountError('Pick a shop for this payment.'); return; }
+    setAmountError('');
+    await sendPay(buildPayBody({
+      cycleStart, paise: chk.paise, method, due: r.due, locationId: shopId, take, shoppingTotal: shopping, applyKm: applyKm && !!km && km.canApply, kmPaise,
+    }), andLock);
+  });
+  const typedPaise = checkPayAmount(amountText, payParams).paise;
+  const offerLock = typedPaise != null && canPayAndLock(typedPaise, payParams, canLock);
+
+  // ── Lock ──
+  const doLock = (choice) => guardLock(async () => {
+    setBusy(true);
+    try {
+      await api.lockPayCycle(userId, { cycle_start: cycleStart, leave_choice: choice });
+      setLockSheet(false);
+      setNotice(`${cycleLabel(view.cycle)} is closed.`);
+      await reload();
+    } catch (e) {
+      showAlert('Month not closed', serverWords(e, 'Could not close the month. Try again.'));
+      if (e && e.status === 409) { setLockSheet(false); await reload(); }
+    } finally {
+      setBusy(false);
+    }
+  });
+  const choices = leaveChoices(r);
+
+  // ── Days ──
+  const tapDay = (day) => {
+    const next = nextMark(day.marked || day.kind);
+    const run = guardMark(async () => {
+      setMarkBusy(day.date);
+      try {
+        await api.setPayMark(userId, day.date, next);
+        await reload();
+      } catch (e) {
+        showAlert('Day not changed', serverWords(e, 'Could not change the day. Try again.'));
+      } finally {
+        setMarkBusy(null);
+      }
+    });
+    if (next === 'absent') {
+      showConfirm('Mark absent?', `${dayName(day.date)} will be marked absent.`, run, { confirmLabel: 'Mark absent' });
+    } else {
+      run();
+    }
+  };
+
+  // ── Bonus, fine, correction ──
+  const openLine = (kind) => { setLineKind(kind); setLineAmount(''); setLineReason(''); setLineMinus(false); setLineError(''); };
+  const saveLine = guardLine(async () => {
+    const built = buildLineBody({ kind: lineKind, amountText: lineAmount, reason: lineReason, minus: lineMinus, cycleStart });
+    if (built.error) { setLineError(built.error); return; }
+    setBusy(true);
+    try {
+      await api.addPayLine(userId, built.body);
+      setLineKind(null);
+      await reload();
+    } catch (e) {
+      setLineError(serverWords(e, 'Could not save. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  });
+  const removeLine = (line) => {
+    showConfirm('Remove this line?', `${lineText(line)} — ${line.reason}`, guardLine(async () => {
+      try {
+        await api.removePayLine(line.id);
+        await reload();
+      } catch (e) {
+        showAlert('Not removed', serverWords(e, 'Could not remove it. Try again.'));
+        await reload();
+      }
+    }), { confirmLabel: 'Remove', destructive: true });
+  };
+
+  return (
+    <View style={{ flex: 1 }}>
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); reload(); }} colors={[Colors.primary]} />}
+      >
+        {/* Month picker */}
+        <View style={styles.monthRow}>
+          <TouchableOpacity
+            style={[styles.monthBtn, !view.prev_start && styles.disabled]}
+            disabled={!view.prev_start}
+            onPress={() => goTo(view.prev_start)}
+            accessibilityRole="button"
+            accessibilityLabel="Month before"
+            accessibilityState={{ disabled: !view.prev_start }}
+          >
+            <Ionicons name="chevron-back" size={26} color={Colors.text} />
+          </TouchableOpacity>
+          <View style={{ flex: 1, alignItems: 'center' }}>
+            <Text style={styles.monthLabel}>{cycleLabel(view.cycle)}</Text>
+            {!!view.payday && !locked && <Text style={styles.personMeta}>Payday {shortDay(view.payday)}</Text>}
+          </View>
+          <TouchableOpacity
+            style={[styles.monthBtn, !canNext && styles.disabled]}
+            disabled={!canNext}
+            onPress={() => goTo(view.next_start)}
+            accessibilityRole="button"
+            accessibilityLabel="Next month"
+            accessibilityState={{ disabled: !canNext }}
+          >
+            <Ionicons name="chevron-forward" size={26} color={Colors.text} />
+          </TouchableOpacity>
+        </View>
+
+        {!!error && <ErrorBox text={error} onRetry={reload} />}
+        {!!notice && (
+          <View style={styles.notice}>
+            <Ionicons name="checkmark-circle" size={22} color={Colors.secondaryDark} />
+            <Text style={styles.noticeText}>{notice}</Text>
+          </View>
+        )}
+
+        {/* Due */}
+        <View style={styles.dueCard}>
+          <Text style={styles.dueLabel}>Due</Text>
+          <Text style={[styles.dueText, { color: TONE_COLOR[due.tone] }]}>{due.text}</Text>
+          {locked && (
+            <>
+              <View style={styles.closedChip}>
+                <Ionicons name="lock-closed" size={16} color={Colors.textSecondary} />
+                <Text style={styles.closedText}>Closed on {shortDay(view.closed_on)}</Text>
+              </View>
+              <Text style={styles.hint}>This month's pay is closed. Add a correction on next month's pay instead.</Text>
+            </>
+          )}
+        </View>
+
+        {/* The one main action */}
+        {!!orderNote && (
+          <View style={styles.warnBox}>
+            <Text style={styles.warnText}>{orderNote}</Text>
+            <TouchableOpacity style={styles.secondaryBtn} onPress={() => goTo(view.earliest_open_start)} accessibilityRole="button">
+              <Text style={styles.secondaryBtnText}>Go to {shortDay(view.earliest_open_start)}</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+        {canPay && (
+          <TouchableOpacity style={styles.primaryBtn} onPress={openPay} accessibilityRole="button">
+            <Ionicons name="wallet" size={22} color={Colors.white} />
+            <Text style={styles.primaryBtnText}>Pay {inr(r.due)}</Text>
+          </TouchableOpacity>
+        )}
+        {canLock && (
+          <TouchableOpacity
+            style={canPay ? styles.secondaryBtn : styles.primaryBtn}
+            onPress={() => setLockSheet(true)}
+            accessibilityRole="button"
+          >
+            <Ionicons name="lock-closed-outline" size={20} color={canPay ? Colors.primary : Colors.white} />
+            <Text style={canPay ? styles.secondaryBtnText : styles.primaryBtnText}>Lock month</Text>
+          </TouchableOpacity>
+        )}
+
+        {/* How Due is worked out */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>How this is worked out</Text>
+          {breakdownRows(r).map((row) => (
+            <View key={row.label} style={[styles.bRow, row.sign === '=' && styles.bRowTotal]}>
+              <Text style={[styles.bLabel, row.sign === '=' && styles.bStrong]}>{row.label}</Text>
+              <Text style={[styles.bValue, row.sign === '=' && styles.bStrong]}>
+                {row.sign === '=' ? (toPaise(r.due) < 0 ? '−' : '') : row.sign === '-' ? '−' : '+'}{inr(row.amount)}
+              </Text>
+            </View>
+          ))}
+          {Number(r.days_cut) > 0 && <Text style={styles.hint}>{r.days_cut} day{Number(r.days_cut) === 1 ? '' : 's'} cut · paid leave {r.paid_leave_available || 0}</Text>}
+        </View>
+
+        {/* Days */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Days</Text>
+          {!locked && <Text style={styles.hint}>Tap a day to change it: Present → Half day → Leave → Absent.</Text>}
+          {days.length === 0 && <Text style={styles.hint}>No days off this month.</Text>}
+          {days.map((d) => {
+            const tappable = !locked && d.kind !== 'outside';
+            return (
+              <TouchableOpacity
+                key={d.date}
+                style={styles.dayRow}
+                disabled={!tappable || !!markBusy}
+                onPress={() => tapDay(d)}
+                accessibilityRole="button"
+                accessibilityLabel={`${dayName(d.date)}, ${dayRowLabel(d)}${tappable ? `. Tap for ${markName(nextMark(d.marked || d.kind))}` : ''}`}
+              >
+                <Text style={styles.dayDate}>{dayName(d.date)}</Text>
+                <Text style={[styles.dayKind, (d.kind === 'off' || d.kind === 'half') && { color: Colors.primaryDark }]}>{dayRowLabel(d)}</Text>
+                {markBusy === d.date
+                  ? <ActivityIndicator size="small" color={Colors.primary} />
+                  : tappable && <Ionicons name="swap-horizontal" size={20} color={Colors.textSecondary} />}
+              </TouchableOpacity>
+            );
+          })}
+          <TouchableOpacity style={styles.linkRow} onPress={() => setShowAll((v) => !v)} accessibilityRole="button">
+            <Text style={styles.linkText}>{showAll ? 'Show days off only' : 'Show all days'}</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Given */}
+        {(r.given || []).length > 0 && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Given this month</Text>
+            {r.given.map((g) => (
+              <View key={g.id} style={styles.listRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.listMain}>{g.label}</Text>
+                  <Text style={styles.personMeta}>{shortDay(g.date)}</Text>
+                </View>
+                <Text style={styles.listAmount}>{inr(g.amount)}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {/* Paid */}
+        {(r.paid || []).length > 0 && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Paid this month</Text>
+            {r.paid.map((p) => (
+              <View key={p.id} style={styles.listRow}>
+                <Text style={[styles.listMain, { flex: 1 }]}>{p.method ? p.method.toUpperCase() : 'Paid'}</Text>
+                <Text style={styles.listAmount}>{inr(p.amount)}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {/* Bonus, fine, corrections */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Bonus, fine and corrections</Text>
+          {lines.length === 0 && <Text style={styles.hint}>None this month.</Text>}
+          {lines.map((l) => (
+            <View key={l.id} style={styles.listRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.listMain}>{lineText(l)}</Text>
+                <Text style={styles.personMeta}>{l.reason}</Text>
+              </View>
+              {!locked && (
+                <TouchableOpacity style={styles.removeBtn} onPress={() => removeLine(l)} accessibilityRole="button" accessibilityLabel={`Remove ${lineText(l)}`}>
+                  <Ionicons name="trash-outline" size={20} color={Colors.danger} />
+                  <Text style={styles.removeText}>Remove</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ))}
+          {!locked && (
+            <View style={styles.addRow}>
+              {['bonus', 'fine', 'correction'].map((k) => (
+                <TouchableOpacity key={k} style={styles.addBtn} onPress={() => openLine(k)} accessibilityRole="button">
+                  <Ionicons name="add" size={18} color={Colors.primary} />
+                  <Text style={styles.addText}>{LINE_TITLES[k]}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
+        </View>
+      </ScrollView>
+
+      {/* ── Pay sheet ── */}
+      <Sheet visible={paySheet} onClose={() => !busy && setPaySheet(false)} title={`Pay ${name}`}>
+        <Text style={styles.fieldLabel}>Amount (₹)</Text>
+        <TextInput
+          style={[styles.input, !!amountError && styles.inputError]}
+          value={amountText}
+          onChangeText={(v) => { setAmountText(v); setAmountError(''); }}
+          keyboardType="decimal-pad"
+          accessibilityLabel="Amount"
+        />
+        {!!amountError && <Text style={styles.errorText}>{amountError}</Text>}
+        <Text style={styles.hint}>Due {inr(r.due)}. Type less to pay a part now.</Text>
+
+        <Text style={styles.fieldLabel}>Paid by</Text>
+        <View style={styles.chipRow}>
+          {METHODS.map((m) => (
+            <TouchableOpacity
+              key={m.value}
+              style={[styles.chip, method === m.value && styles.chipOn]}
+              onPress={() => setMethod(m.value)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: method === m.value }}
+            >
+              <Ionicons name={m.icon} size={18} color={method === m.value ? Colors.white : Colors.text} />
+              <Text style={[styles.chipText, method === m.value && styles.chipTextOn]}>{m.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        {shopList.length > 1 && (
+          <>
+            <Text style={styles.fieldLabel}>Shop</Text>
+            <View style={styles.chipRow}>
+              {shopList.map((l) => (
+                <TouchableOpacity
+                  key={l.id}
+                  style={[styles.chip, Number(shopId) === Number(l.id) && styles.chipOn]}
+                  onPress={() => setShopId(Number(l.id))}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: Number(shopId) === Number(l.id) }}
+                >
+                  <Text style={[styles.chipText, Number(shopId) === Number(l.id) && styles.chipTextOn]}>{l.name}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </>
+        )}
+
+        {shopping > 0 && (
+          <CheckRow checked={take} onPress={toggleTake} label={takeFromPayLabel(shopping)} />
+        )}
+        {km && km.carry !== 0 && (
+          <View>
+            <CheckRow
+              checked={applyKm && km.canApply}
+              disabled={!km.canApply}
+              onPress={toggleKm}
+              label={`Apply km balance (${km.balanceText})`}
+            />
+            {!!km.settleFirst && <Text style={styles.hint}>{km.settleFirst}</Text>}
+          </View>
+        )}
+
+        {offerLock ? (
+          <>
+            <BigButton label="Pay and lock the month" icon="lock-closed" busy={busy} onPress={submitPay(true)} />
+            <TouchableOpacity style={styles.secondaryBtn} disabled={busy} onPress={submitPay(false)} accessibilityRole="button">
+              <Text style={styles.secondaryBtnText}>Pay only, lock later</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <BigButton label={typedPaise ? `Pay ${inr(typedPaise / 100)}` : 'Pay'} icon="wallet" busy={busy} onPress={submitPay(false)} />
+        )}
+        <TouchableOpacity style={styles.cancelBtn} disabled={busy} onPress={() => setPaySheet(false)} accessibilityRole="button">
+          <Text style={styles.cancelText}>Cancel</Text>
+        </TouchableOpacity>
+      </Sheet>
+
+      {/* Cash with the register closed: open it here, then the same pay goes through. */}
+      <OpenRegisterSheet
+        visible={regSheet}
+        locationId={shopId}
+        actionLabel="pay"
+        onClose={() => { setRegSheet(false); setPaySheet(true); }}
+        onOpened={() => {
+          setRegSheet(false);
+          const p = pendingPay.current;
+          pendingPay.current = null;
+          if (p) guardPay(() => sendPay(p.body, p.andLock))();
+        }}
+      />
+
+      {/* ── Lock sheet ── */}
+      <Sheet visible={lockSheet} onClose={() => !busy && setLockSheet(false)} title={`Lock ${cycleLabel(view.cycle)}`}>
+        <Text style={styles.sheetText}>
+          {toPaise(r.due) === 0 && 'Everything is paid. Locking keeps this month as it is now.'}
+          {toPaise(r.due) > 0 && `${due.text}. It moves to next month's pay.`}
+          {toPaise(r.due) < 0 && `${due.text}.`}
+        </Text>
+        <Text style={styles.hint}>After locking, changes go as a correction on next month's pay.</Text>
+        {choices.length > 0 ? (
+          <>
+            <Text style={styles.fieldLabel}>Unused leave {r.unused_leave}:</Text>
+            {choices.map((c) => (
+              <BigButton key={c.value} label={c.label} busy={busy} onPress={doLock(c.value)} outline={c.value !== 'lapse'} />
+            ))}
+          </>
+        ) : (
+          <BigButton label="Lock month" icon="lock-closed" busy={busy} onPress={doLock('lapse')} />
+        )}
+        <TouchableOpacity style={styles.cancelBtn} disabled={busy} onPress={() => setLockSheet(false)} accessibilityRole="button">
+          <Text style={styles.cancelText}>Cancel</Text>
+        </TouchableOpacity>
+      </Sheet>
+
+      {/* ── Add bonus / fine / correction ── */}
+      <Sheet visible={!!lineKind} onClose={() => !busy && setLineKind(null)} title={LINE_TITLES[lineKind] || ''}>
+        {lineKind === 'correction' && (
+          <View style={styles.chipRow}>
+            {[[false, 'Add to pay'], [true, 'Take off pay']].map(([minus, label]) => (
+              <TouchableOpacity
+                key={label}
+                style={[styles.chip, lineMinus === minus && styles.chipOn]}
+                onPress={() => setLineMinus(minus)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: lineMinus === minus }}
+              >
+                <Text style={[styles.chipText, lineMinus === minus && styles.chipTextOn]}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
+        <Text style={styles.fieldLabel}>Amount (₹)</Text>
+        <TextInput style={styles.input} value={lineAmount} onChangeText={(v) => { setLineAmount(v); setLineError(''); }} keyboardType="decimal-pad" accessibilityLabel="Amount" />
+        <Text style={styles.fieldLabel}>Reason</Text>
+        <TextInput style={styles.input} value={lineReason} onChangeText={(v) => { setLineReason(v); setLineError(''); }} maxLength={200} accessibilityLabel="Reason" />
+        {!!lineError && <Text style={styles.errorText}>{lineError}</Text>}
+        <BigButton label="Save" icon="checkmark" busy={busy} onPress={saveLine} />
+        <TouchableOpacity style={styles.cancelBtn} disabled={busy} onPress={() => setLineKind(null)} accessibilityRole="button">
+          <Text style={styles.cancelText}>Cancel</Text>
+        </TouchableOpacity>
+      </Sheet>
+    </View>
+  );
+}
+
+// ─── Small pieces ────────────────────────────────────────────
+function Sheet({ visible, onClose, title, children }) {
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={styles.sheet} onTouchStart={bumpActivity}>
+          <ScrollView keyboardShouldPersistTaps="handled">
+            <Text style={styles.sheetTitle}>{title}</Text>
+            {children}
+          </ScrollView>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+function BigButton({ label, icon, busy, onPress, outline }) {
+  return (
+    <TouchableOpacity
+      style={[outline ? styles.secondaryBtn : styles.primaryBtn, busy && styles.disabled]}
+      disabled={busy}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: !!busy, busy: !!busy }}
+    >
+      {busy ? <ActivityIndicator color={outline ? Colors.primary : Colors.white} /> : (
+        <>
+          {!!icon && <Ionicons name={icon} size={20} color={outline ? Colors.primary : Colors.white} />}
+          <Text style={outline ? styles.secondaryBtnText : styles.primaryBtnText}>{label}</Text>
+        </>
+      )}
+    </TouchableOpacity>
+  );
+}
+
+function CheckRow({ checked, disabled, onPress, label }) {
+  return (
+    <TouchableOpacity
+      style={[styles.checkRow, disabled && styles.disabled]}
+      disabled={disabled}
+      onPress={onPress}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: !!checked, disabled: !!disabled }}
+    >
+      <Ionicons name={checked ? 'checkbox' : 'square-outline'} size={24} color={Colors.primary} />
+      <Text style={styles.checkText}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
+function ErrorBox({ text, onRetry }) {
+  return (
+    <View style={styles.errorBox}>
+      <Text style={styles.errorBoxText}>{text}</Text>
+      <TouchableOpacity style={styles.secondaryBtn} onPress={() => onRetry()} accessibilityRole="button">
+        <Text style={styles.secondaryBtnText}>Try again</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: Colors.background },
+  content: { padding: Spacing.md, paddingBottom: Spacing.xxl, width: '100%', maxWidth: 720, alignSelf: 'center' },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: Spacing.md, backgroundColor: Colors.background },
+  disabled: { opacity: 0.4 },
+  sectionTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },
+  hint: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: Spacing.xs, marginBottom: Spacing.sm, lineHeight: 20 },
+  personRow: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 64, padding: Spacing.md,
+    backgroundColor: Colors.surface, borderRadius: BorderRadius.md, marginBottom: Spacing.sm, ...Shadows.sm,
+  },
+  personRowOff: { backgroundColor: Colors.surfaceAlt },
+  personName: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  personMeta: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
+  personDue: { fontSize: FontSize.md, fontWeight: '700', textAlign: 'right', flexShrink: 1, maxWidth: '50%', fontVariant: ['tabular-nums'] },
+  monthRow: { flexDirection: 'row', alignItems: 'center', marginBottom: Spacing.md },
+  monthBtn: {
+    width: 52, height: 52, borderRadius: BorderRadius.md, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border,
+  },
+  monthLabel: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text },
+  notice: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, padding: Spacing.md, marginBottom: Spacing.md,
+    backgroundColor: Colors.secondaryLight, borderRadius: BorderRadius.md,
+  },
+  noticeText: { flex: 1, fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
+  dueCard: { backgroundColor: Colors.surface, borderRadius: BorderRadius.lg, padding: Spacing.lg, marginBottom: Spacing.md, alignItems: 'center', ...Shadows.md },
+  dueLabel: { fontSize: FontSize.md, color: Colors.textSecondary, fontWeight: '600' },
+  dueText: { fontSize: FontSize.xxl, fontWeight: '800', textAlign: 'center', marginTop: Spacing.xs, fontVariant: ['tabular-nums'] },
+  closedChip: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, marginTop: Spacing.md, paddingVertical: Spacing.xs,
+    paddingHorizontal: Spacing.sm, backgroundColor: Colors.surfaceAlt, borderRadius: BorderRadius.full,
+  },
+  closedText: { fontSize: FontSize.md, color: Colors.textSecondary, fontWeight: '600' },
+  warnBox: { backgroundColor: Colors.warningLight, borderRadius: BorderRadius.md, padding: Spacing.md, marginBottom: Spacing.md },
+  warnText: { fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
+  primaryBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.sm, minHeight: 56,
+    backgroundColor: Colors.primary, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md, marginTop: Spacing.sm, marginBottom: Spacing.sm,
+  },
+  primaryBtnText: { color: Colors.white, fontSize: FontSize.lg, fontWeight: '800' },
+  secondaryBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.sm, minHeight: 48,
+    borderWidth: 2, borderColor: Colors.primary, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md,
+    marginTop: Spacing.sm, marginBottom: Spacing.sm, backgroundColor: Colors.surface,
+  },
+  secondaryBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
+  card: { backgroundColor: Colors.surface, borderRadius: BorderRadius.md, padding: Spacing.md, marginTop: Spacing.md, ...Shadows.sm },
+  cardTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },
+  bRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: Spacing.xs },
+  bRowTotal: { borderTopWidth: 1, borderTopColor: Colors.border, marginTop: Spacing.xs, paddingTop: Spacing.sm },
+  bLabel: { fontSize: FontSize.md, color: Colors.textSecondary },
+  bValue: { fontSize: FontSize.md, color: Colors.text, fontVariant: ['tabular-nums'] },
+  bStrong: { fontWeight: '800', color: Colors.text },
+  dayRow: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48, paddingVertical: Spacing.sm,
+    borderBottomWidth: 1, borderBottomColor: Colors.border,
+  },
+  dayDate: { width: 104, fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
+  dayKind: { flex: 1, fontSize: FontSize.md, color: Colors.textSecondary },
+  linkRow: { minHeight: 48, justifyContent: 'center' },
+  linkText: { fontSize: FontSize.md, color: Colors.primary, fontWeight: '700' },
+  listRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48, paddingVertical: Spacing.xs, borderBottomWidth: 1, borderBottomColor: Colors.border },
+  listMain: { fontSize: FontSize.md, color: Colors.text },
+  listAmount: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, fontVariant: ['tabular-nums'] },
+  removeBtn: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, minHeight: 44, paddingHorizontal: Spacing.sm },
+  removeText: { color: Colors.danger, fontSize: FontSize.sm, fontWeight: '700' },
+  addRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginTop: Spacing.md },
+  addBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, minHeight: 48, paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primaryLight, backgroundColor: Colors.primaryGlow,
+  },
+  addText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
+  overlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.4)' },
+  sheet: {
+    backgroundColor: Colors.surface, borderTopLeftRadius: BorderRadius.lg, borderTopRightRadius: BorderRadius.lg,
+    padding: Spacing.lg, paddingBottom: Spacing.xl, width: '100%', maxWidth: 560, alignSelf: 'center', maxHeight: '90%',
+  },
+  sheetTitle: { fontSize: FontSize.lg, fontWeight: '800', color: Colors.text, marginBottom: Spacing.md },
+  sheetText: { fontSize: FontSize.md, color: Colors.text, marginBottom: Spacing.xs },
+  fieldLabel: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, marginTop: Spacing.md, marginBottom: Spacing.xs },
+  input: {
+    minHeight: 52, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md,
+    fontSize: FontSize.lg, color: Colors.text, backgroundColor: Colors.surface,
+  },
+  inputError: { borderColor: Colors.error, borderWidth: 2 },
+  errorText: { color: Colors.error, fontSize: FontSize.md, marginTop: Spacing.xs, fontWeight: '600' },
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
+  chip: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, minHeight: 48, paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface,
+  },
+  chipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  chipText: { fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
+  chipTextOn: { color: Colors.white },
+  checkRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48, marginTop: Spacing.md },
+  checkText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
+  cancelBtn: { minHeight: 48, alignItems: 'center', justifyContent: 'center' },
+  cancelText: { fontSize: FontSize.md, color: Colors.textSecondary, fontWeight: '600' },
+  errorBox: { backgroundColor: Colors.errorLight, borderRadius: BorderRadius.md, padding: Spacing.md, marginBottom: Spacing.md, width: '100%', maxWidth: 560 },
+  errorBoxText: { fontSize: FontSize.md, color: Colors.text },
+});

@@ -177,3 +177,140 @@ export function onAccountLine(person) {
   const m = /^\d{4}-\d{2}-(\d{2})/.exec(String((person && person.payday) || ''));
   return m ? `On pay account · payday ${Number(m[1])}` : 'On pay account';
 }
+
+// ─── Pay account screen (owner, Task 8) ──────────────────────
+
+// On the account first, the soonest payday first (then name); everyone else
+// by name, under "Not on pay account yet".
+export function sortPeople(list) {
+  const all = Array.isArray(list) ? list : [];
+  const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''));
+  const onAccount = all.filter((p) => p.on_account).sort((a, b) => {
+    const pa = String(a.payday || '9999'); const pb = String(b.payday || '9999');
+    return pa === pb ? byName(a, b) : (pa < pb ? -1 : 1);
+  });
+  const notOn = all.filter((p) => !p.on_account).sort(byName);
+  return { onAccount, notOn };
+}
+
+// The days worth a look: days off, half days, short days and any day the
+// owner already marked (so a day just changed stays in view). All = every day.
+export function daysToShow(days, showAll) {
+  const list = Array.isArray(days) ? days : [];
+  if (showAll) return list;
+  return list.filter((d) => d.kind !== 'outside'
+    && (d.kind === 'off' || d.kind === 'half' || d.partial_candidate || d.marked));
+}
+
+const MARK_NAMES = { present: 'Present', half: 'Half day', leave: 'Leave', absent: 'Absent' };
+export const markName = (mark) => MARK_NAMES[mark] || '';
+
+// Row text for one day: the owner mark when there is one, else the day kind.
+export function dayRowLabel(day) {
+  const d = day || {};
+  const base = (d.marked === 'leave' || d.marked === 'absent') ? markName(d.marked) : dayKindLabel(d.kind);
+  return d.partial_candidate && d.kind === 'present' ? `${base} · came late or left early` : base;
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+// 'YYYY-MM-DD' -> 'Sun 1 Nov' (UTC maths, so no timezone shift).
+export function dayName(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  if (!m) return '';
+  const wd = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
+  return `${WEEKDAYS[wd]} ${shortDay(iso)}`;
+}
+
+// The Pay sheet figures, all in paise. p = { due, shoppingTotal, take, kmPaise, applyKm }.
+const takePaise = (p) => (p.take ? Math.max(0, toPaise(p.shoppingTotal)) : 0);
+const kmPart = (p) => (p.applyKm ? Math.round(Number(p.kmPaise) || 0) : 0);
+// The most a Pay can hand over (as the server: due + km carry - shopping taken).
+export const payAmountDefault = (p) => toPaise(p.due) + kmPart(p) - takePaise(p);
+export const dueAfterPaise = (paise, p) => payAmountDefault(p) - paise;
+// "Pay and lock the month" is offered when this pay clears the month and the month is over.
+export const canPayAndLock = (paise, p, canLock) => !!canLock && dueAfterPaise(paise, p) === 0;
+
+const AMOUNT_RE = /^\d{1,8}(\.\d{1,2})?$/;
+export function checkPayAmount(text, p) {
+  const s = String(text == null ? '' : text).trim();
+  const paise = AMOUNT_RE.test(s) ? toPaise(s) : 0;
+  if (paise <= 0) return { error: 'Type the amount you are paying, like 2000.' };
+  const most = payAmountDefault(p);
+  if (paise > most) return { error: `Pay up to ${inr(most / 100)}. That is all that is due.` };
+  const km = kmPart(p);
+  if (km > 0 && paise <= km) return { error: `Pay more than the km balance (${inr(km / 100)}), or untick Apply km balance.` };
+  return { paise };
+}
+
+const fixed2 = (paise) => (paise / 100).toFixed(2);
+// POST /pay/:userId/pay body. expected_due is the Due the screen showed.
+export function buildPayBody({ cycleStart, paise, method, due, locationId, take, shoppingTotal, applyKm, kmPaise }) {
+  const body = { cycle_start: cycleStart, amount: fixed2(paise), method, expected_due: fixed2(toPaise(due)), location_id: locationId };
+  if (take && toPaise(shoppingTotal) > 0) body.take_shopping = { expected_total: fixed2(toPaise(shoppingTotal)) };
+  if (applyKm && Math.round(Number(kmPaise) || 0) !== 0) body.apply_km = { expected_paise: Math.round(Number(kmPaise)) };
+  return body;
+}
+
+// POST /pay/:userId/lines body from the Add sheet. The amount is typed
+// positive; a correction can take money off (minus). Fines are sent positive
+// (the server stores them as minus).
+export function buildLineBody({ kind, amountText, reason, minus, cycleStart }) {
+  const s = String(amountText == null ? '' : amountText).trim();
+  const paise = AMOUNT_RE.test(s) ? toPaise(s) : 0;
+  if (paise <= 0) return { error: 'Type an amount, like 500.' };
+  const why = String(reason == null ? '' : reason).trim();
+  if (!why) return { error: 'Type a reason, like Diwali bonus.' };
+  if (why.length > 200) return { error: 'Keep the reason under 200 letters.' };
+  const signed = kind === 'correction' && minus ? -paise : paise;
+  return { body: { cycle_start: cycleStart, kind, amount: fixed2(signed), reason: why } };
+}
+
+const LINE_NAMES = { bonus: 'Bonus', fine: 'Fine', correction: 'Correction' };
+export function lineText(line) {
+  const l = line || {};
+  const p = toPaise(l.amount);
+  return `${LINE_NAMES[l.kind] || ''} ${p < 0 ? '−' : '+'}${inr(Math.abs(p) / 100)}`;
+}
+
+// Day-based money is rounded once: salary x days / 30 (plan constraint).
+export const leavePayPaise = (salary, days) => Math.round((toPaise(salary) * (Number(days) || 0)) / 30);
+
+// Lock sheet choices for unused leave; none when there is no unused leave.
+export function leaveChoices(result) {
+  const r = result || {};
+  const n = Number(r.unused_leave) || 0;
+  if (n <= 0) return [];
+  return [
+    { value: 'lapse', label: 'Lapse' },
+    { value: 'carry', label: 'Carry to next month' },
+    { value: 'pay', label: `Pay ${inr(leavePayPaise(r.salary, n) / 100)}` },
+  ];
+}
+
+// The shop a Pay goes to: the person primary shop, else the shop this
+// device is on, else the first one listed.
+export function pickShop(locations, primaryId, activeId) {
+  const list = Array.isArray(locations) ? locations : [];
+  const has = (id) => id != null && list.some((l) => Number(l.id) === Number(id));
+  if (has(primaryId)) return Number(primaryId);
+  if (has(activeId)) return Number(activeId);
+  if (list.length) return Number(list[0].id);
+  return primaryId != null ? Number(primaryId) : null;
+}
+
+export const REGISTER_CLOSED_TEXT = "Register isn't open — open it before taking a cash payment.";
+export const isRegisterClosed = (text) => String(text || '') === REGISTER_CLOSED_TEXT;
+
+// Shown instead of Pay/Lock on an open month after the earliest open one
+// (the server copy for the same refusal).
+export function payOrderNote(view) {
+  const v = view || {};
+  if (v.locked || !v.cycle || !v.earliest_open_start) return '';
+  return v.cycle.start > v.earliest_open_start ? `Pay ${shortDay(v.earliest_open_start)}'s month first, then lock it.` : '';
+}
+
+// What to show for a failed request: the server's own words; for a dropped
+// connection, the api layer's plain message (never the raw fetch error).
+export function serverWords(err, fallback) {
+  return (err && err.body && err.body.message) || (err && err.message) || fallback;
+}

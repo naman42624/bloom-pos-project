@@ -1022,6 +1022,29 @@ check('lock: an overpaid month carries minus into the next', async () => {
   eq((await cycleOf(c, e, '2026-11-01')).result.carried, -300, 'November carried -300');
 });
 
+// Task 8: what the owner Pay account screen needs beside the cycle figures.
+check('cycle GET: owner extras (lines, earliest open month, shop, shopping, closed on)', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db, { name: 'VerifyPA Extras' });
+  const add = await api('POST', `/pay/${e}/lines`, c.owner, { cycle_start: OCT, kind: 'bonus', amount: 200, reason: 'Diwali' });
+  eq(add.status, 200, 'bonus ' + JSON.stringify(add.body));
+  const nov = await cycleOf(c, e, '2026-11-01');
+  eq([nov.earliest_open_start, nov.primary_location_id, nov.shopping_total, nov.km, nov.closed_on, nov.lines],
+    [OCT, TEST_LOCATION_ID, 0, null, null, []], 'November extras');
+  const oct = await cycleOf(c, e);
+  eq(oct.lines.map((l) => [typeof l.id, l.kind, l.amount, l.reason]), [['number', 'bonus', 200, 'Diwali']], 'October lines');
+  eq((await pay(c, e, { amount: 5200, expected_due: 5200 })).status, 201, 'paid');
+  eq((await lock(c, e)).status, 200, 'locked');
+  const after = await cycleOf(c, e);
+  eq([after.locked, after.closed_on, after.lines.length], [true, todayStr(), 1], 'October closed today, lines kept');
+  eq((await cycleOf(c, e, '2026-11-01')).earliest_open_start, '2026-11-01', 'November is now the earliest open month');
+  const self = await api('GET', `/pay/${e}/payslip?start=${OCT}`, c.owner);
+  eq([self.status, 'lines' in self.body.data, 'shopping_total' in self.body.data], [200, false, false], 'payslip unchanged');
+  const rider = await makePayEmp(db, { name: 'VerifyPA ExtrasRider', role: 'delivery_partner' });
+  const rk = (await cycleOf(rider.c, rider.e)).km;
+  eq([rk && rk.carried_paise, rk && typeof rk.unsettled], [0, 'boolean'], 'rider km balance');
+});
+
 check('pay: only the earliest open month can be paid', async () => {
   const db = await getDb();
   const { c, e } = await makePayEmp(db);
