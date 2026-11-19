@@ -4,6 +4,8 @@
  * docs/superpowers/plans/2026-11-19-pay-account.md).
  *   Task 1: schema, pay-cycle.js dates, salary card and go-live.
  *   Task 2: computeCycle (pure checks) and loadCycle advance assignment.
+ *   Task 3: cycle view, day marks and lines.
+ *   Task 4: Pay (in parts, cash, shopping money, km) and Lock.
  * Later tasks add their own sections below; keep each section's checks
  * together and register anything they create in the created* lists so
  * cleanup() removes it.
@@ -816,9 +818,356 @@ check('people list: due only for people on the account', async () => {
   eq((await api('GET', '/pay/people', c.manager)).status, 403, 'owner only');
 });
 
+// ══ Task 4: Pay and Lock (live API) ══
+const DUE_CHANGED = 'Pay changed since you opened it. Check the amount and tap Pay again.';
+const PAY_AMOUNT = 'Pay an amount up to what is due.';
+const REGISTER_CLOSED = "Register isn't open — open it before taking a cash payment.";
+const OCT = '2026-10-01';
+const createdRegisterIds = [];
+function skip(msg) { const e = new Error(msg); e.skip = true; return e; }
+
+// A person on the account from October (cycle day 1), every October day marked present.
+async function makePayEmp(db, { name = 'VerifyPA Pay', salary = 5000, role = 'counter_staff', leaves = 0, from = OCT } = {}) {
+  const c = await getCast();
+  const e = await makeUser(db, { role, name });
+  await makeSalary(db, e, salary);
+  await db.prepare('UPDATE employee_salaries SET cycle_start_day = 1, paid_leaves_per_month = ?, pay_account_from = CAST(? AS date) WHERE user_id = ?').run(leaves, from, e);
+  await db.prepare(`
+    INSERT INTO pay_day_marks (user_id, date, mark, set_by)
+    SELECT ?, d::date, 'present', ? FROM generate_series(CAST('2026-10-01' AS date), CAST('2026-10-31' AS date), interval '1 day') d
+  `).run(e, c.owner);
+  return { c, e };
+}
+const cycleOf = async (c, e, start = OCT) => {
+  const r = await api('GET', `/pay/${e}/cycle?start=${start}`, c.owner);
+  assert(r.status === 200, `cycle GET ${r.status} ${JSON.stringify(r.body)}`);
+  return r.body.data;
+};
+const pay = (c, e, body) => api('POST', `/pay/${e}/pay`, c.owner, { cycle_start: OCT, method: 'upi', ...body });
+const lock = (c, e, body) => api('POST', `/pay/${e}/lock`, c.owner, { cycle_start: OCT, leave_choice: 'lapse', ...body });
+const rowsOf = async (sql, ...p) => (await getDb()).prepare(sql).all(...p);
+
+// Old figures: a second person NOT on the account, with old Payroll rows.
+let oldGuy = null;
+async function oldFigures() {
+  return {
+    sp: await rowsOf('SELECT * FROM salary_payments WHERE user_id = ? ORDER BY id', oldGuy),
+    adv: await rowsOf('SELECT * FROM salary_advances WHERE user_id = ? ORDER BY id', oldGuy),
+    exp: await rowsOf('SELECT * FROM expenses WHERE employee_id = ? ORDER BY id', oldGuy),
+  };
+}
+let oldBefore = null;
+check('pay: snapshot a second person not on the account (old figures)', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  oldGuy = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Old' });
+  await makeSalary(db, oldGuy, 7000);
+  const ex = await db.prepare(`INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id)
+    VALUES (?, 'salary', 3000, 'old salary', 'upi', '2026-10-31', ?, ?) RETURNING id`).get(TEST_LOCATION_ID, c.owner, oldGuy);
+  await db.prepare(`INSERT INTO salary_payments (user_id, period_start, period_end, base_salary, net_amount, payment_method, status, paid_by, expense_id)
+    VALUES (?, '2026-10-01', '2026-10-31', 7000, 3000, 'upi', 'paid', ?, ?)`).run(oldGuy, c.owner, ex.id);
+  await makeAdvance(db, oldGuy, { amount: 400, date: '2026-11-05' });
+  await makeAdvance(db, oldGuy, { amount: 300, repaid: 300, status: 'repaid', date: '2026-10-05' });
+  oldBefore = JSON.stringify(await oldFigures());
+});
+
+check('pay: the 500 case end to end (UPI)', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const a = await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
+  eq((await cycleOf(c, e)).result.due, 4500, 'due before');
+  const r = await pay(c, e, { amount: 4500, expected_due: 4500 });
+  eq(r.status, 201, 'pay ' + JSON.stringify(r.body));
+  eq(r.body.data.due_after, 0, 'due_after');
+  const after = (await cycleOf(c, e)).result;
+  eq([after.due, after.paid_total, after.paid.length], [0, 4500, 1], 'cycle after');
+  const ex = await rowsOf("SELECT * FROM expenses WHERE employee_id = ? AND category = 'salary'", e);
+  eq(ex.length, 1, 'one salary expense');
+  eq([Number(ex[0].amount), ex[0].description, ex[0].payment_method, ex[0].register_id, Number(ex[0].location_id)],
+    [4500, 'Salary — VerifyPA Pay (1 Oct–31 Oct)', 'upi', null, TEST_LOCATION_ID], 'expense');
+  const sp = await rowsOf('SELECT *, to_char(period_start, \'YYYY-MM-DD\') AS ps, to_char(period_end, \'YYYY-MM-DD\') AS pe FROM salary_payments WHERE user_id = ?', e);
+  eq(sp.length, 1, 'one salary_payments row');
+  eq([sp[0].ps, sp[0].pe, Number(sp[0].net_amount), sp[0].status, Number(sp[0].advances_deducted), Number(sp[0].base_salary), Number(sp[0].expense_id)],
+    ['2026-10-01', '2026-10-31', 4500, 'paid', 0, 5000, Number(ex[0].id)], 'salary_payments row');
+  const lines = await rowsOf("SELECT * FROM pay_lines WHERE user_id = ? AND kind = 'salary'", e);
+  eq(lines.length, 1, 'one salary line');
+  eq([Number(lines[0].amount), lines[0].method, Number(lines[0].expense_id), Number(lines[0].salary_payment_id), lines[0].register_id],
+    [4500, 'upi', Number(ex[0].id), Number(sp[0].id), null], 'salary line');
+  const adv = (await rowsOf('SELECT status, repaid_amount FROM salary_advances WHERE id = ?', a))[0];
+  eq([adv.status, Number(adv.repaid_amount)], ['approved', 0], 'advance untouched until Lock');
+  const audit = await rowsOf("SELECT 1 FROM audit_logs WHERE action = 'pay_salary_paid' AND entity_id = ?", Number(lines[0].id));
+  eq(audit.length, 1, 'audited');
+});
+
+check('pay: in parts, 2000 then 2500 leaves due 0; nothing more can be paid', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
+  const p1 = await pay(c, e, { amount: 2000, expected_due: 4500 });
+  eq([p1.status, p1.body.data && p1.body.data.due_after], [201, 2500], 'first part ' + JSON.stringify(p1.body));
+  eq((await cycleOf(c, e)).result.due, 2500, 'due after first part');
+  const p2 = await pay(c, e, { amount: '2500', expected_due: 2500 });
+  eq([p2.status, p2.body.data && p2.body.data.due_after], [201, 0], 'second part ' + JSON.stringify(p2.body));
+  const p3 = await pay(c, e, { amount: 1, expected_due: 0 });
+  eq([p3.status, p3.body.message], [400, PAY_AMOUNT], 'nothing due');
+  for (const amount of [0, -5, 'abc', '1.234']) {
+    const r = await pay(c, e, { amount, expected_due: 0 });
+    eq([String(amount), r.status, r.body.message], [String(amount), 400, PAY_AMOUNT], 'bad amount');
+  }
+  eq((await rowsOf("SELECT id FROM pay_lines WHERE user_id = ? AND kind = 'salary'", e)).length, 2, 'two salary lines');
+  eq((await rowsOf('SELECT id FROM salary_payments WHERE user_id = ?', e)).length, 2, 'two salary_payments rows');
+});
+
+check('pay: two taps at once, exactly one goes through', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const [x, y] = await Promise.all([
+    pay(c, e, { amount: 1000, expected_due: 5000 }),
+    pay(c, e, { amount: 1000, expected_due: 5000 }),
+  ]);
+  eq([x.status, y.status].sort(), [201, 409], 'one 201 and one 409');
+  const loser = x.status === 409 ? x : y;
+  eq(loser.body.message, DUE_CHANGED, 'second gets the due-changed message');
+  eq((await rowsOf("SELECT id FROM pay_lines WHERE user_id = ? AND kind = 'salary'", e)).length, 1, 'one salary line');
+  eq((await rowsOf("SELECT id FROM expenses WHERE employee_id = ?", e)).length, 1, 'one expense');
+  eq((await cycleOf(c, e)).result.due, 4000, 'due 4000');
+});
+
+check('pay: a stale expected_due is refused and writes nothing', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const r = await pay(c, e, { amount: 100, expected_due: 4999.99 });
+  eq([r.status, r.body.message], [409, DUE_CHANGED], 'stale');
+  const missing = await pay(c, e, { amount: 100 });
+  eq([missing.status, missing.body.message], [409, DUE_CHANGED], 'no expected_due');
+  eq((await rowsOf('SELECT id FROM pay_lines WHERE user_id = ?', e)).length, 0, 'no lines');
+  eq((await rowsOf('SELECT id FROM salary_payments WHERE user_id = ?', e)).length, 0, 'no salary_payments');
+  eq((await rowsOf('SELECT id FROM expenses WHERE employee_id = ?', e)).length, 0, 'no expense');
+  const bad = await pay(c, e, { amount: 100, expected_due: 5000, method: 'card' });
+  eq(bad.status, 400, 'bad method');
+  const notStart = await pay(c, e, { amount: 100, expected_due: 5000, cycle_start: '2026-10-02' });
+  eq(notStart.status, 400, 'not a cycle start');
+  const future = await pay(c, e, { amount: 100, expected_due: 0, cycle_start: '2026-12-01' });
+  eq(future.status, 400, 'a month not started yet');
+  eq((await api('POST', `/pay/${e}/pay`, c.manager, { cycle_start: OCT, amount: 1, method: 'upi', expected_due: 5000 })).status, 403, 'owner only');
+});
+
+async function testLocRegister() {
+  return (await getDb()).prepare('SELECT id, expected_cash FROM cash_registers WHERE location_id = ? AND closed_at IS NULL ORDER BY id DESC LIMIT 1').get(TEST_LOCATION_ID);
+}
+check('pay: cash needs an open register; the drawer goes down by the amount', async () => {
+  const db = await getDb();
+  const open = await testLocRegister();
+  if (open) throw skip(`Test Loc register #${open.id} is open and is not this run's; skipped.`);
+  const { c, e } = await makePayEmp(db);
+  const closed = await pay(c, e, { amount: 1000, expected_due: 5000, method: 'cash' });
+  eq([closed.status, closed.body.message], [400, REGISTER_CLOSED], 'no open register');
+  const op = await api('POST', '/sales/register/open', c.owner, { location_id: TEST_LOCATION_ID, opening_balance: 5000 });
+  assert(op.status === 201, `open ${op.status} ${JSON.stringify(op.body)}`);
+  const reg = Number(op.body.data.id);
+  createdRegisterIds.push(reg);
+  try {
+    const before = Number((await rowsOf('SELECT expected_cash FROM cash_registers WHERE id = ?', reg))[0].expected_cash);
+    const r = await pay(c, e, { amount: 1000, expected_due: 5000, method: 'cash', location_id: TEST_LOCATION_ID });
+    eq(r.status, 201, 'cash pay ' + JSON.stringify(r.body));
+    const afterCash = Number((await rowsOf('SELECT expected_cash FROM cash_registers WHERE id = ?', reg))[0].expected_cash);
+    eq(afterCash, before - 1000, 'expected_cash down by 1000');
+    const ex = await rowsOf('SELECT register_id, payment_method FROM expenses WHERE employee_id = ?', e);
+    eq([Number(ex[0].register_id), ex[0].payment_method], [reg, 'cash'], 'expense on the register');
+    const line = await rowsOf("SELECT register_id, location_id FROM pay_lines WHERE user_id = ? AND kind = 'salary'", e);
+    eq([Number(line[0].register_id), Number(line[0].location_id)], [reg, TEST_LOCATION_ID], 'line on the register');
+  } finally {
+    const now = await testLocRegister();
+    if (now && Number(now.id) === reg) {
+      const cl = await api('PUT', '/sales/register/close', c.owner, { location_id: TEST_LOCATION_ID, actual_cash: Math.max(0, Number(now.expected_cash) || 0) });
+      assert(cl.status === 200, `close ${cl.status} ${JSON.stringify(cl.body)}`);
+    }
+  }
+});
+
+check('pay: overpay refused; shopping money taken from pay; overpaid month carries minus', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
+  const over = await pay(c, e, { amount: 4500.01, expected_due: 4500 });
+  eq([over.status, over.body.message], [400, PAY_AMOUNT], 'more than due');
+  const mo = await db.prepare(`INSERT INTO staff_money_out (location_id, user_id, amount, payment_method, given_by, status)
+    VALUES (?, ?, 300, 'upi', ?, 'open') RETURNING id`).get(TEST_LOCATION_ID, e, c.owner);
+  const stale = await pay(c, e, { amount: 4500, expected_due: 4500, take_shopping: { expected_total: 250 } });
+  eq([stale.status, stale.body.message], [409, 'Shopping money changed since you calculated — tap Calculate again.'], 'stale take');
+  // Handed over 4500 (the due before the take); the take adds a 300 advance: due -300.
+  const r = await pay(c, e, { amount: 4500, expected_due: 4500, take_shopping: { expected_total: 300 } });
+  eq(r.status, 201, 'pay with take ' + JSON.stringify(r.body));
+  eq(r.body.data.due_after, -300, 'due after = due - take - amount');
+  const line = (await rowsOf('SELECT status FROM staff_money_out WHERE id = ?', mo.id))[0];
+  eq(line.status, 'to_salary', 'shopping line taken');
+  const sa = await rowsOf("SELECT to_char(date, 'YYYY-MM-DD') AS d, amount, status FROM salary_advances WHERE user_id = ? AND source = 'shopping_money'", e);
+  eq([sa.length, sa[0].d, Number(sa[0].amount), sa[0].status], [1, '2026-10-31', 300, 'approved'], 'shopping money advance in this month');
+  const lk = await lock(c, e);
+  eq(lk.status, 200, 'lock ' + JSON.stringify(lk.body));
+  eq(Number((await rowsOf('SELECT closing_balance FROM pay_cycles WHERE user_id = ?', e))[0].closing_balance), -300, 'closing -300');
+  eq((await cycleOf(c, e, '2026-11-01')).result.carried, -300, 'November carried -300');
+});
+
+check('lock: early 400, past month locks, advance repaid, next carries, again 409', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const a = await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
+  eq((await pay(c, e, { amount: 4000, expected_due: 4500 })).status, 201, 'part pay');
+  const early = await lock(c, e, { cycle_start: '2026-11-01' });
+  eq([early.status, early.body.message], [400, 'You can lock this month after 30 Nov.'], 'early');
+  const bad = await lock(c, e, { leave_choice: 'maybe' });
+  eq(bad.status, 400, 'bad leave choice');
+  const r = await lock(c, e);
+  eq(r.status, 200, 'lock ' + JSON.stringify(r.body));
+  const row = (await rowsOf("SELECT *, to_char(cycle_end, 'YYYY-MM-DD') AS ce FROM pay_cycles WHERE user_id = ?", e))[0];
+  assert(row && row.locked_at, 'pay_cycles row locked');
+  eq([row.ce, row.leave_choice, Number(row.closing_balance), Number(row.leave_carried), Number(row.locked_by)], ['2026-10-31', 'lapse', 500, 0, c.owner], 'pay_cycles row');
+  const snap = JSON.parse(row.snapshot);
+  eq([snap.due, snap.counted_advance_ids, snap.counted_advances], [500, [a], [{ id: a, amount: 500 }]], 'snapshot');
+  const adv = (await rowsOf('SELECT status, repaid_amount FROM salary_advances WHERE id = ?', a))[0];
+  eq([adv.status, Number(adv.repaid_amount)], ['repaid', 500], 'advance repaid');
+  const oct = await cycleOf(c, e);
+  eq([oct.locked, oct.result.due, oct.can_lock], [true, 500, false], 'October locked');
+  eq((await cycleOf(c, e, '2026-11-01')).result.carried, 500, 'November carried = closing balance');
+  const again = await lock(c, e);
+  eq([again.status, again.body.message], [409, LOCKED_MSG], 'locked twice');
+  const payLocked = await pay(c, e, { amount: 1, expected_due: 500 });
+  eq([payLocked.status, payLocked.body.message], [409, LOCKED_MSG], 'pay into a locked month');
+  const audit = await rowsOf("SELECT new_state FROM audit_logs WHERE action = 'pay_cycle_locked' AND entity_id = ?", e);
+  eq(audit.length, 1, 'audited once');
+  const ns = typeof audit[0].new_state === 'string' ? JSON.parse(audit[0].new_state) : audit[0].new_state;
+  eq(ns.advance_ids, [a], 'audit lists the advance');
+});
+
+check('lock: months lock in order', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db, { from: '2026-09-01' });
+  const r = await lock(c, e);
+  eq([r.status, r.body.message], [400, 'Lock the month from 1 Sep first.'], 'September still open');
+  eq((await lock(c, e, { cycle_start: '2026-09-01' })).status, 200, 'September');
+  eq((await lock(c, e)).status, 200, 'then October');
+});
+
+check('lock: carry-line advances are marked repaid too', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const old = await makeAdvance(db, e, { amount: 70, date: '2026-09-05' });
+  await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, advance_ids, created_by) VALUES (?, '2026-10-01', 'carry', -70, ?, ?)")
+    .run(e, JSON.stringify([old]), c.owner);
+  eq((await lock(c, e)).status, 200, 'lock');
+  const adv = (await rowsOf('SELECT status, repaid_amount FROM salary_advances WHERE id = ?', old))[0];
+  eq([adv.status, Number(adv.repaid_amount)], ['repaid', 70], 'carry advance repaid');
+  eq(Number((await rowsOf('SELECT closing_balance FROM pay_cycles WHERE user_id = ?', e))[0].closing_balance), 4930, 'closing');
+});
+
+check('lock: leave choice pay writes a leave_pay line; carry carries the leave', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db, { leaves: 2 });
+  const r = await lock(c, e, { leave_choice: 'pay' });
+  eq(r.status, 200, 'lock ' + JSON.stringify(r.body));
+  const lp = await rowsOf("SELECT amount FROM pay_lines WHERE user_id = ? AND kind = 'leave_pay'", e);
+  eq(lp.map((l) => Number(l.amount)), [333.33], 'one leave_pay line, 2 days');
+  const row = (await rowsOf('SELECT * FROM pay_cycles WHERE user_id = ?', e))[0];
+  eq([Number(row.closing_balance), Number(row.leave_carried), row.leave_choice], [5333.33, 0, 'pay'], 'closing counts leave pay once');
+  const { e: e2 } = await makePayEmp(db, { leaves: 2, name: 'VerifyPA Carry' });
+  eq((await lock(c, e2, { leave_choice: 'carry' })).status, 200, 'carry lock');
+  const row2 = (await rowsOf('SELECT * FROM pay_cycles WHERE user_id = ?', e2))[0];
+  eq([Number(row2.closing_balance), Number(row2.leave_carried)], [5000, 2], 'carry');
+  eq((await cycleOf(c, e2, '2026-11-01')).result.paid_leave_available, 4, 'November has 2 + 2 leaves');
+});
+
+check('lock: the locked snapshot never changes; a new advance lands in the next open month', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
+  eq((await lock(c, e)).status, 200, 'lock');
+  const before = JSON.stringify((await cycleOf(c, e)).result);
+  const late = await makeAdvance(db, e, { amount: 250, date: '2026-10-20' });
+  await db.prepare("INSERT INTO pay_day_marks (user_id, date, mark, set_by) VALUES (?, '2026-10-02', 'absent', ?) ON CONFLICT (user_id, date) DO UPDATE SET mark = 'absent'").run(e, c.owner);
+  eq(JSON.stringify((await cycleOf(c, e)).result), before, 'October unchanged');
+  const nov = (await cycleOf(c, e, '2026-11-01')).result;
+  assert(nov.given.some((g) => g.id === late && g.amount === 250), 'November counts the late advance');
+});
+
+check('disburse: refused for a person on the pay account', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const r = await api('POST', '/staff/payroll/disburse', c.owner, {
+    user_id: e, period_start: '2026-10-01', period_end: '2026-10-31', base_salary: 5000, net_amount: 5000, payment_method: 'upi',
+  });
+  eq([r.status, r.body.message], [409, 'VerifyPA Pay is on the new pay account. Pay from Pay account → VerifyPA Pay.'], 'refused');
+  eq((await rowsOf('SELECT id FROM salary_payments WHERE user_id = ?', e)).length, 0, 'nothing written');
+  eq((await rowsOf('SELECT id FROM expenses WHERE employee_id = ?', e)).length, 0, 'no expense');
+});
+
+check('expenses: an advance expense in a locked month cannot be edited or removed', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const ex = await db.prepare(`INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id)
+    VALUES (?, 'salary', 200, 'advance', 'upi', '2026-10-12', ?, ?) RETURNING id`).get(TEST_LOCATION_ID, c.owner, e);
+  const a = await db.prepare(`INSERT INTO salary_advances (user_id, amount, status, date, expense_id, payment_method, given_by, approved_by, location_id)
+    VALUES (?, 200, 'approved', '2026-10-12', ?, 'upi', ?, ?, ?) RETURNING id`).get(e, ex.id, c.owner, c.owner, TEST_LOCATION_ID);
+  eq((await lock(c, e)).status, 200, 'lock');
+  const snap = JSON.parse((await rowsOf('SELECT snapshot FROM pay_cycles WHERE user_id = ?', e))[0].snapshot);
+  assert(snap.counted_advance_ids.includes(Number(a.id)), 'counted');
+  const put = await api('PUT', `/expenses/${ex.id}`, c.owner, { description: 'changed' });
+  eq([put.status, put.body.message], [409, LOCKED_MSG], 'edit');
+  const del = await api('DELETE', `/expenses/${ex.id}`, c.owner);
+  eq([del.status, del.body.message], [409, LOCKED_MSG], 'remove');
+  eq((await rowsOf('SELECT description FROM expenses WHERE id = ?', ex.id))[0].description, 'advance', 'unchanged');
+});
+
+check('pay: rider km balance applied to the pay', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db, { role: 'delivery_partner', name: 'VerifyPA Rider' });
+  await db.prepare("INSERT INTO rider_km_settlements (user_id, location_id, cutoff_reading_id, action, carry_out, created_by) VALUES (?, ?, NULL, 'zero', 200, ?)")
+    .run(e, TEST_LOCATION_ID, c.owner);
+  const stale = await pay(c, e, { amount: 5200, expected_due: 5000, apply_km: { expected_paise: 10000 } });
+  eq([stale.status, stale.body.code], [409, 'CHANGED'], 'km moved');
+  const tooMuch = await pay(c, e, { amount: 5200.01, expected_due: 5000, apply_km: { expected_paise: 20000 } });
+  eq([tooMuch.status, tooMuch.body.message], [400, PAY_AMOUNT], 'more than due + km');
+  const r = await pay(c, e, { amount: 5200, expected_due: 5000, apply_km: { expected_paise: 20000 } });
+  eq(r.status, 201, 'pay with km ' + JSON.stringify(r.body));
+  eq(r.body.data.due_after, 0, 'due 0');
+  const km = await rowsOf("SELECT amount, salary_payment_id FROM pay_lines WHERE user_id = ? AND kind = 'km_carry'", e);
+  eq(km.map((l) => Number(l.amount)), [200], 'km_carry line +200 (shop owed the rider)');
+  const ex = await rowsOf('SELECT amount FROM expenses WHERE employee_id = ?', e);
+  eq(ex.map((x) => Number(x.amount)), [5000], 'salary expense holds only the salary part');
+  const sp = (await rowsOf('SELECT id, net_amount FROM salary_payments WHERE user_id = ?', e))[0];
+  eq(Number(sp.net_amount), 5200, 'salary_payments net = handed over');
+  const set = await rowsOf("SELECT action, carry_out, salary_payment_id FROM rider_km_settlements WHERE user_id = ? ORDER BY id DESC LIMIT 1", e);
+  eq([set[0].action, Number(set[0].carry_out), Number(set[0].salary_payment_id)], ['salary', 0, Number(sp.id)], 'km settled through the pay');
+  const { e: notRider } = await makePayEmp(db, { name: 'VerifyPA NotRider' });
+  const nr = await pay(c, notRider, { amount: 100, expected_due: 5000, apply_km: { expected_paise: 0 } });
+  eq([nr.status, nr.body.message], [400, 'The km balance is only for riders. Untick it and pay again.'], 'riders only');
+});
+
+check('pay: old figures of a person not on the account are byte-identical', async () => {
+  assert(oldBefore, 'snapshot taken');
+  eq(JSON.stringify(await oldFigures()), oldBefore, 'old rows');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
+  // Task 4 rows first: they point at advances, expenses and registers.
+  for (const id of createdUserIds) {
+    await del('km settlements', 'DELETE FROM rider_km_settlements WHERE user_id = ?', id);
+    await del('shopping audits', "DELETE FROM audit_logs WHERE entity_type = 'staff_money_out' AND entity_id IN (SELECT id FROM staff_money_out WHERE user_id = ?)", id);
+    await del('money out', 'DELETE FROM staff_money_out WHERE user_id = ?', id);
+    await del('salary payments', 'DELETE FROM salary_payments WHERE user_id = ?', id);
+    await del('advance audits', "DELETE FROM audit_logs WHERE entity_type = 'salary_advance' AND entity_id IN (SELECT id FROM salary_advances WHERE user_id = ?)", id);
+    await del('advances', 'DELETE FROM salary_advances WHERE user_id = ?', id);
+  }
+  for (const id of createdUserIds) {
+    await del('expense audits', "DELETE FROM audit_logs WHERE entity_type = 'expense' AND entity_id IN (SELECT id FROM expenses WHERE employee_id = ? OR created_by = ?)", id, id);
+    await del('expenses', 'DELETE FROM expenses WHERE employee_id = ? OR created_by = ?', id, id);
+  }
+  for (const id of createdRegisterIds) {
+    await del('register audits', "DELETE FROM audit_logs WHERE entity_type = 'cash_register' AND entity_id = ?", id);
+    await del('register ' + id, 'DELETE FROM cash_registers WHERE id = ?', id);
+  }
   for (const id of createdUserIds) {
     await del('pay lines', 'DELETE FROM pay_lines WHERE user_id = ?', id);
     await del('pay cycles', 'DELETE FROM pay_cycles WHERE user_id = ?', id);
@@ -849,14 +1198,17 @@ async function waitForServer() {
 async function main() {
   assertLocalTarget();
   await waitForServer();
-  let pass = 0, fail = 0;
+  let pass = 0, fail = 0, skipped = 0;
   try {
     for (const { name, fn } of checks) {
       try { await fn(); console.log(`PASS ${name}`); pass++; }
-      catch (err) { console.log(`FAIL ${name}\n   ${err.message}`); fail++; }
+      catch (err) {
+        if (err.skip) { console.log(`SKIP ${name}\n   ${err.message}`); skipped++; continue; }
+        console.log(`FAIL ${name}\n   ${err.message}`); fail++;
+      }
     }
   } finally { await cleanup(); }
-  console.log(`\n${pass}/${pass + fail} checks passed`);
+  console.log(`\n${pass}/${pass + fail} checks passed${skipped ? `, ${skipped} skipped` : ''}`);
   process.exit(fail > 0 ? 1 : 0);
 }
 main();

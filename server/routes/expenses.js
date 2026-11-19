@@ -1446,6 +1446,19 @@ const advanceTaken = (adv) => adv.status === 'repaid' || centsOf(adv.repaid_amou
 async function lockLinkedAdvance(tx, expenseId) {
   return (await tx.prepare('SELECT * FROM salary_advances WHERE expense_id = ? FOR UPDATE').get(expenseId)) || null;
 }
+// Pay account (PR 4, spec 13.6): an advance counted in a locked pay month
+// (its snapshot lists the advance) can no longer change through its expense.
+const PAY_LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next month's pay instead.";
+async function advanceInLockedPayCycle(tx, advance) {
+  if (!advance) return false;
+  const rows = await tx.prepare('SELECT snapshot FROM pay_cycles WHERE user_id = ? AND locked_at IS NOT NULL').all(advance.user_id);
+  return rows.some((r) => {
+    let snap = null;
+    try { snap = JSON.parse(r.snapshot || '{}'); } catch { return false; }
+    const listed = [].concat(snap && snap.counted_advance_ids || [], snap && snap.carry_advance_ids || []);
+    return listed.some((id) => Number(id) === Number(advance.id));
+  });
+}
 async function auditAdvance(tx, advanceId, userId, action, before, after) {
   await tx.prepare(`
     INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
@@ -1646,6 +1659,7 @@ router.put(
 
       const updated = await withMoneyTx(async (tx) => {
         const advance = await lockLinkedAdvance(tx, expenseId);
+        if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
         const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
         const owes = await lockLinkedOwes(tx, expenseId);
         const { expense, openRegister, oldRegisterId } = await loadForChange(tx, expenseId, req.user);
@@ -1852,6 +1866,7 @@ router.delete('/:id', authenticate, authorize('owner', 'manager', 'employee', 'c
     const expenseId = Number(req.params.id);
     await withMoneyTx(async (tx) => {
       const advance = await lockLinkedAdvance(tx, expenseId);
+      if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
       const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
       const overspend = await lockOverspendOwes(tx, moneyOut);
       const owes = await lockLinkedOwes(tx, expenseId);

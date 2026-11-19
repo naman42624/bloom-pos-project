@@ -45,6 +45,7 @@ function sendError(res, next, err) {
   if (!status) return next(err);
   const body = { success: false, message: err.message };
   if (err.field) body.field = err.field;
+  if (err.code_name) body.code = err.code_name;
   return res.status(status).json(body);
 }
 const badBox = (field) => httpError(400, CARD_INPUT_MESSAGE, { field });
@@ -493,9 +494,311 @@ router.delete('/lines/:id', authorize('owner'), async (req, res, next) => {
   } catch (err) { sendError(res, next, err); }
 });
 
+// ─── Pay and Lock (Task 4) ───────────────────────────────────
+const { lockOpenRegister, moveSessionCash, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
+const { payrollShopping } = require('../utils/staff-money');
+const { lockCarryForPayroll, applyCarryAtPayroll, SETTLE_MSG: KM_MSG } = require('../utils/rider-km-data');
+const staffManagement = require('./staff-management');
+
+const PM = staffManagement.PAYROLL_MESSAGES;
+const DUE_CHANGED_MESSAGE = 'Pay changed since you opened it. Check the amount and tap Pay again.';
+const PAY_AMOUNT_MESSAGE = 'Pay an amount up to what is due.';
+const LOCK_EARLY_MESSAGE = (dm) => `You can lock this month after ${dm}.`;
+const LOCK_ORDER_MESSAGE = (dm) => `Lock the month from ${dm} first.`;
+const PICK_MONTH_PAY_MESSAGE = 'Pick a month to pay.';
+const PICK_MONTH_LOCK_MESSAGE = 'Pick a month to lock.';
+const PAY_METHOD_MESSAGE = 'Pick Cash, UPI or Bank.';
+const LEAVE_CHOICE_MESSAGE = 'Pick what happens to unused leave: Lapse, Carry or Pay.';
+const NO_SHOP_MESSAGE = 'Pick the shop to pay cash from, or pay by UPI or Bank.';
+const KM_PART_MESSAGE = 'Pay at least the km balance owed with this pay, or untick Apply to this pay.';
+const PAY_METHODS = ['cash', 'upi', 'bank'];
+const LEAVE_CHOICES = ['lapse', 'carry', 'pay'];
+
+// A positive amount, at most 2 decimals, as paise; null if invalid.
+function parsePayPaise(v) {
+  if (v === null || v === undefined || typeof v === 'boolean') return null;
+  const s = String(v).trim();
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(s)) return null;
+  const p = toPaise(s);
+  return p > 0 ? p : null;
+}
+
+// Inside the transaction, after the salary row lock: the cycle being paid or
+// locked must be a real cycle start on the account and not locked.
+async function openAccountCycle(tx, userId, name, cycleStart, pickMessage) {
+  const row = await lockSalaryRow(tx, userId);
+  if (!row || !row.pay_account_from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
+  const cycleDay = numOrNull(row.cycle_start_day) || 1;
+  const cycle = pc.cycleFor(cycleStart, cycleDay);
+  if (cycle.start !== cycleStart) throw httpError(400, pickMessage);
+  const from = dateOrNull(row.pay_account_from);
+  if (cycle.start < from) throw httpError(400, BEFORE_ACCOUNT_MESSAGE(name));
+  if (await isLockedCycle(tx, userId, cycle.start)) throw httpError(409, LOCKED_MESSAGE);
+  return { row, cycle, cycleDay, from };
+}
+
+// Locks every advance of the person that still has something owed, in id
+// order (as disburse does), so nothing moves under the figures read next.
+async function lockOwedAdvances(tx, userId) {
+  await tx.prepare(`
+    SELECT id FROM salary_advances
+    WHERE user_id = ? AND status IN ('approved', 'repaid') AND COALESCE(repaid_amount, 0) < amount
+    ORDER BY id FOR UPDATE
+  `).all(userId);
+}
+
+// ─── POST /api/pay/:userId/pay ───────────────────────────────
+// Pays all or part of a cycle due. Lock order: salary row (as every pay
+// write), rider km lock, open shopping lines, owed advances, then the
+// register; the due is worked out only after all of them are held, so a
+// second tap waits here and then sees the first pay (409, due changed).
+//
+// Figures, in paise:
+//   due      = the cycle due as the screen showed it (expected_due); checked.
+//   carry    = the rider km balance when apply_km (+ shop owes the rider,
+//              - the rider owes the shop), the same sign as
+//              applyCarryAtPayroll and today's disburse. It is written as a
+//              km_carry line with this signed amount, so it adds to due.
+//   take     = open shopping money when take_shopping; it becomes an approved
+//              shopping_money advance dated in this cycle, so it is given.
+//   amount   = the money handed over (cash or transfer): 0 < amount <= due + carry.
+//   due after = due + carry - take - amount (it can go below 0 by at most the take).
+router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const b = req.body || {};
+    if (!pc.isIsoDate(b.cycle_start)) throw httpError(400, PICK_MONTH_PAY_MESSAGE);
+    const amountP = parsePayPaise(b.amount);
+    if (amountP === null) throw httpError(400, PAY_AMOUNT_MESSAGE);
+    if (!PAY_METHODS.includes(b.method)) throw httpError(400, PAY_METHOD_MESSAGE);
+    const expected = parseLineAmount(b.expected_due);
+    if (expected === null) throw httpError(409, DUE_CHANGED_MESSAGE);
+    const expectedP = toPaise(expected);
+
+    let takeP = 0;
+    const wantsTake = b.take_shopping !== undefined && b.take_shopping !== null;
+    if (wantsTake) {
+      const raw = typeof b.take_shopping === 'object' ? b.take_shopping.expected_total : undefined;
+      const str = raw === undefined || raw === null || typeof raw === 'boolean' ? '' : String(raw).trim();
+      if (!/^\d{1,8}(\.\d{1,2})?$/.test(str)) throw httpError(400, PM.BAD_TAKE_MESSAGE);
+      takeP = toPaise(str);
+    }
+
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+
+    const wantsKm = b.apply_km !== undefined && b.apply_km !== null;
+    let expectedKmP = null;
+    if (wantsKm) {
+      if (user.role !== 'delivery_partner') throw httpError(400, PM.KM_RIDER_ONLY_MESSAGE);
+      const raw = typeof b.apply_km === 'object' ? b.apply_km.expected_paise : undefined;
+      if (raw === undefined || raw === null || typeof raw === 'boolean' || raw === '' || !Number.isInteger(Number(raw))) {
+        throw httpError(409, KM_MSG.changed, { code_name: 'CHANGED' });
+      }
+      expectedKmP = Number(raw);
+    }
+
+    // The shop: the one picked, else the person primary shop (as disburse).
+    let locationId = null;
+    if (b.location_id !== undefined && b.location_id !== null && b.location_id !== '') {
+      locationId = parseId(b.location_id);
+      const loc = locationId ? await db.prepare('SELECT id FROM locations WHERE id = ?').get(locationId) : null;
+      if (!loc) throw httpError(400, NO_SHOP_MESSAGE);
+    } else {
+      const ul = await db.prepare('SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1').get(userId);
+      locationId = ul ? Number(ul.location_id) : null;
+    }
+    if (b.method === 'cash' && !locationId) throw httpError(400, NO_SHOP_MESSAGE);
+
+    const ownerId = req.user.id;
+    const today = todayStr();
+    const out = await withMoneyTx(async (tx) => {
+      const { cycle } = await openAccountCycle(tx, userId, user.name, b.cycle_start, PICK_MONTH_PAY_MESSAGE);
+      if (cycle.start > today) throw httpError(400, PICK_MONTH_PAY_MESSAGE);
+
+      const carryP = wantsKm ? await lockCarryForPayroll(tx, userId, expectedKmP) : 0;
+      let takeLines = [];
+      if (wantsTake) {
+        const current = await payrollShopping(tx, { userId, forUpdate: true });
+        if (current.totalPaise !== takeP) throw httpError(409, PM.STALE_TAKE_MESSAGE);
+        takeLines = current.rows;
+      }
+      await lockOwedAdvances(tx, userId);
+      const register = b.method === 'cash' ? await lockOpenRegister(tx, locationId) : null;
+      if (b.method === 'cash' && !register) throw httpError(400, REGISTER_CLOSED_MESSAGE);
+
+      const result = await pa.computeCycle(tx, userId, cycle.start);
+      const dueP = toPaise(result.due);
+      if (dueP !== expectedP) throw httpError(409, DUE_CHANGED_MESSAGE);
+      if (amountP > dueP + carryP) throw httpError(400, PAY_AMOUNT_MESSAGE);
+      // The salary expense holds the salary part only; the km part is booked
+      // on the rider km settlement row (as disburse), which register close counts.
+      const salaryPartP = amountP - carryP;
+      if (salaryPartP <= 0) throw httpError(400, KM_PART_MESSAGE);
+      const amount = amountP / 100;
+      const registerId = register ? Number(register.id) : null;
+
+      let expenseId = null;
+      if (locationId) {
+        const ex = await tx.prepare(`
+          INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id, register_id)
+          VALUES (?, 'salary', ?, ?, ?, ?, ?, ?, ?)
+        `).run(locationId, salaryPartP / 100, `Salary — ${user.name} (${pc.dayMonth(cycle.start)}–${pc.dayMonth(cycle.end)})`,
+          b.method, today, ownerId, userId, registerId);
+        expenseId = Number(ex.lastInsertRowid);
+      }
+      // All the cash handed over leaves the drawer (salary and km part).
+      if (register) await moveSessionCash(tx, registerId, -amount);
+
+      // Written so Payroll History keeps listing pay; its figures are for
+      // reading only. advances_deducted is 0: the pay account (given lines
+      // and Lock) does the cutting, not this row.
+      const daysWorked = result.days.filter((d) => d.kind === 'present').length + 0.5 * (Number(result.half_days) || 0);
+      const cutP = Math.max(0, toPaise(result.salary) - toPaise(result.earned));
+      const sp = await tx.prepare(`
+        INSERT INTO salary_payments (
+          user_id, period_start, period_end, base_salary, days_worked, days_in_period,
+          hours_worked, late_days, absent_days, leaves_taken, deductions,
+          advances_deducted, bonus, net_amount, payment_method, payment_reference,
+          status, paid_at, paid_by, notes, expense_id
+        ) VALUES (?, CAST(? AS date), CAST(? AS date), ?, ?, ?, 0, 0, ?, 0, ?, 0, ?, ?, ?, '', 'paid', CURRENT_TIMESTAMP, ?, ?, ?)
+      `).run(userId, cycle.start, cycle.end, result.salary, daysWorked, Number(result.stay && result.stay.days) || 0,
+        Number(result.days_off) || 0, cutP / 100, result.bonus, amount, b.method, ownerId, 'Pay account', expenseId);
+      const paymentId = Number(sp.lastInsertRowid);
+
+      const line = await tx.prepare(`
+        INSERT INTO pay_lines (user_id, cycle_start, kind, amount, method, expense_id, salary_payment_id, register_id, location_id, created_by)
+        VALUES (?, CAST(? AS date), 'salary', ?, ?, ?, ?, ?, ?, ?)
+      `).run(userId, cycle.start, amount, b.method, expenseId, paymentId, registerId, locationId, ownerId);
+      const lineId = Number(line.lastInsertRowid);
+
+      if (carryP !== 0) {
+        await applyCarryAtPayroll(tx, {
+          userId, locationId, actor: { id: ownerId }, carryPaise: carryP, salaryPaymentId: paymentId, registerId,
+        });
+        await tx.prepare(`
+          INSERT INTO pay_lines (user_id, cycle_start, kind, amount, method, salary_payment_id, register_id, location_id, reason, created_by)
+          VALUES (?, CAST(? AS date), 'km_carry', ?, ?, ?, ?, ?, ?, ?)
+        `).run(userId, cycle.start, carryP / 100, b.method, paymentId, registerId, locationId, 'Km balance', ownerId);
+      }
+      let takeAdvanceId = null;
+      if (takeP > 0) {
+        // Dated inside the cycle being paid (today, or its last day when
+        // paying an earlier month), so it is given in this cycle.
+        takeAdvanceId = await staffManagement.takeShoppingFromPay(tx, {
+          userId, lines: takeLines, totalPaise: takeP, paymentId, ownerId, date: cycle.end < today ? cycle.end : today,
+        });
+      }
+
+      const after = await pa.computeCycle(tx, userId, cycle.start);
+      const audit = {
+        user_id: userId, cycle_start: cycle.start, amount, method: b.method, due_before: dueP / 100, due_after: after.due,
+        km_carry: carryP / 100, shopping_taken: takeP / 100, take_advance_id: takeAdvanceId,
+        expense_id: expenseId, salary_payment_id: paymentId, register_id: registerId, location_id: locationId,
+      };
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_line', ?, ?, 'pay_salary_paid', NULL, ?, CURRENT_TIMESTAMP)
+      `).run(lineId, ownerId, JSON.stringify(audit));
+      return { pay_line_id: lineId, ...audit };
+    });
+    res.status(201).json({ success: true, data: out });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── POST /api/pay/:userId/lock ──────────────────────────────
+// Closes a finished cycle: freezes its figures (snapshot), carries the
+// closing balance (and carried leave) into the next cycle, and marks the
+// advances it counted repaid, as disburse does. The snapshot is built
+// first: once an advance is repaid it has nothing owed and would drop out.
+router.post('/:userId/lock', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const b = req.body || {};
+    if (!pc.isIsoDate(b.cycle_start)) throw httpError(400, PICK_MONTH_LOCK_MESSAGE);
+    if (!LEAVE_CHOICES.includes(b.leave_choice)) throw httpError(400, LEAVE_CHOICE_MESSAGE);
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    const ownerId = req.user.id;
+    const today = todayStr();
+
+    const out = await withMoneyTx(async (tx) => {
+      const { cycle, cycleDay, from } = await openAccountCycle(tx, userId, user.name, b.cycle_start, PICK_MONTH_LOCK_MESSAGE);
+      if (!(cycle.end < today)) throw httpError(400, LOCK_EARLY_MESSAGE(pc.dayMonth(cycle.end)));
+      // In order: a later month locked over an open one would freeze a
+      // carried figure that can still change.
+      const prev = pc.cycleFor(pc.addDays(cycle.start, -1), cycleDay).start;
+      if (prev >= from && !(await isLockedCycle(tx, userId, prev))) throw httpError(400, LOCK_ORDER_MESSAGE(pc.dayMonth(prev)));
+
+      await lockOwedAdvances(tx, userId);
+      const choice = b.leave_choice;
+      if (choice === 'pay') {
+        const preview = await pa.computeCycle(tx, userId, cycle.start, { leaveChoice: 'pay' });
+        const have = await tx.prepare("SELECT 1 AS x FROM pay_lines WHERE user_id = ? AND cycle_start = CAST(? AS date) AND kind = 'leave_pay'").get(userId, cycle.start);
+        if (!have && toPaise(preview.leave_pay) > 0) {
+          await tx.prepare(`
+            INSERT INTO pay_lines (user_id, cycle_start, kind, amount, reason, created_by)
+            VALUES (?, CAST(? AS date), 'leave_pay', ?, ?, ?)
+          `).run(userId, cycle.start, preview.leave_pay, `Unused leave paid (${preview.unused_leave} days)`, ownerId);
+        }
+      }
+      // With a leave_pay line present, computeCycle sums the line (no double count).
+      const result = await pa.computeCycle(tx, userId, cycle.start, { leaveChoice: choice });
+      const { locked: _ignored, ...figures } = result;
+      const carryLines = await tx.prepare("SELECT advance_ids FROM pay_lines WHERE user_id = ? AND cycle_start = CAST(? AS date) AND kind = 'carry'").all(userId, cycle.start);
+      const carryIds = [];
+      for (const l of carryLines) {
+        let list = [];
+        try { list = JSON.parse(l.advance_ids || '[]'); } catch { list = []; }
+        for (const id of (Array.isArray(list) ? list : [])) carryIds.push(Number(id));
+      }
+      const snapshot = {
+        ...figures,
+        leave_choice: choice,
+        counted_advance_ids: figures.given.map((g) => Number(g.id)),
+        counted_advances: figures.given.map((g) => ({ id: Number(g.id), amount: g.amount })),
+        carry_advance_ids: carryIds,
+      };
+      const leaveCarried = choice === 'carry' ? (Number(figures.unused_leave) || 0) : 0;
+      await tx.prepare(`
+        INSERT INTO pay_cycles (user_id, cycle_start, cycle_end, locked_at, locked_by, leave_choice, leave_carried, closing_balance, snapshot)
+        VALUES (?, CAST(? AS date), CAST(? AS date), CURRENT_TIMESTAMP, ?, ?, ?, ?, ?)
+        ON CONFLICT (user_id, cycle_start) DO UPDATE SET cycle_end = EXCLUDED.cycle_end, locked_at = EXCLUDED.locked_at,
+          locked_by = EXCLUDED.locked_by, leave_choice = EXCLUDED.leave_choice, leave_carried = EXCLUDED.leave_carried,
+          closing_balance = EXCLUDED.closing_balance, snapshot = EXCLUDED.snapshot
+        WHERE pay_cycles.locked_at IS NULL
+      `).run(userId, cycle.start, cycle.end, ownerId, choice, leaveCarried, figures.due, JSON.stringify(snapshot));
+
+      // Marked repaid exactly as disburse does. Only approved or repaid
+      // advances of this person; a cancelled one stays cancelled.
+      const advanceIds = [...new Set([...snapshot.counted_advance_ids, ...carryIds])];
+      for (const id of advanceIds) {
+        await tx.prepare(`
+          UPDATE salary_advances SET repaid_amount = amount, status = 'repaid'
+          WHERE id = ? AND user_id = ? AND status IN ('approved', 'repaid')
+        `).run(id, userId);
+      }
+      const audit = {
+        cycle_start: cycle.start, cycle_end: cycle.end, leave_choice: choice, leave_carried: leaveCarried,
+        closing_balance: figures.due, advance_ids: advanceIds,
+      };
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_cycle', ?, ?, 'pay_cycle_locked', NULL, ?, CURRENT_TIMESTAMP)
+      `).run(userId, ownerId, JSON.stringify(audit));
+      return { user_id: userId, ...audit };
+    });
+    res.json({ success: true, data: out });
+  } catch (err) { sendError(res, next, err); }
+});
+
 module.exports = router;
 module.exports.MESSAGES = {
   CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE,
   CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE, LOCKED_MESSAGE, BEFORE_ACCOUNT_MESSAGE, NOT_ON_ACCOUNT_MESSAGE,
   LINE_INPUT_MESSAGE, PICK_MONTH_VIEW_MESSAGE, PICK_MONTH_ADD_MESSAGE, LINE_GONE_MESSAGE, LINE_KIND_MESSAGE,
+  DUE_CHANGED_MESSAGE, PAY_AMOUNT_MESSAGE, LOCK_EARLY_MESSAGE, LOCK_ORDER_MESSAGE, PICK_MONTH_PAY_MESSAGE,
+  PICK_MONTH_LOCK_MESSAGE, PAY_METHOD_MESSAGE, LEAVE_CHOICE_MESSAGE, NO_SHOP_MESSAGE, KM_PART_MESSAGE,
 };
