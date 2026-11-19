@@ -279,6 +279,76 @@ check('salary change before go-live applies now', async () => {
   eq([Number(h.old_salary), Number(h.new_salary)], [4000, 4500], 'history');
 });
 
+// ══ Task 1 review fixes ══
+const CYCLE_DAY_LOCKED = "The pay month start day can't change once someone is on the pay account.";
+
+check('payday 29: 400 with field', async () => {
+  const c = await getCast();
+  const r = await api('PUT', `/pay/card/${c.emp}`, c.owner, { payday: 29 });
+  eq(r.status, 400, 'status');
+  eq(r.body && r.body.field, 'payday', 'field');
+  eq(r.body && r.body.message, CARD_INPUT, 'message');
+});
+
+check('on the account: cycle day change refused, same value fine', async () => {
+  const c = await getCast(); // c.emp went live above with cycle day 1
+  const r = await api('PUT', `/pay/card/${c.emp}`, c.owner, { cycle_start_day: 5 });
+  eq(r.status, 400, 'status ' + JSON.stringify(r.body));
+  eq(r.body && r.body.field, 'cycle_start_day', 'field');
+  eq(r.body && r.body.message, CYCLE_DAY_LOCKED, 'message');
+  const same = await api('PUT', `/pay/card/${c.emp}`, c.owner, { cycle_start_day: 1, paid_leaves_per_month: 3 });
+  eq(same.status, 200, 'same value ' + JSON.stringify(same.body));
+  const s = await (await getDb()).prepare('SELECT cycle_start_day, paid_leaves_per_month FROM employee_salaries WHERE user_id = ?').get(c.emp);
+  eq([Number(s.cycle_start_day), Number(s.paid_leaves_per_month)], [1, 3], 'saved');
+});
+
+check('go-live from a past cycle start works', async () => {
+  const c = await getCast();
+  const db = await getDb();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Past' });
+  await makeSalary(db, e, 5000);
+  const cur = pc().cycleFor(todayStr(), 1).start;
+  const prev = pc().cycleFor(pc().addDays(cur, -1), 1).start;
+  // Payroll paid up to the cycle before prev: prev itself is still allowed.
+  const prevEnd = pc().addDays(prev, -1);
+  const prevStart = pc().cycleFor(prevEnd, 1).start;
+  await db.prepare("INSERT INTO salary_payments (user_id, period_start, period_end, net_amount, status) VALUES (?, CAST(? AS date), CAST(? AS date), 100, 'paid')").run(e, prevStart, prevEnd);
+  const r = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: prev });
+  eq(r.status, 200, 'go-live ' + JSON.stringify(r.body));
+  eq(r.body.data.pay_account_from, prev, 'pay_account_from');
+});
+
+check('go-live on or before the last salary paid: 400', async () => {
+  const c = await getCast();
+  const db = await getDb();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Paid' });
+  await makeSalary(db, e, 5000);
+  const cur = pc().cycleFor(todayStr(), 1);
+  const prev = pc().cycleFor(pc().addDays(cur.start, -1), 1);
+  // A cancelled payment for the current cycle is ignored; the paid one for prev counts.
+  await db.prepare("INSERT INTO salary_payments (user_id, period_start, period_end, net_amount, status) VALUES (?, CAST(? AS date), CAST(? AS date), 100, 'cancelled')").run(e, cur.start, cur.end);
+  await db.prepare("INSERT INTO salary_payments (user_id, period_start, period_end, net_amount, status) VALUES (?, CAST(? AS date), CAST(? AS date), 100, 'paid')").run(e, prev.start, prev.end);
+  const r = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: prev.start });
+  eq(r.status, 400, 'status');
+  eq(r.body && r.body.field, 'start_from', 'field');
+  eq(r.body && r.body.message, `Pick a pay month after the last salary paid (${pc().dayMonth(prev.end)}).`, 'message');
+  const ok = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: cur.start });
+  eq(ok.status, 200, 'current cycle after the paid one ' + JSON.stringify(ok.body));
+});
+
+check('inactive person: refused like a non-staff person', async () => {
+  const c = await getCast();
+  const db = await getDb();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Gone' });
+  await makeSalary(db, e, 5000);
+  await db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(e);
+  const own = await api('PUT', `/pay/card/${c.owner}`, c.owner, { paid_leaves_per_month: 1 });
+  const r = await api('PUT', `/pay/card/${e}`, c.owner, { paid_leaves_per_month: 1 });
+  eq(r.status, own.status, 'same status as the owner (not staff)');
+  eq(r.body && r.body.message, own.body && own.body.message, 'same message');
+  eq((await api('GET', `/pay/card/${e}`, c.owner)).status, own.status, 'GET too');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
@@ -290,6 +360,7 @@ async function cleanup() {
     await del('salary history', 'DELETE FROM salary_history WHERE user_id = ? OR changed_by = ?', id, id);
     await del('salary config', 'DELETE FROM employee_salaries WHERE user_id = ?', id);
     await del('advances', 'DELETE FROM salary_advances WHERE user_id = ?', id);
+    await del('salary payments', 'DELETE FROM salary_payments WHERE user_id = ?', id);
     await del('audits by user', 'DELETE FROM audit_logs WHERE user_id = ?', id);
   }
   for (const id of createdUserIds) {
@@ -298,8 +369,19 @@ async function cleanup() {
   }
 }
 
+// A just-restarted server may not answer yet: wait up to ~20 s.
+async function waitForServer() {
+  for (let i = 0; i < 40; i++) {
+    try { const r = await fetch(`${API_BASE}/health`); if (r.ok) return; } catch { /* not up yet */ }
+    await new Promise((ok) => setTimeout(ok, 500));
+  }
+  console.error(`Server at ${API_BASE} did not answer /health within 20 s.`);
+  process.exit(1);
+}
+
 async function main() {
   assertLocalTarget();
+  await waitForServer();
   let pass = 0, fail = 0;
   try {
     for (const { name, fn } of checks) {

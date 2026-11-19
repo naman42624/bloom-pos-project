@@ -18,6 +18,8 @@ const CARD_INPUT_MESSAGE = 'Check the highlighted box and try again.';
 const MONTHLY_ONLY_MESSAGE = 'Only monthly salaries can use the pay account.';
 const START_FROM_MESSAGE = 'Pick the first day of a pay month that has already started.';
 const ALREADY_ON_MESSAGE = (name) => `${name} is already on the pay account.`;
+const CYCLE_DAY_LOCKED_MESSAGE = "The pay month start day can't change once someone is on the pay account.";
+const AFTER_LAST_PAID_MESSAGE = (dm) => `Pick a pay month after the last salary paid (${dm}).`;
 const PERSON_MESSAGE = 'This person was not found. Go back and pick them again.';
 const OPENING_CARRY_REASON = 'Advances given before the pay account started';
 // Who can have a salary card (same as POST /staff/salaries: not the owner, not a customer).
@@ -130,7 +132,8 @@ async function lockSalaryRow(tx, userId) {
 }
 
 async function loadStaff(db, userId) {
-  const u = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ?').get(userId);
+  // Active staff only, as POST /staff/salaries.
+  const u = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ? AND is_active = 1').get(userId);
   if (!u || NOT_STAFF_ROLES.includes(u.role)) return null;
   return u;
 }
@@ -187,6 +190,11 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
       }
       const cycleDay = merged.cycle_start_day;
       const alreadyOn = !!before.pay_account_from;
+      // Cycles on the account are anchored to this day; moving it would
+      // shift every cycle under the existing lines.
+      if (alreadyOn && cycleDay !== before.cycle_start_day) {
+        throw httpError(400, CYCLE_DAY_LOCKED_MESSAGE, { field: 'cycle_start_day' });
+      }
 
       if (input.startFrom !== null) {
         if (alreadyOn) throw httpError(409, ALREADY_ON_MESSAGE(user.name));
@@ -195,6 +203,15 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
           && pc.cycleFor(sf, cycleDay).start === sf
           && sf <= pc.cycleFor(today, cycleDay).start;
         if (!ok) throw httpError(400, START_FROM_MESSAGE);
+        // Never start inside months that todays Payroll already paid.
+        const paid = await tx.prepare(`
+          SELECT MAX(period_end) AS last_end FROM salary_payments
+          WHERE user_id = ? AND COALESCE(status, '') <> 'cancelled'
+        `).get(userId);
+        const lastEnd = paid && paid.last_end ? String(paid.last_end).slice(0, 10) : null;
+        if (lastEnd && sf <= lastEnd) {
+          throw httpError(400, AFTER_LAST_PAID_MESSAGE(pc.dayMonth(lastEnd)), { field: 'start_from' });
+        }
       }
 
       const set = { ...input.set };
@@ -265,4 +282,7 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
 });
 
 module.exports = router;
-module.exports.MESSAGES = { CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE };
+module.exports.MESSAGES = {
+  CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE,
+  CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE,
+};
