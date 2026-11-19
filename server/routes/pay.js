@@ -281,8 +281,211 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
   } catch (err) { sendError(res, next, err); }
 });
 
+// ─── Cycle view, day marks and lines (Task 3) ────────────────
+const pa = require('../utils/pay-account');
+
+const LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next month's pay instead.";
+const BEFORE_ACCOUNT_MESSAGE = (name) => `This month is before ${name} joined the pay account. See Payroll History for older pay.`;
+const NOT_ON_ACCOUNT_MESSAGE = 'This person is not on the pay account yet.';
+const LINE_INPUT_MESSAGE = 'Type an amount and a reason.';
+const MARK_INPUT_MESSAGE = 'Pick a day and a mark.';
+const LINE_GONE_MESSAGE = 'That line was already removed.';
+const LINE_KIND_MESSAGE = 'Only bonus, fine and correction lines can be removed.';
+const MARKS = ['present', 'half', 'leave', 'absent'];
+const LINE_KINDS = ['bonus', 'fine', 'correction'];
+const MAX_AMOUNT = 10000000;
+
+// Signed amount from a number or numeric string, at most 2 decimals; null if invalid.
+function parseLineAmount(v) {
+  if (v === null || v === undefined || typeof v === 'boolean') return null;
+  const s = String(v).trim();
+  if (!/^-?\d{1,8}(\.\d{1,2})?$/.test(s)) return null;
+  const n = toPaise(s) / 100;
+  return Math.abs(n) <= MAX_AMOUNT ? n : null;
+}
+
+const isLockedCycle = async (db, userId, cycleStart) => !!(await db.prepare(
+  'SELECT 1 AS x FROM pay_cycles WHERE user_id = ? AND cycle_start = CAST(? AS date) AND locked_at IS NOT NULL'
+).get(userId, cycleStart));
+
+// Inside a transaction: locks the salary row, then checks the cycle holding
+// `date` is on the account and not locked. Pay and Lock take the same lock.
+async function writableCycle(tx, userId, name, date) {
+  const row = await lockSalaryRow(tx, userId);
+  if (!row || !row.pay_account_from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
+  const cycleDay = numOrNull(row.cycle_start_day) || 1;
+  const cycle = pc.cycleFor(date, cycleDay);
+  if (cycle.start < dateOrNull(row.pay_account_from)) throw httpError(400, BEFORE_ACCOUNT_MESSAGE(name));
+  if (await isLockedCycle(tx, userId, cycle.start)) throw httpError(409, LOCKED_MESSAGE);
+  return { row, cycle, cycleDay };
+}
+
+// ─── GET /api/pay/people ─────────────────────────────────────
+router.get('/people', authorize('owner'), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const today = todayStr();
+    const rows = await db.prepare(`
+      SELECT u.id, u.name, u.role, s.salary_type, s.cycle_start_day, s.payday, s.pay_account_from
+      FROM users u
+      JOIN employee_salaries s ON s.user_id = u.id
+      WHERE u.is_active = 1 AND u.role NOT IN ('owner', 'customer')
+      ORDER BY u.name, u.id
+    `).all();
+    const seen = new Set();
+    const data = [];
+    for (const r of rows) {
+      if (seen.has(Number(r.id))) continue; // one row per person even if salary rows repeat
+      seen.add(Number(r.id));
+      const cycleDay = numOrNull(r.cycle_start_day) || 1;
+      const cycle = pc.cycleFor(today, cycleDay);
+      const item = {
+        user_id: Number(r.id), name: r.name, role: r.role, on_account: !!r.pay_account_from,
+        salary_type: r.salary_type, cycle, payday: pc.paydayFor(cycle, numOrNull(r.payday), cycleDay),
+      };
+      if (r.pay_account_from) {
+        const result = await pa.computeCycle(db, Number(r.id), cycle.start);
+        item.due = result.due;
+        item.locked = !!result.locked;
+      }
+      data.push(item);
+    }
+    res.json({ success: true, data });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── GET /api/pay/:userId/cycle ──────────────────────────────
+router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    const s = user ? await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(userId) : null;
+    if (!user || !s) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    const from = dateOrNull(s.pay_account_from);
+    if (!from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
+    const cycleDay = numOrNull(s.cycle_start_day) || 1;
+    const today = todayStr();
+    let date = today;
+    if (req.query.start !== undefined && req.query.start !== '') {
+      if (!pc.isIsoDate(String(req.query.start))) throw httpError(400, MARK_INPUT_MESSAGE);
+      date = String(req.query.start);
+    }
+    const cycle = pc.cycleFor(date, cycleDay);
+    if (cycle.start < from) throw httpError(400, BEFORE_ACCOUNT_MESSAGE(user.name));
+    const result = await pa.computeCycle(db, userId, cycle.start);
+    const prev = pc.cycleFor(pc.addDays(cycle.start, -1), cycleDay).start;
+    res.json({
+      success: true,
+      data: {
+        person: { id: Number(user.id), name: user.name, role: user.role },
+        cycle, locked: !!result.locked,
+        payday: pc.paydayFor(cycle, numOrNull(s.payday), cycleDay),
+        result,
+        prev_start: prev >= from ? prev : null,
+        next_start: pc.nextCycleStart(cycle.start, cycleDay),
+        can_lock: cycle.end < today && !result.locked,
+      },
+    });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── PUT /api/pay/:userId/marks ──────────────────────────────
+router.put('/:userId/marks', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const b = req.body || {};
+    if (!pc.isIsoDate(b.date) || !(b.mark === null || MARKS.includes(b.mark))) throw httpError(400, MARK_INPUT_MESSAGE);
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    const ownerId = req.user.id;
+    await withMoneyTx(async (tx) => {
+      await writableCycle(tx, userId, user.name, b.date);
+      const old = await tx.prepare('SELECT mark FROM pay_day_marks WHERE user_id = ? AND date = CAST(? AS date)').get(userId, b.date);
+      if (b.mark === null) {
+        await tx.prepare('DELETE FROM pay_day_marks WHERE user_id = ? AND date = CAST(? AS date)').run(userId, b.date);
+      } else {
+        await tx.prepare(`
+          INSERT INTO pay_day_marks (user_id, date, mark, set_by) VALUES (?, CAST(? AS date), ?, ?)
+          ON CONFLICT (user_id, date) DO UPDATE SET mark = EXCLUDED.mark, set_by = EXCLUDED.set_by, set_at = CURRENT_TIMESTAMP
+        `).run(userId, b.date, b.mark, ownerId);
+      }
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_day_mark', ?, ?, 'pay_day_mark', ?, ?, CURRENT_TIMESTAMP)
+      `).run(userId, ownerId, JSON.stringify({ date: b.date, mark: old ? old.mark : null }), JSON.stringify({ date: b.date, mark: b.mark }));
+    });
+    res.json({ success: true, data: { date: b.date, mark: b.mark } });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── POST /api/pay/:userId/lines ─────────────────────────────
+router.post('/:userId/lines', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const b = req.body || {};
+    const amount = parseLineAmount(b.amount);
+    const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
+    const okAmount = amount !== null && (b.kind === 'correction' ? amount !== 0 : amount > 0);
+    if (!LINE_KINDS.includes(b.kind) || !okAmount || !reason || reason.length > 200 || !pc.isIsoDate(b.cycle_start)) {
+      throw httpError(400, LINE_INPUT_MESSAGE);
+    }
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    const ownerId = req.user.id;
+    const line = await withMoneyTx(async (tx) => {
+      const { cycle } = await writableCycle(tx, userId, user.name, b.cycle_start);
+      if (cycle.start !== b.cycle_start) throw httpError(400, LINE_INPUT_MESSAGE);
+      const signed = b.kind === 'fine' ? -amount : amount;
+      const row = await tx.prepare(`
+        INSERT INTO pay_lines (user_id, cycle_start, kind, amount, reason, created_by)
+        VALUES (?, CAST(? AS date), ?, ?, ?, ?)
+      `).run(userId, cycle.start, b.kind, signed, reason, ownerId);
+      const out = { id: Number(row.lastInsertRowid), user_id: userId, cycle_start: cycle.start, kind: b.kind, amount: signed, reason };
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_line', ?, ?, 'pay_line_add', NULL, ?, CURRENT_TIMESTAMP)
+      `).run(out.id, ownerId, JSON.stringify(out));
+      return out;
+    });
+    res.json({ success: true, data: line });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── DELETE /api/pay/lines/:id ───────────────────────────────
+router.delete('/lines/:id', authorize('owner'), async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) throw httpError(404, LINE_GONE_MESSAGE);
+    const db = await getDb();
+    const ownerId = req.user.id;
+    const first = await db.prepare('SELECT user_id FROM pay_lines WHERE id = ?').get(id);
+    if (!first) throw httpError(404, LINE_GONE_MESSAGE);
+    await withMoneyTx(async (tx) => {
+      // Same lock order as the other writes: salary row first, then the line.
+      await lockSalaryRow(tx, first.user_id);
+      const line = await tx.prepare(`
+        SELECT id, user_id, kind, amount, reason, to_char(cycle_start, 'YYYY-MM-DD') AS cycle_start
+        FROM pay_lines WHERE id = ? FOR UPDATE
+      `).get(id);
+      if (!line) throw httpError(404, LINE_GONE_MESSAGE);
+      if (!LINE_KINDS.includes(line.kind)) throw httpError(400, LINE_KIND_MESSAGE);
+      if (await isLockedCycle(tx, line.user_id, line.cycle_start)) throw httpError(409, LOCKED_MESSAGE);
+      await tx.prepare('DELETE FROM pay_lines WHERE id = ?').run(id);
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_line', ?, ?, 'pay_line_remove', ?, NULL, CURRENT_TIMESTAMP)
+      `).run(id, ownerId, JSON.stringify({ ...line, amount: Number(line.amount) }));
+    });
+    res.json({ success: true, data: { id } });
+  } catch (err) { sendError(res, next, err); }
+});
+
 module.exports = router;
 module.exports.MESSAGES = {
   CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE,
-  CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE,
+  CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE, LOCKED_MESSAGE, BEFORE_ACCOUNT_MESSAGE, NOT_ON_ACCOUNT_MESSAGE,
+  LINE_INPUT_MESSAGE, LINE_GONE_MESSAGE, LINE_KIND_MESSAGE,
 };

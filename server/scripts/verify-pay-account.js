@@ -650,6 +650,139 @@ check('computeCycle: walking back too far throws instead of carrying 0', async (
   eq(ok.locked, false, 'default limit is enough');
 });
 
+// ══ Task 3: cycle view, day marks, lines (live API) ══
+const LOCKED_MSG = "This month's pay is closed. Add a correction on next month's pay instead.";
+const LINE_INPUT = 'Type an amount and a reason.';
+
+check('cycle GET matches computeCycle', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  await makeAdvance(db, e, { amount: 300, date: '2026-11-02' });
+  const cyc = pc().cycleFor(todayStr(), 1);
+  const r = await api('GET', `/pay/${e}/cycle`, c.owner);
+  eq(r.status, 200, 'GET ' + JSON.stringify(r.body));
+  const d = r.body.data;
+  eq(d.cycle, cyc, 'cycle');
+  eq(d.person.id, e, 'person');
+  const direct = await pa().computeCycle(db, e, cyc.start);
+  eq(d.result.due, direct.due, 'due');
+  eq(d.result.days_cut, direct.days_cut, 'days_cut');
+  eq([d.locked, d.can_lock, d.next_start, d.prev_start], [false, false, pc().nextCycleStart(cyc.start, 1), pc().cycleFor(pc().addDays(cyc.start, -1), 1).start], 'flags and neighbours');
+  const old = await api('GET', `/pay/${e}/cycle?start=2026-10-01`, c.owner);
+  eq([old.body.data.can_lock, old.body.data.prev_start], [true, null], 'October can lock; nothing before go-live');
+  const before = await api('GET', `/pay/${e}/cycle?start=2026-09-01`, c.owner);
+  eq(before.status, 400, 'before go-live');
+  eq(before.body.message, 'This month is before VerifyPA Cycle joined the pay account. See Payroll History for older pay.', 'message');
+  const denied = await api('GET', `/pay/${e}/cycle`, c.manager);
+  eq(denied.status, 403, 'owner only');
+});
+
+check('marks: half changes days_cut by 0.5; clearing restores', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const cyc = pc().cycleFor(todayStr(), 1);
+  const get = async () => (await api('GET', `/pay/${e}/cycle`, c.owner)).body.data.result;
+  const base = await get();
+  const set = await api('PUT', `/pay/${e}/marks`, c.owner, { date: cyc.end, mark: 'half' });
+  eq(set.status, 200, 'PUT ' + JSON.stringify(set.body));
+  const half = await get();
+  eq(half.days_cut, base.days_cut + 0.5, 'half adds 0.5 days cut');
+  const clr = await api('PUT', `/pay/${e}/marks`, c.owner, { date: cyc.end, mark: null });
+  eq(clr.status, 200, 'clear');
+  eq((await get()).days_cut, base.days_cut, 'restored');
+  const bad = await api('PUT', `/pay/${e}/marks`, c.owner, { date: cyc.end, mark: 'weird' });
+  eq(bad.status, 400, 'bad mark');
+  const audits = await db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'pay_day_mark' AND entity_id = ?").get(e);
+  eq(Number(audits.n), 2, 'two audits');
+  const early = await api('PUT', `/pay/${e}/marks`, c.owner, { date: '2026-09-15', mark: 'half' });
+  eq(early.status, 400, 'before go-live');
+});
+
+check('lines: bonus, fine, correction move due; delete restores', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const cyc = pc().cycleFor(todayStr(), 1);
+  const due = async () => (await api('GET', `/pay/${e}/cycle`, c.owner)).body.data.result.due;
+  const d0 = await due();
+  const add = (kind, amount, reason = 'because') => api('POST', `/pay/${e}/lines`, c.owner, { cycle_start: cyc.start, kind, amount, reason });
+  const b = await add('bonus', 200);
+  eq(b.status, 200, 'bonus ' + JSON.stringify(b.body));
+  eq(await due(), d0 + 200, 'bonus +200');
+  eq((await add('fine', '100')).status, 200, 'fine');
+  eq(await due(), d0 + 100, 'fine -100');
+  eq((await add('correction', -50)).status, 200, 'correction');
+  eq(await due(), d0 + 50, 'correction -50');
+  const lineId = (await db.prepare("SELECT id, amount FROM pay_lines WHERE user_id = ? AND kind = 'fine'").get(e));
+  eq(Number(lineId.amount), -100, 'fine stored negative');
+  const del = await api('DELETE', `/pay/lines/${b.body.data.id}`, c.owner);
+  eq(del.status, 200, 'delete ' + JSON.stringify(del.body));
+  eq(await due(), d0 - 150, 'bonus removed');
+  const again = await api('DELETE', `/pay/lines/${b.body.data.id}`, c.owner);
+  eq([again.status, again.body.message], [404, 'That line was already removed.'], 'second delete');
+  const carry = await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, created_by) VALUES (?, CAST(? AS date), 'carry', -5, ?) RETURNING id").get(e, cyc.start, c.owner);
+  const dc = await api('DELETE', `/pay/lines/${carry.id}`, c.owner);
+  eq([dc.status, dc.body.message], [400, 'Only bonus, fine and correction lines can be removed.'], 'carry not removable');
+  const n = await db.prepare("SELECT action FROM audit_logs WHERE action IN ('pay_line_add','pay_line_remove') AND user_id = ?").all(c.owner);
+  assert(n.filter((x) => x.action === 'pay_line_add').length >= 3 && n.some((x) => x.action === 'pay_line_remove'), 'audits written');
+});
+
+check('lines: bad input is refused', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const cyc = pc().cycleFor(todayStr(), 1);
+  const post = (body) => api('POST', `/pay/${e}/lines`, c.owner, { cycle_start: cyc.start, kind: 'bonus', amount: 10, reason: 'ok', ...body });
+  for (const [what, body] of [
+    ['no reason', { reason: '' }], ['blank reason', { reason: '   ' }], ['long reason', { reason: 'x'.repeat(201) }],
+    ['zero bonus', { amount: 0 }], ['negative bonus', { amount: -5 }], ['negative fine', { kind: 'fine', amount: -5 }],
+    ['zero correction', { kind: 'correction', amount: 0 }], ['3 decimals', { amount: '1.234' }], ['too big', { amount: 10000001 }],
+    ['text amount', { amount: 'abc' }], ['bad kind', { kind: 'carry' }], ['not a cycle start', { cycle_start: pc().addDays(cyc.start, 1) }],
+  ]) {
+    const r = await post(body);
+    eq([what, r.status, r.body.message], [what, 400, LINE_INPUT], what);
+  }
+  const noacct = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA NoAcct' });
+  await makeSalary(db, noacct, 4000);
+  const r = await api('POST', `/pay/${noacct}/lines`, c.owner, { cycle_start: cyc.start, kind: 'bonus', amount: 10, reason: 'ok' });
+  eq([r.status, r.body.message], [400, 'This person is not on the pay account yet.'], 'not on account');
+  const early = await post({ cycle_start: '2026-09-01' });
+  eq(early.status, 400, 'before go-live');
+  eq(early.body.message, 'This month is before VerifyPA Cycle joined the pay account. See Payroll History for older pay.', 'before msg');
+});
+
+check('writes to a locked cycle are refused with 409', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  await db.prepare(
+    "INSERT INTO pay_cycles (user_id, cycle_start, cycle_end, locked_at, locked_by, leave_choice, leave_carried, closing_balance, snapshot) VALUES (?, '2026-10-01', '2026-10-31', CURRENT_TIMESTAMP, ?, 'lapse', 0, 0, '{}')"
+  ).run(e, c.owner);
+  const line = await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, reason, created_by) VALUES (?, '2026-10-01', 'bonus', 10, 'x', ?) RETURNING id").get(e, c.owner);
+  const m = await api('PUT', `/pay/${e}/marks`, c.owner, { date: '2026-10-10', mark: 'present' });
+  eq([m.status, m.body.message], [409, LOCKED_MSG], 'mark');
+  const l = await api('POST', `/pay/${e}/lines`, c.owner, { cycle_start: '2026-10-01', kind: 'bonus', amount: 10, reason: 'x' });
+  eq([l.status, l.body.message], [409, LOCKED_MSG], 'line');
+  const d = await api('DELETE', `/pay/lines/${line.id}`, c.owner);
+  eq([d.status, d.body.message], [409, LOCKED_MSG], 'delete');
+  const still = await db.prepare('SELECT id FROM pay_lines WHERE id = ?').get(line.id);
+  assert(still, 'line still there');
+});
+
+check('people list: due only for people on the account', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const off = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Off' });
+  await makeSalary(db, off, 4000);
+  const r = await api('GET', '/pay/people', c.owner);
+  eq(r.status, 200, 'GET ' + JSON.stringify(r.body));
+  const on = r.body.data.find((x) => x.user_id === e);
+  const no = r.body.data.find((x) => x.user_id === off);
+  assert(on && no, 'both listed');
+  eq([on.on_account, typeof on.due, on.locked, on.name, on.role, on.salary_type], [true, 'number', false, 'VerifyPA Cycle', 'counter_staff', 'monthly'], 'on account row');
+  assert(on.cycle.start && on.cycle.end && 'payday' in on, 'cycle and payday');
+  eq(no.on_account, false, 'off account');
+  assert(!('due' in no) || no.due === undefined || no.due === null, 'no due off account');
+  eq((await api('GET', '/pay/people', c.manager)).status, 403, 'owner only');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
