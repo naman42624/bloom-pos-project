@@ -522,10 +522,26 @@ check('cycle: mid-cycle preview, today 10 Nov = earned 5000, to date 1666.67', a
 });
 
 check('cycle: mid-cycle, a day off so far is cut in earned_to_date too', async () => {
-  const r = pa().computeCycleFromData(baseInput({ today: '2026-11-10', presentDates: datesFrom('2026-11-01', '2026-11-09') }));
+  const present = datesFrom('2026-11-01', '2026-11-10').filter((d) => d !== '2026-11-09');
+  const r = pa().computeCycleFromData(baseInput({ today: '2026-11-10', presentDates: present }));
   eq(r.days_cut, 1, 'days_cut');
   eq(r.earned, 4833.33, 'earned');
+  eq(r.earned_to_date, 1500, 'earned_to_date'); // round(500000 x (10 - 1) / 30)
+});
+
+check('cycle: today with no attendance yet counts as not yet, not off (review focus 1)', async () => {
+  const r = pa().computeCycleFromData(baseInput({ today: '2026-11-10', presentDates: datesFrom('2026-11-01', '2026-11-09') }));
+  eq(r.days.find((d) => d.date === '2026-11-10').kind, 'future', 'today kind');
+  eq(r.days_cut, 0, 'days_cut');
+  eq(r.due, 5000, 'due');
   eq(r.earned_to_date, 1500, 'earned_to_date'); // round(500000 x 9 / 30)
+});
+
+check('cycle: a finished 28-day cycle, all present = earned_to_date 5000', async () => {
+  const feb = { start: '2026-02-01', end: '2026-02-28' };
+  const r = pa().computeCycleFromData(baseInput({ cycle: feb, today: '2026-03-05', presentDates: datesFrom(feb.start, feb.end) }));
+  eq(r.earned, 5000, 'earned');
+  eq(r.earned_to_date, 5000, 'earned_to_date');
 });
 
 check('cycle: next salary applies from its cycle only', async () => {
@@ -554,19 +570,20 @@ check('loadCycle: an advance in an open October lands in October', async () => {
   const { e } = await makeAccountEmp(db);
   const a = await makeAdvance(db, e, { amount: 500, date: '2026-10-15' });
   await makeAdvance(db, e, { amount: 80, status: 'pending', date: '2026-10-16' });
-  await makeAdvance(db, e, { amount: 90, date: '2026-09-20' }); // before the account
+  // Dated before the account and not in the opening carry: counted in the go-live cycle.
+  const early = await makeAdvance(db, e, { amount: 90, date: '2026-09-20' });
   const oct = await pa().loadCycle(db, e, '2026-10-01');
   eq(oct.locked, false, 'October open');
-  eq(ids(oct.input), [a], 'October advances');
-  eq(Number(oct.input.advances[0].amount), 500, 'amount');
+  eq(ids(oct.input), [a, early].sort((x, y) => x - y), 'October advances');
+  eq(Number(oct.input.advances.find((x) => x.id === a).amount), 500, 'amount');
   const nov = await pa().loadCycle(db, e, '2026-11-01');
   eq(ids(nov.input), [], 'November advances');
-  // October open: November carries October computed due (no attendance: all off, earned 0, minus 500).
-  eq(nov.input.carriedIn, -500, 'carriedIn from the open October');
+  // October open: November carries October computed due (no attendance: all off, earned 0, minus 590).
+  eq(nov.input.carriedIn, -590, 'carriedIn from the open October');
   const before = await pa().loadCycle(db, e, '2026-09-01');
   eq(before.input.carriedIn, 0, 'nothing carried before the account');
   const res = await pa().computeCycle(db, e, '2026-10-01');
-  eq([res.locked, res.given_total, res.due], [false, 500, -500], 'computeCycle October');
+  eq([res.locked, res.given_total, res.due], [false, 590, -590], 'computeCycle October');
 });
 
 check('loadCycle: an advance dated in a locked October lands in November', async () => {
@@ -592,6 +609,45 @@ check('loadCycle: an advance dated in a locked October lands in November', async
   eq(nov.input.leaveCarriedIn, 1.5, 'leaveCarriedIn');
   const frozen = await pa().computeCycle(db, e, '2026-10-01');
   eq([frozen.locked, frozen.marker, frozen.due], [true, 'frozen', 123], 'locked cycle returns the snapshot');
+});
+
+check('loadCycle: only what is still owed on an advance counts (no double cut)', async () => {
+  const db = await getDb();
+  const { e } = await makeAccountEmp(db);
+  await makeAdvance(db, e, { amount: 500, repaid: 500, status: 'repaid', date: '2026-10-20' }); // taken by old Payroll
+  await makeAdvance(db, e, { amount: 400, repaid: 400, status: 'approved', date: '2026-10-22' });
+  const part = await makeAdvance(db, e, { amount: 500, repaid: 300, date: '2026-10-21' });
+  const oct = await pa().loadCycle(db, e, '2026-10-01');
+  eq(ids(oct.input), [part], 'only the part-repaid advance');
+  eq(Number(oct.input.advances[0].amount), 200, 'outstanding amount');
+  const res = await pa().computeCycle(db, e, '2026-10-01');
+  eq(res.given_total, 200, 'given_total');
+  eq(res.given[0].amount, 200, 'given line');
+});
+
+check('loadCycle: an advance dated before go-live, approved later, counts in the go-live cycle', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const inCarry = await makeAdvance(db, e, { amount: 70, date: '2026-09-05' });
+  await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, advance_ids, created_by) VALUES (?, '2026-10-01', 'carry', -70, ?, ?)")
+    .run(e, JSON.stringify([inCarry]), c.owner);
+  const late = await makeAdvance(db, e, { amount: 150, status: 'pending', date: '2026-09-10' });
+  await db.prepare("UPDATE salary_advances SET status = 'approved' WHERE id = ?").run(late); // approved after go-live
+  const sep = await pa().loadCycle(db, e, '2026-09-01');
+  eq(ids(sep.input), [], 'nothing in the cycle before go-live');
+  const oct = await pa().loadCycle(db, e, '2026-10-01');
+  eq(ids(oct.input), [late], 'go-live cycle gets it; the carried one stays out');
+});
+
+check('computeCycle: walking back too far throws instead of carrying 0', async () => {
+  const db = await getDb();
+  const { e } = await makeAccountEmp(db);
+  await db.prepare("UPDATE employee_salaries SET pay_account_from = '2026-01-01' WHERE user_id = ?").run(e);
+  let err = null;
+  try { await pa().computeCycle(db, e, '2026-11-01', { maxWalkBack: 3 }); } catch (x) { err = x; }
+  assert(err && err.message === 'pay account walk-back limit reached', 'expected the walk-back error, got ' + (err && err.message));
+  const ok = await pa().computeCycle(db, e, '2026-11-01');
+  eq(ok.locked, false, 'default limit is enough');
 });
 
 async function cleanup() {

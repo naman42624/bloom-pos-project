@@ -68,12 +68,14 @@ function computeCycleFromData(input) {
     else if (mark === 'half') kind = 'half';
     else if (mark === 'leave' || mark === 'absent') kind = 'off';
     else if (present.has(d)) kind = 'present';
-    else if (d > today) kind = 'future';
+    // Today with no attendance and no mark is not over yet: "not yet", not off.
+    else if (d >= today) kind = 'future';
     else kind = 'off';
     days.push({ date: d, kind, marked: mark, partial_candidate: partial.has(d) });
 
     if (kind === 'outside') continue;
-    const soFar = d <= today;
+    // Days so far: before today, plus today once it has attendance or a mark.
+    const soFar = d < today || (d === today && kind !== 'future');
     if (soFar) stayToDate += 1;
     if (kind === 'present' || kind === 'future') { presentAll += 1; if (soFar && kind === 'present') presentToDate += 1; }
     else if (kind === 'half') { halfAll += 1; if (soFar) halfToDate += 1; }
@@ -97,6 +99,9 @@ function computeCycleFromData(input) {
     earnedP = dayPaise(salaryP, presentAll + 0.5 * halfAll);
     earnedToDateP = dayPaise(salaryP, presentToDate + 0.5 * halfToDate);
   }
+
+  // Once the stay is over, everything earned is earned so far.
+  if (stayDays > 0 && today >= stayTo) earnedToDateP = earnedP;
 
   const lines = input.lines || [];
   const ofKind = (k) => lines.filter((l) => l.kind === k);
@@ -196,21 +201,35 @@ async function loadPerson(db, userId) {
     for (const id of (Array.isArray(list) ? list : [])) settled.add(Number(id));
   }
 
-  // Each remaining advance goes to the cycle of its date, or the earliest unlocked one after it.
+  // An advance counts only what is still owed on it (amount - repaid_amount):
+  // old Payroll disburse repays approved advances whatever their date, and
+  // shopping money taken at disburse is created already repaid, so a fully
+  // repaid one is never cut again and a part-repaid one counts the rest.
+  // Any date counts, including before go-live (pending then, approved later):
+  // it goes to the later of its date cycle and the go-live cycle, then to the
+  // earliest unlocked cycle on or after that.
+  // Task 4: Lock must build its snapshot (counted_advance_ids and their
+  // amounts) from this outstanding figure BEFORE marking the advances repaid;
+  // once repaid they have nothing outstanding and would drop out here.
   const byCycle = new Map();
   if (card.pay_account_from) {
+    const goLive = pc.cycleFor(card.pay_account_from, startDay).start;
     const advances = await db.prepare(`
-      SELECT a.id, to_char(a.date, 'YYYY-MM-DD') AS date, a.amount, a.source, u.name AS given_by_name
+      SELECT a.id, to_char(a.date, 'YYYY-MM-DD') AS date, a.amount, a.repaid_amount, a.source,
+             u.name AS given_by_name
       FROM salary_advances a LEFT JOIN users u ON u.id = a.given_by
-      WHERE a.user_id = ? AND a.status IN ('approved', 'repaid') AND a.date >= CAST(? AS date)
+      WHERE a.user_id = ? AND a.status IN ('approved', 'repaid')
       ORDER BY a.date, a.id
-    `).all(userId, card.pay_account_from);
+    `).all(userId);
     for (const a of advances) {
       if (settled.has(Number(a.id))) continue;
+      const outstandingP = toPaise(a.amount) - toPaise(a.repaid_amount);
+      if (outstandingP <= 0) continue;
       let start = pc.cycleFor(a.date, startDay).start;
+      if (start < goLive) start = goLive;
       while (isLocked(start)) start = pc.nextCycleStart(start, startDay);
       if (!byCycle.has(start)) byCycle.set(start, []);
-      byCycle.get(start).push({ id: Number(a.id), date: a.date, amount: Number(a.amount), source: a.source || null, given_by_name: a.given_by_name || null });
+      byCycle.get(start).push({ id: Number(a.id), date: a.date, amount: rupees(outstandingP), source: a.source || null, given_by_name: a.given_by_name || null });
     }
   }
 
@@ -218,7 +237,8 @@ async function loadPerson(db, userId) {
 }
 
 // Open cycles walked back before finding a locked one or the go-live start;
-// 20 years of monthly cycles, only a guard against a bad loop.
+// 20 years of monthly cycles, only a guard against a bad loop. Reaching it
+// throws: carrying 0 instead would silently drop money.
 const MAX_WALK_BACK = 240;
 
 async function buildInput(db, person, cycleStart, opts, depth) {
@@ -259,8 +279,9 @@ async function buildInput(db, person, cycleStart, opts, depth) {
   if (isLocked(prevStart)) {
     carriedIn = Number(prevRow.closing_balance) || 0;
     leaveCarriedIn = Number(prevRow.leave_carried) || 0;
-  } else if (card.pay_account_from && prevStart >= card.pay_account_from && depth < MAX_WALK_BACK) {
-    const prev = await buildInput(db, person, prevStart, { today }, depth + 1);
+  } else if (card.pay_account_from && prevStart >= card.pay_account_from) {
+    if (depth >= (opts.maxWalkBack || MAX_WALK_BACK)) throw new Error('pay account walk-back limit reached');
+    const prev = await buildInput(db, person, prevStart, { today, maxWalkBack: opts.maxWalkBack }, depth + 1);
     carriedIn = computeCycleFromData(prev.input).due;
   }
 
@@ -276,7 +297,8 @@ async function buildInput(db, person, cycleStart, opts, depth) {
   };
 }
 
-// opts: { today?, leaveChoice? } (leaveChoice overrides the stored one, for Lock).
+// opts: { today?, leaveChoice?, maxWalkBack? } (leaveChoice overrides the stored one, for Lock;
+// maxWalkBack is for tests).
 async function loadCycle(db, userId, cycleStart, opts = {}) {
   const person = await loadPerson(db, userId);
   return buildInput(db, person, cycleStart, opts, 0);
