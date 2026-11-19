@@ -59,13 +59,13 @@ async function createNotification({ userIds, title, body, type = 'general', data
     const pushTokens = [];
     for (const uid of ids) {
       insert.run(uid, title, body, type, dataStr, nowLocal());
-      if (sendPush) {
+      if (sendPush && process.env.DISABLE_PUSH !== '1') {
         const tokens = db.prepare('SELECT token FROM push_tokens WHERE user_id = ?').all(uid);
         pushTokens.push(...tokens.map((t) => t.token));
       }
     }
 
-    if (sendPush && pushTokens.length > 0) {
+    if (sendPush && process.env.DISABLE_PUSH !== '1' && pushTokens.length > 0) {
       // Fire and forget — don't await in hot path
       sendExpoPush(pushTokens, title, body, data).then((result) => {
         if (result?.data) {

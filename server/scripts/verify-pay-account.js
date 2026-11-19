@@ -28,6 +28,7 @@ const eq = (a, b, what) => assert(JSON.stringify(a) === JSON.stringify(b), `${wh
 const pc = () => require('../utils/pay-cycle');
 
 function assertLocalTarget() {
+  if (process.env.DISABLE_PUSH !== '1') { console.error('Refusing to run: set DISABLE_PUSH=1 here AND start the dev API with DISABLE_PUSH=1, or real pushes reach the shop owner.'); process.exit(1); }
   if (!/localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL || '')) { console.error('Refusing to run: DATABASE_URL not local.'); process.exit(1); }
 }
 
@@ -1217,6 +1218,7 @@ check('ran ahead: an advance past earned so far tells the owner, not the giver',
   eq(owner.length, 1, 'one note for the owner');
   eq([owner[0].title, owner[0].body], ['Advance ahead of pay', 'VerifyPA RanAhead has been given ₹400 more than earned so far this month.'], 'copy');
   eq((await notesFor(c.counter, 'pay_ran_ahead', ranE)).length, 0, 'none for the giver');
+  eq(JSON.parse(owner[0].data).cycle_start, pc().cycleFor(require('../utils/time').todayStr(), 1).start, 'cycle_start in the note');
 });
 
 check('ran ahead: an advance under earned so far creates no note', async () => {
@@ -1272,6 +1274,37 @@ check('reminders: a locked month sends nothing', async () => {
   eq(await runPayReminders(db, '2026-10-07', { userIds: [e] }), 0, 'nothing');
 });
 
+check('reminders: tomorrow is not sent for a locked month', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderLockedTmrw' });
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const l = await lock(c, e);
+  assert(l.status === 200, `lock ${l.status} ${JSON.stringify(l.body)}`);
+  const { runPayReminders } = require('../utils/pay-reminders');
+  eq(await runPayReminders(db, '2026-10-06', { userIds: [e] }), 0, 'nothing');
+});
+
+check('reminders: only the earliest open month is reminded', async () => {
+  const db = await getDb();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderOrder', from: '2026-09-01' });
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const { runPayReminders } = require('../utils/pay-reminders');
+  eq(await runPayReminders(db, '2026-10-06', { userIds: [e] }), 0, 'October is not the earliest open month');
+  eq(await runPayReminders(db, '2026-09-06', { userIds: [e] }), 1, 'September is');
+});
+
+check('reminders: two runs at once send once', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderRace' });
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const { runPayReminders } = require('../utils/pay-reminders');
+  const out = await Promise.all([runPayReminders(db, '2026-10-06', { userIds: [e] }), runPayReminders(db, '2026-10-06', { userIds: [e] })]);
+  eq(out[0] + out[1], 1, 'sent once');
+  eq((await notesFor(c.owner, 'pay_reminder', e)).length, 1, 'one note');
+});
+
 check('payslip: /pay/mine returns only the caller own cycle', async () => {
   const c = await getCast();
   const mine = await api('GET', '/pay/mine', ranE);
@@ -1281,6 +1314,7 @@ check('payslip: /pay/mine returns only the caller own cycle', async () => {
   assert(Array.isArray(d.cycles) && d.cycles.length >= 1, 'cycles list');
   eq(Object.keys(d.cycles[0]).sort(), ['due', 'end', 'locked', 'paid_total', 'start'], 'cycle keys');
   assert(!JSON.stringify(d).includes('VerifyPA Counter'), 'giver name hidden');
+  assert(!('can_lock' in d), 'no can_lock for the person');
   assert(!('advance_limit' in d) && !JSON.stringify(d).includes('advance_limit'), 'no advance limit');
   const other = await api('GET', '/pay/mine', c.counter);
   eq([other.status, other.body.data], [200, { on_account: false }], 'someone not on the account');

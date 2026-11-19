@@ -5,6 +5,7 @@
 const pc = require('./pay-cycle');
 const pa = require('./pay-account');
 const { todayStr, nowTimeStr } = require('./time');
+const { withMoneyTx } = require('../config/database-async');
 const { createNotification } = require('../routes/notifications');
 
 const inr = (n) => `₹${Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -35,7 +36,10 @@ async function checkRanAhead(db, userId, giverId, today = todayStr()) {
     const card = await loadAccountCard(db, userId);
     if (!card) return false;
     const cycleDay = Number(card.cycle_start_day) || 1;
+    // Landing rule of computeCycle: the later of today's cycle and the go-live cycle, then the first open one.
+    const goLive = pc.cycleFor(card.pay_account_from, cycleDay).start;
     let start = pc.cycleFor(today, cycleDay).start;
+    if (start < goLive) start = goLive;
     let r = await pa.computeCycle(db, userId, start, { today });
     for (let i = 0; r.locked && i < 12; i++) {
       start = pc.nextCycleStart(start, cycleDay);
@@ -48,7 +52,7 @@ async function checkRanAhead(db, userId, giverId, today = todayStr()) {
       title: 'Advance ahead of pay',
       body: `${card.name} has been given ${inr(over)} more than earned so far this month.`,
       type: 'pay_ran_ahead',
-      data: { screen: 'PayAccount', userId: Number(userId) },
+      data: { screen: 'PayAccount', userId: Number(userId), cycle_start: start },
     });
     return true;
   } catch (err) {
@@ -77,30 +81,34 @@ async function runPayReminders(db, today = todayStr(), opts = {}) {
       if (!card) continue;
       const cycleDay = Number(card.cycle_start_day) || 1;
       const payday = card.payday == null ? null : Number(card.payday);
-      const cur = pc.cycleFor(today, cycleDay);
-      const cycles = [
-        pc.cycleFor(pc.addDays(cur.start, -1), cycleDay), cur,
-        pc.cycleFor(pc.nextCycleStart(cur.start, cycleDay), cycleDay),
-      ];
-      for (const cycle of cycles) {
-        if (cycle.start < card.pay_account_from) continue;
-        const day = pc.paydayFor(cycle, payday, cycleDay);
-        const when = day === today ? 'today' : (day === tomorrow ? 'tomorrow' : null);
-        if (!when) continue;
-        const action = `${when}:${cycle.start}`;
-        const done = await db.prepare("SELECT 1 AS x FROM audit_logs WHERE entity_type = 'pay_reminder' AND entity_id = ? AND action = ?").get(userId, action);
-        if (done) continue;
-        const r = await pa.computeCycle(db, userId, cycle.start, { today });
-        if (r.locked) continue; // already closed, nothing to pay
-        if (when === 'today' && !(Number(r.due) > 0)) continue;
-        const body = when === 'tomorrow' ? `${card.name}'s pay is due tomorrow` : `${card.name}'s pay is due today: ${inr(r.due)}`;
-        await notifyOwners(db, { title: 'Pay due', body, type: 'pay_reminder', data: { screen: 'PayAccount', userId, cycleStart: cycle.start } });
-        await db.prepare(`
+      // Only the earliest open cycle on the account (from go-live) is ever
+      // reminded: months lock in order, so pay goes there first.
+      const lockedRows = await db.prepare("SELECT to_char(cycle_start, 'YYYY-MM-DD') AS s FROM pay_cycles WHERE user_id = ? AND locked_at IS NOT NULL").all(userId);
+      const locked = new Set(lockedRows.map((r) => r.s));
+      let cycle = pc.cycleFor(card.pay_account_from, cycleDay);
+      for (let i = 0; locked.has(cycle.start) && i < 600; i++) cycle = pc.cycleFor(pc.nextCycleStart(cycle.start, cycleDay), cycleDay);
+      const day = pc.paydayFor(cycle, payday, cycleDay);
+      const when = day === today ? 'today' : (day === tomorrow ? 'tomorrow' : null);
+      if (!when) continue;
+      const action = `${when}:${cycle.start}`;
+      const r = await pa.computeCycle(db, userId, cycle.start, { today });
+      if (r.locked) continue;
+      if (when === 'today' && !(Number(r.due) > 0)) continue;
+      // Claim first, under a per-person lock, so two runs at once send once.
+      const claimed = await withMoneyTx(async (tx) => {
+        await tx.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, ?)) x').get(7305, userId);
+        const done = await tx.prepare("SELECT 1 AS x FROM audit_logs WHERE entity_type = 'pay_reminder' AND entity_id = ? AND action = ?").get(userId, action);
+        if (done) return false;
+        await tx.prepare(`
           INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
           VALUES ('pay_reminder', ?, NULL, ?, NULL, ?, CURRENT_TIMESTAMP)
         `).run(userId, action, JSON.stringify({ cycle_start: cycle.start, payday: day }));
-        sent++;
-      }
+        return true;
+      });
+      if (!claimed) continue;
+      const body = when === 'tomorrow' ? `${card.name}'s pay is due tomorrow` : `${card.name}'s pay is due today: ${inr(r.due)}`;
+      await notifyOwners(db, { title: 'Pay due', body, type: 'pay_reminder', data: { screen: 'PayAccount', userId, cycleStart: cycle.start } });
+      sent++;
     } catch (err) {
       console.error('pay reminder failed for user', p.user_id, err.message);
     }
