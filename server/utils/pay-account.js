@@ -1,0 +1,295 @@
+// Staff pay account: the calculation (PR 4, plan
+// docs/superpowers/plans/2026-11-19-pay-account.md Task 2; spec
+// 2026-11-16-staff-pay-account-design.md §7.2 and §13).
+//
+// computeCycleFromData(input) is pure: it works out one pay cycle from data
+// already loaded. loadCycle(db, ...) builds that input from the database, and
+// computeCycle(db, ...) returns a locked cycle frozen snapshot or a fresh
+// calculation. Works with either async DB handle (getDb() or a withMoneyTx tx).
+//
+// Money is worked in paise (integers) and returned as rupees with 2 decimals.
+// Day-based amounts are rounded once: round(salary_paise x days / 30), never
+// a per-day rate times days (keeps 5000 x 13 days at 2166.67, spec §13.10).
+const pc = require('./pay-cycle');
+const { findPartialDays } = require('./shift-work');
+const { todayStr } = require('./time');
+
+const toPaise = (n) => Math.round((Number(n) || 0) * 100);
+const rupees = (p) => Math.round(p) / 100;
+const dayPaise = (salaryPaise, days) => Math.round((salaryPaise * days) / 30);
+const dateStr = (v) => (v ? String(v).slice(0, 10) : null);
+const sumPaise = (rows) => rows.reduce((s, r) => s + toPaise(r.amount), 0);
+
+const LEAVE_CHOICES = ['lapse', 'carry', 'pay'];
+
+function advanceLabel(a) {
+  let base = 'Advance';
+  if (a.source === 'old_expense') base = 'Paid earlier as an expense';
+  else if (a.source === 'shopping_money') base = 'Shopping money taken from pay';
+  return a.given_by_name ? `${base}, given by ${a.given_by_name}` : base;
+}
+
+// Salary for the cycle: the new salary once its start is on or before the cycle start.
+function cycleSalary(card, cycle) {
+  const from = dateStr(card.next_salary_from);
+  if (card.next_monthly_salary != null && from && from <= cycle.start) return Number(card.next_monthly_salary);
+  return Number(card.monthly_salary) || 0;
+}
+
+function computeCycleFromData(input) {
+  const { card, cycle, today } = input;
+  const leaveChoice = LEAVE_CHOICES.includes(input.leaveChoice) ? input.leaveChoice : 'lapse';
+  const salary = cycleSalary(card, cycle);
+  const salaryP = toPaise(salary);
+
+  // The stay: the cycle clipped to pay_start_date / pay_end_date.
+  const payStart = dateStr(card.pay_start_date);
+  const payEnd = dateStr(card.pay_end_date);
+  const stayFrom = payStart && payStart > cycle.start ? payStart : cycle.start;
+  const stayTo = payEnd && payEnd < cycle.end ? payEnd : cycle.end;
+  const stayDays = stayFrom <= stayTo ? pc.daysBetween(stayFrom, stayTo) : 0;
+  const full = stayFrom === cycle.start && stayTo === cycle.end;
+
+  const present = new Set((input.presentDates || []).map(dateStr));
+  const partial = new Set((input.partialDates || []).map(dateStr));
+  const marks = input.marks || {};
+
+  // Day by day. A mark wins; then attendance; then future; else off.
+  const days = [];
+  let presentAll = 0; let presentToDate = 0; // present + future, present up to today
+  let offAll = 0; let offToDate = 0;
+  let halfAll = 0; let halfToDate = 0;
+  let stayToDate = 0;
+  for (let d = cycle.start; d <= cycle.end; d = pc.addDays(d, 1)) {
+    const mark = marks[d] || null;
+    let kind;
+    if (d < stayFrom || d > stayTo) kind = 'outside';
+    else if (mark === 'present') kind = 'present';
+    else if (mark === 'half') kind = 'half';
+    else if (mark === 'leave' || mark === 'absent') kind = 'off';
+    else if (present.has(d)) kind = 'present';
+    else if (d > today) kind = 'future';
+    else kind = 'off';
+    days.push({ date: d, kind, marked: mark, partial_candidate: partial.has(d) });
+
+    if (kind === 'outside') continue;
+    const soFar = d <= today;
+    if (soFar) stayToDate += 1;
+    if (kind === 'present' || kind === 'future') { presentAll += 1; if (soFar && kind === 'present') presentToDate += 1; }
+    else if (kind === 'half') { halfAll += 1; if (soFar) halfToDate += 1; }
+    else if (kind === 'off') { offAll += 1; if (soFar) offToDate += 1; }
+  }
+
+  const leaveCarriedIn = Number(input.leaveCarriedIn) || 0;
+  const paidLeaveAvailable = full ? (Number(card.paid_leaves_per_month) || 0) + leaveCarriedIn : 0;
+
+  let daysCut; let earnedP; let earnedToDateP; let unusedLeave = 0;
+  if (full) {
+    // Full stay (§13.7): salary minus the days cut; never below 0.
+    daysCut = Math.max(0, offAll - paidLeaveAvailable) + 0.5 * halfAll;
+    earnedP = Math.max(0, salaryP - dayPaise(salaryP, daysCut));
+    const cutToDate = Math.max(0, offToDate - paidLeaveAvailable) + 0.5 * halfToDate;
+    earnedToDateP = Math.min(earnedP, Math.max(0, dayPaise(salaryP, stayToDate - cutToDate)));
+    unusedLeave = Math.max(0, paidLeaveAvailable - offAll);
+  } else {
+    // Partial stay (§13.10): paid per day, no paid leaves, every day off unpaid.
+    daysCut = offAll + 0.5 * halfAll;
+    earnedP = dayPaise(salaryP, presentAll + 0.5 * halfAll);
+    earnedToDateP = dayPaise(salaryP, presentToDate + 0.5 * halfToDate);
+  }
+
+  const lines = input.lines || [];
+  const ofKind = (k) => lines.filter((l) => l.kind === k);
+  const bonusP = sumPaise(ofKind('bonus'));
+  // Fine lines are stored negative (signed as they add to Due); shown positive.
+  const fineP = ofKind('fine').reduce((s, l) => s + Math.abs(toPaise(l.amount)), 0);
+  const correctionsP = sumPaise(ofKind('correction'));
+  const carriedP = toPaise(input.carriedIn) + sumPaise(ofKind('carry'));
+  const kmP = sumPaise(ofKind('km_carry'));
+  // A leave_pay line (written at Lock) is the leave pay; otherwise preview it from the choice.
+  const leavePayLines = ofKind('leave_pay');
+  const leavePayP = leavePayLines.length
+    ? sumPaise(leavePayLines)
+    : (leaveChoice === 'pay' ? dayPaise(salaryP, unusedLeave) : 0);
+
+  const given = (input.advances || []).map((a) => ({
+    id: a.id, date: dateStr(a.date), amount: rupees(toPaise(a.amount)), label: advanceLabel(a),
+  }));
+  const givenP = (input.advances || []).reduce((s, a) => s + toPaise(a.amount), 0);
+  const paid = ofKind('salary').map((l) => ({
+    id: l.id, amount: rupees(toPaise(l.amount)), method: l.method || null, created_at: l.created_at || null,
+  }));
+  const paidP = sumPaise(ofKind('salary'));
+
+  const dueP = earnedP + bonusP - fineP + correctionsP + carriedP + leavePayP + kmP - givenP - paidP;
+
+  return {
+    salary: rupees(salaryP),
+    day_rate: rupees(Math.round(salaryP / 30)),
+    stay: { from: stayFrom, to: stayTo, full, days: stayDays },
+    days,
+    days_off: offAll,
+    half_days: halfAll,
+    paid_leave_available: paidLeaveAvailable,
+    days_cut: daysCut,
+    earned: rupees(earnedP),
+    earned_to_date: rupees(earnedToDateP),
+    unused_leave: unusedLeave,
+    leave_pay: rupees(leavePayP),
+    bonus: rupees(bonusP),
+    fine: rupees(fineP),
+    corrections: rupees(correctionsP),
+    carried: rupees(carriedP),
+    km_carry: rupees(kmP),
+    given,
+    given_total: rupees(givenP),
+    paid,
+    paid_total: rupees(paidP),
+    due: rupees(dueP),
+    leave_carried_out: leaveChoice === 'carry' ? unusedLeave : 0,
+  };
+}
+
+// ─── Loading from the database ───────────────────────────────
+
+function parseJson(text, fallback) {
+  if (text == null || text === '') return fallback;
+  try { return JSON.parse(text); } catch { return fallback; }
+}
+
+// Everything about the person that does not depend on the cycle, loaded once
+// per computeCycle call (and shared by the walk back through open cycles).
+async function loadPerson(db, userId) {
+  const card = await db.prepare(`
+    SELECT monthly_salary, next_monthly_salary, to_char(next_salary_from, 'YYYY-MM-DD') AS next_salary_from,
+           paid_leaves_per_month, cycle_start_day, payday,
+           to_char(pay_start_date, 'YYYY-MM-DD') AS pay_start_date,
+           to_char(pay_end_date, 'YYYY-MM-DD') AS pay_end_date,
+           to_char(pay_account_from, 'YYYY-MM-DD') AS pay_account_from
+    FROM employee_salaries WHERE user_id = ?
+  `).get(userId);
+  if (!card) {
+    const e = new Error('No salary card for this person.');
+    e.code = 'NO_SALARY_CARD';
+    throw e;
+  }
+  const startDay = Number(card.cycle_start_day) || 1;
+
+  const cycleRows = await db.prepare(`
+    SELECT to_char(cycle_start, 'YYYY-MM-DD') AS cycle_start, locked_at, leave_choice, leave_carried,
+           closing_balance, snapshot
+    FROM pay_cycles WHERE user_id = ?
+  `).all(userId);
+  const cycles = new Map(cycleRows.map((r) => [r.cycle_start, r]));
+  const isLocked = (start) => { const r = cycles.get(start); return !!(r && r.locked_at); };
+
+  // Advances already settled elsewhere: counted in a locked snapshot, or in a carry line.
+  const settled = new Set();
+  for (const r of cycleRows) {
+    if (!r.locked_at) continue;
+    const snap = parseJson(r.snapshot, {});
+    for (const id of (snap && Array.isArray(snap.counted_advance_ids) ? snap.counted_advance_ids : [])) settled.add(Number(id));
+  }
+  const carryLines = await db.prepare("SELECT advance_ids FROM pay_lines WHERE user_id = ? AND kind = 'carry'").all(userId);
+  for (const l of carryLines) {
+    const list = parseJson(l.advance_ids, []);
+    for (const id of (Array.isArray(list) ? list : [])) settled.add(Number(id));
+  }
+
+  // Each remaining advance goes to the cycle of its date, or the earliest unlocked one after it.
+  const byCycle = new Map();
+  if (card.pay_account_from) {
+    const advances = await db.prepare(`
+      SELECT a.id, to_char(a.date, 'YYYY-MM-DD') AS date, a.amount, a.source, u.name AS given_by_name
+      FROM salary_advances a LEFT JOIN users u ON u.id = a.given_by
+      WHERE a.user_id = ? AND a.status IN ('approved', 'repaid') AND a.date >= CAST(? AS date)
+      ORDER BY a.date, a.id
+    `).all(userId, card.pay_account_from);
+    for (const a of advances) {
+      if (settled.has(Number(a.id))) continue;
+      let start = pc.cycleFor(a.date, startDay).start;
+      while (isLocked(start)) start = pc.nextCycleStart(start, startDay);
+      if (!byCycle.has(start)) byCycle.set(start, []);
+      byCycle.get(start).push({ id: Number(a.id), date: a.date, amount: Number(a.amount), source: a.source || null, given_by_name: a.given_by_name || null });
+    }
+  }
+
+  return { userId, card, startDay, cycles, isLocked, advancesByCycle: byCycle };
+}
+
+// Open cycles walked back before finding a locked one or the go-live start;
+// 20 years of monthly cycles, only a guard against a bad loop.
+const MAX_WALK_BACK = 240;
+
+async function buildInput(db, person, cycleStart, opts, depth) {
+  const { userId, card, startDay, cycles, isLocked } = person;
+  const cycle = pc.cycleFor(dateStr(cycleStart), startDay);
+  const today = opts.today || todayStr();
+  const row = cycles.get(cycle.start);
+
+  const lines = await db.prepare(`
+    SELECT id, kind, amount, method, reason, advance_ids, expense_id, salary_payment_id, register_id, created_at
+    FROM pay_lines WHERE user_id = ? AND cycle_start = CAST(? AS date) ORDER BY created_at, id
+  `).all(userId, cycle.start);
+
+  const markRows = await db.prepare(`
+    SELECT to_char(date, 'YYYY-MM-DD') AS date, mark FROM pay_day_marks
+    WHERE user_id = ? AND date >= CAST(? AS date) AND date <= CAST(? AS date)
+  `).all(userId, cycle.start, cycle.end);
+  const marks = {};
+  for (const m of markRows) marks[m.date] = m.mark;
+
+  // Attendance: a date with any clock_in is present (status is always 'present' here).
+  const attendance = await db.prepare(`
+    SELECT to_char(date, 'YYYY-MM-DD') AS date, clock_in FROM attendance
+    WHERE user_id = ? AND date >= CAST(? AS date) AND date <= CAST(? AS date) ORDER BY date
+  `).all(userId, cycle.start, cycle.end);
+  const presentDates = [...new Set(attendance.filter((a) => a.clock_in).map((a) => a.date))];
+  // Same shift query as POST /staff/payroll/calculate.
+  const shift = await db.prepare(
+    'SELECT shift_start, shift_end, shift_segments FROM employee_shifts WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC, id DESC LIMIT 1'
+  ).get(userId);
+  const partialDates = findPartialDays(attendance, shift || null).map((p) => p.date);
+
+  // What comes in from the previous cycle.
+  const prevStart = pc.cycleFor(pc.addDays(cycle.start, -1), startDay).start;
+  const prevRow = cycles.get(prevStart);
+  let carriedIn = 0;
+  let leaveCarriedIn = 0;
+  if (isLocked(prevStart)) {
+    carriedIn = Number(prevRow.closing_balance) || 0;
+    leaveCarriedIn = Number(prevRow.leave_carried) || 0;
+  } else if (card.pay_account_from && prevStart >= card.pay_account_from && depth < MAX_WALK_BACK) {
+    const prev = await buildInput(db, person, prevStart, { today }, depth + 1);
+    carriedIn = computeCycleFromData(prev.input).due;
+  }
+
+  const leaveChoice = opts.leaveChoice || (row && row.leave_choice) || 'lapse';
+
+  return {
+    locked: isLocked(cycle.start),
+    input: {
+      card, cycle, today, presentDates, partialDates, marks, leaveCarriedIn, carriedIn,
+      advances: person.advancesByCycle.get(cycle.start) || [],
+      lines, leaveChoice,
+    },
+  };
+}
+
+// opts: { today?, leaveChoice? } (leaveChoice overrides the stored one, for Lock).
+async function loadCycle(db, userId, cycleStart, opts = {}) {
+  const person = await loadPerson(db, userId);
+  return buildInput(db, person, cycleStart, opts, 0);
+}
+
+async function computeCycle(db, userId, cycleStart, opts = {}) {
+  const person = await loadPerson(db, userId);
+  const start = pc.cycleFor(dateStr(cycleStart), person.startDay).start;
+  if (person.isLocked(start)) {
+    return { ...parseJson(person.cycles.get(start).snapshot, {}), locked: true };
+  }
+  const { input } = await buildInput(db, person, start, opts, 0);
+  return { ...computeCycleFromData(input), locked: false };
+}
+
+module.exports = { computeCycleFromData, loadCycle, computeCycle, advanceLabel };

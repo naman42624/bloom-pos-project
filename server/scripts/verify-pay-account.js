@@ -3,6 +3,7 @@
  * Verification of the staff pay account (PR 4,
  * docs/superpowers/plans/2026-11-19-pay-account.md).
  *   Task 1: schema, pay-cycle.js dates, salary card and go-live.
+ *   Task 2: computeCycle (pure checks) and loadCycle advance assignment.
  * Later tasks add their own sections below; keep each section's checks
  * together and register anything they create in the created* lists so
  * cleanup() removes it.
@@ -347,6 +348,250 @@ check('inactive person: refused like a non-staff person', async () => {
   eq(r.status, own.status, 'same status as the owner (not staff)');
   eq(r.body && r.body.message, own.body && own.body.message, 'same message');
   eq((await api('GET', `/pay/card/${e}`, c.owner)).status, own.status, 'GET too');
+});
+
+// ══ Task 2: computeCycleFromData (pure), values from spec §10 and §13.10 ══
+const pa = () => require('../utils/pay-account');
+// Every date from a to b, both included.
+function datesFrom(a, b) {
+  const out = [];
+  for (let d = a; d <= b; d = pc().addDays(d, 1)) out.push(d);
+  return out;
+}
+const NOV = { start: '2026-11-01', end: '2026-11-30' };
+const NOV_DAYS = datesFrom(NOV.start, NOV.end);
+// A ₹5,000 card on the account, a 30-day November, today after the end.
+function baseInput(over = {}) {
+  const { card, ...rest } = over;
+  return {
+    card: {
+      monthly_salary: 5000, next_monthly_salary: null, next_salary_from: null,
+      paid_leaves_per_month: 0, cycle_start_day: 1, payday: null,
+      pay_start_date: null, pay_end_date: null, pay_account_from: '2026-10-01',
+      ...(card || {}),
+    },
+    cycle: NOV, today: '2026-12-05', presentDates: NOV_DAYS, partialDates: [], marks: {},
+    leaveCarriedIn: 0, carriedIn: 0, advances: [], lines: [], leaveChoice: 'lapse',
+    ...rest,
+  };
+}
+const without = (...ds) => NOV_DAYS.filter((d) => !ds.includes(d));
+
+check('cycle: full month, no leave = salary', async () => {
+  const r = pa().computeCycleFromData(baseInput());
+  eq(r.salary, 5000, 'salary');
+  eq(r.day_rate, 166.67, 'day_rate');
+  eq(r.stay, { from: '2026-11-01', to: '2026-11-30', full: true, days: 30 }, 'stay');
+  eq(r.days.length, 30, 'days listed');
+  eq(r.days[0], { date: '2026-11-01', kind: 'present', marked: null, partial_candidate: false }, 'day shape');
+  eq(r.days_off, 0, 'days_off');
+  eq(r.days_cut, 0, 'days_cut');
+  eq(r.earned, 5000, 'earned');
+  eq(r.earned_to_date, 5000, 'earned_to_date');
+  eq(r.due, 5000, 'due');
+});
+
+check('cycle: 2 paid leaves, 4 days off (2 Sundays) = 2 days cut', async () => {
+  // 8 and 15 Nov 2026 are Sundays.
+  const r = pa().computeCycleFromData(baseInput({ card: { paid_leaves_per_month: 2 }, presentDates: without('2026-11-08', '2026-11-15', '2026-11-10', '2026-11-11') }));
+  eq(r.days_off, 4, 'days_off');
+  eq(r.paid_leave_available, 2, 'paid_leave_available');
+  eq(r.days_cut, 2, 'days_cut');
+  eq(r.earned, 4666.67, 'earned');
+  eq(r.unused_leave, 0, 'unused_leave');
+  eq(r.days.find((d) => d.date === '2026-11-08').kind, 'off', 'Sunday off');
+});
+
+check('cycle: a half day marked half = 0.5 day cut; an unmarked candidate stays present', async () => {
+  const r = pa().computeCycleFromData(baseInput({ marks: { '2026-11-10': 'half' }, partialDates: ['2026-11-10', '2026-11-12'] }));
+  eq(r.half_days, 1, 'half_days');
+  eq(r.days_off, 0, 'days_off');
+  eq(r.days_cut, 0.5, 'days_cut');
+  eq(r.earned, 4916.67, 'earned'); // 500000 - round(500000 x 0.5 / 30)
+  eq(r.days.find((d) => d.date === '2026-11-10'), { date: '2026-11-10', kind: 'half', marked: 'half', partial_candidate: true }, 'marked day');
+  eq(r.days.find((d) => d.date === '2026-11-12'), { date: '2026-11-12', kind: 'present', marked: null, partial_candidate: true }, 'candidate day');
+});
+
+check('cycle: marks win; leave and absent are both off', async () => {
+  const r = pa().computeCycleFromData(baseInput({
+    presentDates: without('2026-11-03'),
+    marks: { '2026-11-03': 'present', '2026-11-04': 'leave', '2026-11-05': 'absent' },
+  }));
+  eq(r.days.find((d) => d.date === '2026-11-03').kind, 'present', 'present mark on a day with no attendance');
+  eq(r.days.find((d) => d.date === '2026-11-04').kind, 'off', 'leave');
+  eq(r.days.find((d) => d.date === '2026-11-05').kind, 'off', 'absent');
+  eq(r.days_off, 2, 'days_off');
+});
+
+check('cycle: joiner on the 16th, 4 leaves, 13 present, 2 Sundays off = 2166.67 (§13.10)', async () => {
+  // 22 and 29 Nov 2026 are Sundays.
+  const present = datesFrom('2026-11-16', '2026-11-30').filter((d) => d !== '2026-11-22' && d !== '2026-11-29');
+  const r = pa().computeCycleFromData(baseInput({ card: { paid_leaves_per_month: 4, pay_start_date: '2026-11-16' }, presentDates: present, leaveCarriedIn: 1 }));
+  eq(r.stay, { from: '2026-11-16', to: '2026-11-30', full: false, days: 15 }, 'stay');
+  eq(r.paid_leave_available, 0, 'no paid leave in a partial stay');
+  eq(r.days_off, 2, 'days_off');
+  eq(r.earned, 2166.67, 'earned');
+  eq(r.unused_leave, 0, 'unused_leave');
+  eq(r.days.find((d) => d.date === '2026-11-15').kind, 'outside', 'before joining');
+  eq(r.due, 2166.67, 'due');
+});
+
+check('cycle: leaver on the 10th, present to then = 10 days', async () => {
+  const r = pa().computeCycleFromData(baseInput({ card: { pay_end_date: '2026-11-10' } }));
+  eq(r.stay, { from: '2026-11-01', to: '2026-11-10', full: false, days: 10 }, 'stay');
+  eq(r.earned, 1666.67, 'earned');
+  eq(r.days.find((d) => d.date === '2026-11-11').kind, 'outside', 'after leaving');
+  eq(r.days.filter((d) => d.kind === 'outside').length, 20, 'outside days');
+});
+
+check('cycle: partial stay, a half day counts 0.5 present', async () => {
+  const r = pa().computeCycleFromData(baseInput({ card: { pay_end_date: '2026-11-10' }, marks: { '2026-11-02': 'half' } }));
+  eq(r.earned, 1583.33, 'earned'); // round(500000 x 9.5 / 30)
+});
+
+check('cycle: carried-in leave, 2 + 1 carried and 3 days off = 0 cut', async () => {
+  const r = pa().computeCycleFromData(baseInput({ card: { paid_leaves_per_month: 2 }, leaveCarriedIn: 1, presentDates: without('2026-11-10', '2026-11-11', '2026-11-12') }));
+  eq(r.paid_leave_available, 3, 'paid_leave_available');
+  eq(r.days_cut, 0, 'days_cut');
+  eq(r.earned, 5000, 'earned');
+});
+
+check('cycle: unused leave, lapse / carry / pay', async () => {
+  const inp = (leaveChoice) => baseInput({ card: { paid_leaves_per_month: 2 }, leaveChoice });
+  const pay = pa().computeCycleFromData(inp('pay'));
+  eq(pay.unused_leave, 2, 'unused');
+  eq(pay.leave_pay, 333.33, 'leave_pay');
+  eq(pay.due, 5333.33, 'due with leave pay');
+  eq(pay.leave_carried_out, 0, 'not carried');
+  const carry = pa().computeCycleFromData(inp('carry'));
+  eq([carry.leave_pay, carry.leave_carried_out, carry.due], [0, 2, 5000], 'carry');
+  const lapse = pa().computeCycleFromData(inp('lapse'));
+  eq([lapse.leave_pay, lapse.leave_carried_out, lapse.due], [0, 0, 5000], 'lapse');
+  const dflt = pa().computeCycleFromData({ ...inp('lapse'), leaveChoice: undefined });
+  eq([dflt.leave_pay, dflt.leave_carried_out], [0, 0], 'default is lapse');
+});
+
+check('cycle: a Sunday off with 0 leaves is cut', async () => {
+  const r = pa().computeCycleFromData(baseInput({ presentDates: without('2026-11-08') }));
+  eq(r.days_cut, 1, 'days_cut');
+  eq(r.earned, 4833.33, 'earned');
+});
+
+check('cycle: ₹5,000 and an advance of 500 = due 4500', async () => {
+  const r = pa().computeCycleFromData(baseInput({ advances: [{ id: 7, date: '2026-11-04', amount: '500.00', source: 'old_expense', given_by_name: 'Owner' }] }));
+  eq(r.given_total, 500, 'given_total');
+  eq(r.given.length, 1, 'given');
+  eq([r.given[0].id, r.given[0].date, r.given[0].amount], [7, '2026-11-04', 500], 'given line');
+  assert(typeof r.given[0].label === 'string' && r.given[0].label.length > 0, 'given label');
+  eq(r.due, 4500, 'due');
+});
+
+check('cycle: overpaid, earned 5000 and paid 5300 = due -300', async () => {
+  const r = pa().computeCycleFromData(baseInput({ lines: [
+    { id: 1, kind: 'salary', amount: '3000.00', method: 'upi', created_at: '2026-11-30 10:00:00' },
+    { id: 2, kind: 'salary', amount: 2300, method: 'cash', created_at: '2026-12-01 10:00:00' },
+  ] }));
+  eq(r.paid_total, 5300, 'paid_total');
+  eq(r.paid, [
+    { id: 1, amount: 3000, method: 'upi', created_at: '2026-11-30 10:00:00' },
+    { id: 2, amount: 2300, method: 'cash', created_at: '2026-12-01 10:00:00' },
+  ], 'paid');
+  eq(r.due, -300, 'due');
+});
+
+check('cycle: bonus, fine, correction, carry, km and leave pay lines', async () => {
+  const r = pa().computeCycleFromData(baseInput({ carriedIn: -100, lines: [
+    { id: 1, kind: 'bonus', amount: 200 }, { id: 2, kind: 'fine', amount: -100 },
+    { id: 3, kind: 'correction', amount: -50 }, { id: 4, kind: 'correction', amount: 20 },
+    { id: 5, kind: 'carry', amount: -400, advance_ids: '[1,2]' }, { id: 6, kind: 'km_carry', amount: 30.5 },
+  ] }));
+  eq([r.bonus, r.fine, r.corrections, r.carried, r.km_carry], [200, 100, -30, -500, 30.5], 'line totals');
+  eq(r.due, 5000 + 200 - 100 - 30 - 500 + 30.5, 'due');
+  // A recorded leave_pay line (written at Lock) is the leave pay; never counted twice.
+  const lp = pa().computeCycleFromData(baseInput({ card: { paid_leaves_per_month: 2 }, leaveChoice: 'pay', lines: [{ id: 9, kind: 'leave_pay', amount: 333.33 }] }));
+  eq([lp.leave_pay, lp.due], [333.33, 5333.33], 'leave_pay line not doubled');
+});
+
+check('cycle: mid-cycle preview, today 10 Nov = earned 5000, to date 1666.67', async () => {
+  const r = pa().computeCycleFromData(baseInput({ today: '2026-11-10', presentDates: datesFrom('2026-11-01', '2026-11-10') }));
+  eq(r.earned, 5000, 'earned');
+  eq(r.earned_to_date, 1666.67, 'earned_to_date');
+  eq(r.days_off, 0, 'future days are not off');
+  eq(r.days.find((d) => d.date === '2026-11-11').kind, 'future', 'future kind');
+  eq(r.due, 5000, 'due');
+});
+
+check('cycle: mid-cycle, a day off so far is cut in earned_to_date too', async () => {
+  const r = pa().computeCycleFromData(baseInput({ today: '2026-11-10', presentDates: datesFrom('2026-11-01', '2026-11-09') }));
+  eq(r.days_cut, 1, 'days_cut');
+  eq(r.earned, 4833.33, 'earned');
+  eq(r.earned_to_date, 1500, 'earned_to_date'); // round(500000 x 9 / 30)
+});
+
+check('cycle: next salary applies from its cycle only', async () => {
+  const card = { next_monthly_salary: '6000.00', next_salary_from: '2026-12-01' };
+  const nov = pa().computeCycleFromData(baseInput({ card }));
+  eq(nov.salary, 5000, 'Nov salary');
+  const dec = { start: '2026-12-01', end: '2026-12-31' };
+  const r = pa().computeCycleFromData(baseInput({ card, cycle: dec, today: '2027-01-05', presentDates: datesFrom(dec.start, dec.end) }));
+  eq(r.salary, 6000, 'Dec salary');
+  eq(r.earned, 6000, 'a full 31-day cycle earns exactly the salary');
+  eq(r.earned_to_date, 6000, 'earned_to_date capped at earned');
+});
+
+// ══ Task 2: loadCycle advance assignment (live DB) ══
+async function makeAccountEmp(db) {
+  const c = await getCast();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Cycle' });
+  await makeSalary(db, e, 5000);
+  await db.prepare("UPDATE employee_salaries SET cycle_start_day = 1, pay_account_from = '2026-10-01' WHERE user_id = ?").run(e);
+  return { c, e };
+}
+const ids = (input) => input.advances.map((a) => Number(a.id)).sort((x, y) => x - y);
+
+check('loadCycle: an advance in an open October lands in October', async () => {
+  const db = await getDb();
+  const { e } = await makeAccountEmp(db);
+  const a = await makeAdvance(db, e, { amount: 500, date: '2026-10-15' });
+  await makeAdvance(db, e, { amount: 80, status: 'pending', date: '2026-10-16' });
+  await makeAdvance(db, e, { amount: 90, date: '2026-09-20' }); // before the account
+  const oct = await pa().loadCycle(db, e, '2026-10-01');
+  eq(oct.locked, false, 'October open');
+  eq(ids(oct.input), [a], 'October advances');
+  eq(Number(oct.input.advances[0].amount), 500, 'amount');
+  const nov = await pa().loadCycle(db, e, '2026-11-01');
+  eq(ids(nov.input), [], 'November advances');
+  // October open: November carries October computed due (no attendance: all off, earned 0, minus 500).
+  eq(nov.input.carriedIn, -500, 'carriedIn from the open October');
+  const before = await pa().loadCycle(db, e, '2026-09-01');
+  eq(before.input.carriedIn, 0, 'nothing carried before the account');
+  const res = await pa().computeCycle(db, e, '2026-10-01');
+  eq([res.locked, res.given_total, res.due], [false, 500, -500], 'computeCycle October');
+});
+
+check('loadCycle: an advance dated in a locked October lands in November', async () => {
+  const db = await getDb();
+  const { c, e } = await makeAccountEmp(db);
+  const snap = { due: 123, counted_advance_ids: [], marker: 'frozen' };
+  await db.prepare(
+    "INSERT INTO pay_cycles (user_id, cycle_start, cycle_end, locked_at, locked_by, leave_choice, leave_carried, closing_balance, snapshot) VALUES (?, '2026-10-01', '2026-10-31', CURRENT_TIMESTAMP, ?, 'carry', 1.5, 123, ?)"
+  ).run(e, c.owner, JSON.stringify(snap));
+  const a = await makeAdvance(db, e, { amount: 500, date: '2026-10-15' });
+  const counted = await makeAdvance(db, e, { amount: 40, date: '2026-11-03' });
+  const carried = await makeAdvance(db, e, { amount: 60, date: '2026-11-04' });
+  await db.prepare("UPDATE pay_cycles SET snapshot = ? WHERE user_id = ? AND cycle_start = '2026-10-01'")
+    .run(JSON.stringify({ ...snap, counted_advance_ids: [counted] }), e);
+  await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, advance_ids, created_by) VALUES (?, '2026-11-01', 'carry', -60, ?, ?)")
+    .run(e, JSON.stringify([carried]), c.owner);
+  const oct = await pa().loadCycle(db, e, '2026-10-01');
+  eq(oct.locked, true, 'October locked');
+  eq(ids(oct.input), [], 'October gets nothing new');
+  const nov = await pa().loadCycle(db, e, '2026-11-01');
+  eq(ids(nov.input), [a], 'November gets the October advance, not counted or carried ones');
+  eq(nov.input.carriedIn, 123, 'carriedIn = closing balance');
+  eq(nov.input.leaveCarriedIn, 1.5, 'leaveCarriedIn');
+  const frozen = await pa().computeCycle(db, e, '2026-10-01');
+  eq([frozen.locked, frozen.marker, frozen.due], [true, 'frozen', 123], 'locked cycle returns the snapshot');
 });
 
 async function cleanup() {
