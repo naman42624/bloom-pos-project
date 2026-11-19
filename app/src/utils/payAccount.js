@@ -314,3 +314,18 @@ export function payOrderNote(view) {
 export function serverWords(err, fallback) {
   return (err && err.body && err.body.message) || (err && err.message) || fallback;
 }
+
+// Take shopping money is offered only when it fits in this pay:
+// shopping total <= due + km carry (applied), in paise.
+export function shoppingFits(shoppingTotal, due, kmPaise) {
+  const s = toPaise(shoppingTotal);
+  return s > 0 && s <= toPaise(due) + Math.round(Number(kmPaise) || 0);
+}
+export const shoppingTooBigLine = (total) => `Shopping money ${inr(total)} is more than what is due. It stays open.`;
+
+// Old Payroll disburse refused because the person is on the pay account
+// (409 PAY_ACCOUNT_MESSAGE): the screen opens Pay account instead.
+export function isOnPayAccountRefusal(err) {
+  const text = (err && ((err.body && err.body.message) || err.raw_message)) || '';
+  return !!err && err.status === 409 && / is on the new pay account\. Pay from Pay account → /.test(text);
+}

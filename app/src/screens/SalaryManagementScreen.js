@@ -12,7 +12,7 @@ import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTake
 import { payrollKmView, kmApplyDefault, kmDisburseFields } from '../utils/riderKm';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import { salaryTargetId } from '../utils/staffMoney';
-import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay } from '../utils/payAccount';
+import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay, isOnPayAccountRefusal } from '../utils/payAccount';
 
 const SALARY_TYPES = [
   { label: 'Monthly', value: 'monthly' },
@@ -531,7 +531,11 @@ export default function SalaryManagementScreen() {
         fetchPayrollHistory();
       } catch (e) {
         const again = calculateAgainMessage(e);
-        if (e && e.code === 'CHANGED') {
+        if (isOnPayAccountRefusal(e)) {
+          // The pay people list did not load, so the row still said Pay.
+          setPayrollModal(false);
+          navigation.navigate('PayAccount', { userId: payrollCalc.user.id, name: payrollCalc.user.name });
+        } else if (e && e.code === 'CHANGED') {
           // The km balance moved since Calculate: get the figures again.
           showAlert('Figures changed', e.raw_message || e.message);
           handleCalculatePayroll();
@@ -707,8 +711,19 @@ export default function SalaryManagementScreen() {
                 Set salaries first to use payroll.
               </Text>
             ) : (
-              salaries.map(s => (
-                <TouchableOpacity key={s.id} style={styles.card} onPress={() => openPayrollModal(s)}>
+              salaries.map(s => {
+                // On the pay account: old Payroll refuses them, so open their pay account instead.
+                const onPay = !!payPeople[s.user_id];
+                return (
+                <TouchableOpacity
+                  key={s.id}
+                  style={styles.card}
+                  onPress={() => (onPay
+                    ? navigation.navigate('PayAccount', { userId: s.user_id, name: s.user_name })
+                    : openPayrollModal(s))}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${s.user_name}, ${onPay ? 'Open pay' : 'Pay'}`}
+                >
                   <View style={styles.cardHeader}>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.cardName}>{s.user_name}</Text>
@@ -724,12 +739,13 @@ export default function SalaryManagementScreen() {
                       )}
                     </View>
                     <View style={[styles.payBtn]}>
-                      <Ionicons name="cash" size={20} color={Colors.success} />
-                      <Text style={{ color: Colors.success, fontSize: FontSize.sm, fontWeight: '600' }}>Pay</Text>
+                      <Ionicons name={onPay ? 'wallet-outline' : 'cash'} size={20} color={Colors.success} />
+                      <Text style={{ color: Colors.success, fontSize: FontSize.sm, fontWeight: '600' }}>{onPay ? 'Open pay' : 'Pay'}</Text>
                     </View>
                   </View>
                 </TouchableOpacity>
-              ))
+                );
+              })
             )}
           </View>
 

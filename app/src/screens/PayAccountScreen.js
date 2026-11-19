@@ -26,11 +26,12 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 import { bumpActivity } from '../hooks/useIdleLock';
 import OpenRegisterSheet from '../components/OpenRegisterSheet';
 import { takeFromPayLabel } from '../utils/staffMoney';
+import { extractShopDateKey } from '../utils/datetime';
 import { payrollKmView } from '../utils/riderKm';
 import {
   shortDay, cycleLabel, dueLine, nextMark, breakdownRows, sortPeople, daysToShow, dayRowLabel, dayName, markName,
   payAmountDefault, checkPayAmount, canPayAndLock, buildPayBody, buildLineBody, lineText, leaveChoices,
-  pickShop, isRegisterClosed, payOrderNote, serverWords,
+  pickShop, isRegisterClosed, payOrderNote, serverWords, shoppingFits, shoppingTooBigLine,
 } from '../utils/payAccount';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -201,8 +202,12 @@ function PersonPay({ userId, name }) {
   const canLock = isEarliest && !!view.can_lock;
   const kmPaise = view.km ? Number(view.km.carried_paise) || 0 : 0;
   const shopping = Number(view.shopping_total) || 0;
-  const payParams = { due: r.due, shoppingTotal: shopping, take, kmPaise, applyKm };
-  const km = payrollKmView(view.km, name, toPaise(r.due) - (take ? toPaise(shopping) : 0), applyKm);
+  // Shopping money is offered only when it fits in this pay (due + km applied).
+  const kmFirst = payrollKmView(view.km, name, toPaise(r.due), applyKm);
+  const takeFits = shoppingFits(shopping, r.due, kmFirst && kmFirst.applied ? kmPaise : 0);
+  const takeOn = take && takeFits;
+  const payParams = { due: r.due, shoppingTotal: shopping, take: takeOn, kmPaise, applyKm };
+  const km = payrollKmView(view.km, name, toPaise(r.due) - (takeOn ? toPaise(shopping) : 0), applyKm);
   const shopList = (locations || []).filter((l) => l && l.id != null);
   const days = daysToShow(r.days, showAll);
   const lines = view.lines || [];
@@ -222,7 +227,14 @@ function PersonPay({ userId, name }) {
     setPaySheet(true);
   };
   const toggleTake = () => { const v = !take; setTake(v); resetAmount({ take: v }); };
-  const toggleKm = () => { const v = !applyKm; setApplyKm(v); resetAmount({ applyKm: v }); };
+  const toggleKm = () => {
+    const v = !applyKm;
+    // Unticking km can make the shopping money no longer fit: untick it too.
+    const stillFits = shoppingFits(shopping, r.due, v ? kmPaise : 0);
+    setApplyKm(v);
+    if (!stillFits) setTake(false);
+    resetAmount({ applyKm: v, take: take && stillFits });
+  };
 
   const sendPay = async (body, andLock) => {
     setBusy(true);
@@ -268,7 +280,7 @@ function PersonPay({ userId, name }) {
     if (!shopId) { setAmountError('Pick a shop for this payment.'); return; }
     setAmountError('');
     await sendPay(buildPayBody({
-      cycleStart, paise: chk.paise, method, due: r.due, locationId: shopId, take, shoppingTotal: shopping, applyKm: applyKm && !!km && km.canApply, kmPaise,
+      cycleStart, paise: chk.paise, method, due: r.due, locationId: shopId, take: takeOn, shoppingTotal: shopping, applyKm: applyKm && !!km && km.canApply, kmPaise,
     }), andLock);
   });
   const typedPaise = checkPayAmount(amountText, payParams).paise;
@@ -301,6 +313,7 @@ function PersonPay({ userId, name }) {
         await reload();
       } catch (e) {
         showAlert('Day not changed', serverWords(e, 'Could not change the day. Try again.'));
+        if (e && e.status === 409) await reload();
       } finally {
         setMarkBusy(null);
       }
@@ -323,7 +336,14 @@ function PersonPay({ userId, name }) {
       setLineKind(null);
       await reload();
     } catch (e) {
-      setLineError(serverWords(e, 'Could not save. Try again.'));
+      if (e && e.status === 409) {
+        // Locked meanwhile: say so and show the month as it is now.
+        setLineKind(null);
+        showAlert('Not saved', serverWords(e, 'Could not save. Try again.'));
+        await reload();
+      } else {
+        setLineError(serverWords(e, 'Could not save. Try again.'));
+      }
     } finally {
       setBusy(false);
     }
@@ -489,7 +509,9 @@ function PersonPay({ userId, name }) {
             <Text style={styles.cardTitle}>Paid this month</Text>
             {r.paid.map((p) => (
               <View key={p.id} style={styles.listRow}>
-                <Text style={[styles.listMain, { flex: 1 }]}>{p.method ? p.method.toUpperCase() : 'Paid'}</Text>
+                <Text style={[styles.listMain, { flex: 1 }]}>
+                  {[shortDay(extractShopDateKey(p.created_at)), p.method ? p.method.toUpperCase() : 'Paid'].filter(Boolean).join(' · ')}
+                </Text>
                 <Text style={styles.listAmount}>{inr(p.amount)}</Text>
               </View>
             ))}
@@ -575,9 +597,9 @@ function PersonPay({ userId, name }) {
           </>
         )}
 
-        {shopping > 0 && (
-          <CheckRow checked={take} onPress={toggleTake} label={takeFromPayLabel(shopping)} />
-        )}
+        {shopping > 0 && (takeFits
+          ? <CheckRow checked={takeOn} onPress={toggleTake} label={takeFromPayLabel(shopping)} />
+          : <Text style={styles.hint}>{shoppingTooBigLine(shopping)}</Text>)}
         {km && km.carry !== 0 && (
           <View>
             <CheckRow

@@ -230,4 +230,20 @@ t('serverWords: server copy, else the plain network message', () => {
   assert.strictEqual(h.serverWords({ status: 0, raw_message: 'TypeError: Failed to fetch', message: 'No internet.' }, 'f'), 'No internet.');
   assert.strictEqual(h.serverWords(null, 'f'), 'f');
 });
+t('shoppingFits and its line', () => {
+  assert.strictEqual(h.shoppingFits(500, 500, 0), true);
+  assert.strictEqual(h.shoppingFits(500.01, 500, 0), false);
+  assert.strictEqual(h.shoppingFits(600, 500, 10000), true);
+  assert.strictEqual(h.shoppingFits(600, 500, -100), false);
+  assert.strictEqual(h.shoppingFits(0, 500, 0), false);
+  assert.strictEqual(h.shoppingTooBigLine(1200), 'Shopping money ₹1,200 is more than what is due. It stays open.');
+});
+t('isOnPayAccountRefusal: only the exact 409', () => {
+  const msg = 'Asha is on the new pay account. Pay from Pay account → Asha.';
+  assert.strictEqual(h.isOnPayAccountRefusal({ status: 409, body: { message: msg } }), true);
+  assert.strictEqual(h.isOnPayAccountRefusal({ status: 409, raw_message: msg }), true);
+  assert.strictEqual(h.isOnPayAccountRefusal({ status: 400, body: { message: msg } }), false);
+  assert.strictEqual(h.isOnPayAccountRefusal({ status: 409, body: { message: 'Shopping money changed' } }), false);
+  assert.strictEqual(h.isOnPayAccountRefusal(null), false);
+});
 console.log(`${n}/${n} passed`);
