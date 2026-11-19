@@ -827,9 +827,9 @@ const createdRegisterIds = [];
 function skip(msg) { const e = new Error(msg); e.skip = true; return e; }
 
 // A person on the account from October (cycle day 1), every October day marked present.
-async function makePayEmp(db, { name = 'VerifyPA Pay', salary = 5000, role = 'counter_staff', leaves = 0, from = OCT } = {}) {
+async function makePayEmp(db, { name = 'VerifyPA Pay', salary = 5000, role = 'counter_staff', leaves = 0, from = OCT, location = TEST_LOCATION_ID } = {}) {
   const c = await getCast();
-  const e = await makeUser(db, { role, name });
+  const e = await makeUser(db, { role, name, location });
   await makeSalary(db, e, salary);
   await db.prepare('UPDATE employee_salaries SET cycle_start_day = 1, paid_leaves_per_month = ?, pay_account_from = CAST(? AS date) WHERE user_id = ?').run(leaves, from, e);
   await db.prepare(`
@@ -985,7 +985,7 @@ check('pay: cash needs an open register; the drawer goes down by the amount', as
   }
 });
 
-check('pay: overpay refused; shopping money taken from pay; overpaid month carries minus', async () => {
+check('pay: overpay refused; shopping money taken from pay lowers the limit', async () => {
   const db = await getDb();
   const { c, e } = await makePayEmp(db);
   await makeAdvance(db, e, { amount: 500, date: '2026-10-10' });
@@ -993,20 +993,59 @@ check('pay: overpay refused; shopping money taken from pay; overpaid month carri
   eq([over.status, over.body.message], [400, PAY_AMOUNT], 'more than due');
   const mo = await db.prepare(`INSERT INTO staff_money_out (location_id, user_id, amount, payment_method, given_by, status)
     VALUES (?, ?, 300, 'upi', ?, 'open') RETURNING id`).get(TEST_LOCATION_ID, e, c.owner);
-  const stale = await pay(c, e, { amount: 4500, expected_due: 4500, take_shopping: { expected_total: 250 } });
+  const stale = await pay(c, e, { amount: 4200, expected_due: 4500, take_shopping: { expected_total: 250 } });
   eq([stale.status, stale.body.message], [409, 'Shopping money changed since you calculated — tap Calculate again.'], 'stale take');
-  // Handed over 4500 (the due before the take); the take adds a 300 advance: due -300.
-  const r = await pay(c, e, { amount: 4500, expected_due: 4500, take_shopping: { expected_total: 300 } });
+  // Limit = due - take = 4200: handing over 4500 with a 300 take would overpay.
+  const overTake = await pay(c, e, { amount: 4500, expected_due: 4500, take_shopping: { expected_total: 300 } });
+  eq([overTake.status, overTake.body.message], [400, PAY_AMOUNT], 'amount over due - take');
+  eq((await rowsOf('SELECT status FROM staff_money_out WHERE id = ?', mo.id))[0].status, 'open', 'refused take writes nothing');
+  const r = await pay(c, e, { amount: 4200, expected_due: 4500, take_shopping: { expected_total: 300 } });
   eq(r.status, 201, 'pay with take ' + JSON.stringify(r.body));
-  eq(r.body.data.due_after, -300, 'due after = due - take - amount');
+  eq(r.body.data.due_after, 0, 'due after = due - take - amount');
   const line = (await rowsOf('SELECT status FROM staff_money_out WHERE id = ?', mo.id))[0];
   eq(line.status, 'to_salary', 'shopping line taken');
   const sa = await rowsOf("SELECT to_char(date, 'YYYY-MM-DD') AS d, amount, status FROM salary_advances WHERE user_id = ? AND source = 'shopping_money'", e);
   eq([sa.length, sa[0].d, Number(sa[0].amount), sa[0].status], [1, '2026-10-31', 300, 'approved'], 'shopping money advance in this month');
+});
+
+check('lock: an overpaid month carries minus into the next', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  eq((await pay(c, e, { amount: 5000, expected_due: 5000 })).status, 201, 'paid in full');
+  // An advance given after the full pay, dated in October: October is overpaid by 300.
+  await makeAdvance(db, e, { amount: 300, date: '2026-10-25' });
+  eq((await cycleOf(c, e)).result.due, -300, 'October due -300');
   const lk = await lock(c, e);
   eq(lk.status, 200, 'lock ' + JSON.stringify(lk.body));
   eq(Number((await rowsOf('SELECT closing_balance FROM pay_cycles WHERE user_id = ?', e))[0].closing_balance), -300, 'closing -300');
   eq((await cycleOf(c, e, '2026-11-01')).result.carried, -300, 'November carried -300');
+});
+
+check('pay: only the earliest open month can be paid', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db);
+  const nov = await cycleOf(c, e, '2026-11-01');
+  assert((await cycleOf(c, e)).result.due > 0, 'October has something due');
+  const r = await api('POST', `/pay/${e}/pay`, c.owner, { cycle_start: '2026-11-01', method: 'upi', amount: 100, expected_due: nov.result.due });
+  eq([r.status, r.body.message], [400, "Pay 1 Oct's month first, then lock it."], 'November refused');
+  eq((await rowsOf('SELECT id FROM pay_lines WHERE user_id = ?', e)).length, 0, 'nothing written');
+  eq((await pay(c, e, { amount: 100, expected_due: 5000 })).status, 201, 'October ok');
+  eq((await lock(c, e)).status, 200, 'lock October');
+  const nov2 = await cycleOf(c, e, '2026-11-01');
+  const ok = await api('POST', `/pay/${e}/pay`, c.owner, { cycle_start: '2026-11-01', method: 'upi', amount: 100, expected_due: nov2.result.due });
+  eq(ok.status, 201, 'November once October is locked ' + JSON.stringify(ok.body));
+});
+
+check('pay: a payment needs a shop', async () => {
+  const db = await getDb();
+  const { c, e } = await makePayEmp(db, { location: null, name: 'VerifyPA NoShop' });
+  const r = await pay(c, e, { amount: 100, expected_due: 5000 });
+  eq([r.status, r.body.message], [400, 'Pick a shop for this payment.'], 'no shop');
+  const bad = await pay(c, e, { amount: 100, expected_due: 5000, location_id: 99999999 });
+  eq([bad.status, bad.body.message], [400, 'Pick a shop for this payment.'], 'unknown shop');
+  const picked = await pay(c, e, { amount: 100, expected_due: 5000, location_id: TEST_LOCATION_ID });
+  eq(picked.status, 201, 'picked shop ' + JSON.stringify(picked.body));
+  eq((await rowsOf('SELECT location_id FROM expenses WHERE employee_id = ?', e)).map((x) => Number(x.location_id)), [TEST_LOCATION_ID], 'expense in the book');
 });
 
 check('lock: early 400, past month locks, advance repaid, next carries, again 409', async () => {

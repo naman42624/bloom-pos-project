@@ -921,5 +921,5 @@ module.exports = router;
 // Reused by the pay account (routes/pay.js).
 module.exports.takeShoppingFromPay = takeShoppingFromPay;
 module.exports.PAYROLL_MESSAGES = {
-  STALE_TAKE_MESSAGE, BAD_TAKE_MESSAGE, KM_RIDER_ONLY_MESSAGE, KM_MORE_THAN_PAY_MESSAGE, PAY_ACCOUNT_MESSAGE,
+  STALE_TAKE_MESSAGE, BAD_TAKE_MESSAGE, KM_RIDER_ONLY_MESSAGE, PAY_ACCOUNT_MESSAGE,
 };

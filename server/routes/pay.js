@@ -509,7 +509,8 @@ const PICK_MONTH_PAY_MESSAGE = 'Pick a month to pay.';
 const PICK_MONTH_LOCK_MESSAGE = 'Pick a month to lock.';
 const PAY_METHOD_MESSAGE = 'Pick Cash, UPI or Bank.';
 const LEAVE_CHOICE_MESSAGE = 'Pick what happens to unused leave: Lapse, Carry or Pay.';
-const NO_SHOP_MESSAGE = 'Pick the shop to pay cash from, or pay by UPI or Bank.';
+const NO_SHOP_MESSAGE = 'Pick a shop for this payment.';
+const PAY_EARLIEST_MESSAGE = (dm) => `Pay ${dm}'s month first, then lock it.`;
 const KM_PART_MESSAGE = 'Pay at least the km balance owed with this pay, or untick Apply to this pay.';
 const PAY_METHODS = ['cash', 'upi', 'bank'];
 const LEAVE_CHOICES = ['lapse', 'carry', 'pay'];
@@ -561,8 +562,8 @@ async function lockOwedAdvances(tx, userId) {
 //              km_carry line with this signed amount, so it adds to due.
 //   take     = open shopping money when take_shopping; it becomes an approved
 //              shopping_money advance dated in this cycle, so it is given.
-//   amount   = the money handed over (cash or transfer): 0 < amount <= due + carry.
-//   due after = due + carry - take - amount (it can go below 0 by at most the take).
+//   amount   = the money handed over (cash or transfer): 0 < amount <= due + carry - take.
+//   due after = due + carry - take - amount (never below 0 from a Pay).
 router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
   try {
     const userId = parseId(req.params.userId);
@@ -609,13 +610,19 @@ router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
       const ul = await db.prepare('SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1').get(userId);
       locationId = ul ? Number(ul.location_id) : null;
     }
-    if (b.method === 'cash' && !locationId) throw httpError(400, NO_SHOP_MESSAGE);
+    // Every payment lands in the expense book as a Salary expense, so it needs a shop.
+    if (!locationId) throw httpError(400, NO_SHOP_MESSAGE);
 
     const ownerId = req.user.id;
     const today = todayStr();
     const out = await withMoneyTx(async (tx) => {
-      const { cycle } = await openAccountCycle(tx, userId, user.name, b.cycle_start, PICK_MONTH_PAY_MESSAGE);
+      const { cycle, cycleDay, from } = await openAccountCycle(tx, userId, user.name, b.cycle_start, PICK_MONTH_PAY_MESSAGE);
       if (cycle.start > today) throw httpError(400, PICK_MONTH_PAY_MESSAGE);
+      // Only the earliest unlocked month can be paid: a later one carries the
+      // earlier month live due, so paying both would pay that due twice.
+      let earliest = pc.cycleFor(from, cycleDay).start;
+      while (earliest < cycle.start && await isLockedCycle(tx, userId, earliest)) earliest = pc.nextCycleStart(earliest, cycleDay);
+      if (earliest !== cycle.start) throw httpError(400, PAY_EARLIEST_MESSAGE(pc.dayMonth(earliest)));
 
       const carryP = wantsKm ? await lockCarryForPayroll(tx, userId, expectedKmP) : 0;
       let takeLines = [];
@@ -631,7 +638,7 @@ router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
       const result = await pa.computeCycle(tx, userId, cycle.start);
       const dueP = toPaise(result.due);
       if (dueP !== expectedP) throw httpError(409, DUE_CHANGED_MESSAGE);
-      if (amountP > dueP + carryP) throw httpError(400, PAY_AMOUNT_MESSAGE);
+      if (amountP > dueP + carryP - takeP) throw httpError(400, PAY_AMOUNT_MESSAGE);
       // The salary expense holds the salary part only; the km part is booked
       // on the rider km settlement row (as disburse), which register close counts.
       const salaryPartP = amountP - carryP;
@@ -639,15 +646,12 @@ router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
       const amount = amountP / 100;
       const registerId = register ? Number(register.id) : null;
 
-      let expenseId = null;
-      if (locationId) {
-        const ex = await tx.prepare(`
-          INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id, register_id)
-          VALUES (?, 'salary', ?, ?, ?, ?, ?, ?, ?)
-        `).run(locationId, salaryPartP / 100, `Salary — ${user.name} (${pc.dayMonth(cycle.start)}–${pc.dayMonth(cycle.end)})`,
-          b.method, today, ownerId, userId, registerId);
-        expenseId = Number(ex.lastInsertRowid);
-      }
+      const ex = await tx.prepare(`
+        INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id, register_id)
+        VALUES (?, 'salary', ?, ?, ?, ?, ?, ?, ?)
+      `).run(locationId, salaryPartP / 100, `Salary — ${user.name} (${pc.dayMonth(cycle.start)}–${pc.dayMonth(cycle.end)})`,
+        b.method, today, ownerId, userId, registerId);
+      const expenseId = Number(ex.lastInsertRowid);
       // All the cash handed over leaves the drawer (salary and km part).
       if (register) await moveSessionCash(tx, registerId, -amount);
 
@@ -800,5 +804,5 @@ module.exports.MESSAGES = {
   CYCLE_DAY_LOCKED_MESSAGE, AFTER_LAST_PAID_MESSAGE, LOCKED_MESSAGE, BEFORE_ACCOUNT_MESSAGE, NOT_ON_ACCOUNT_MESSAGE,
   LINE_INPUT_MESSAGE, PICK_MONTH_VIEW_MESSAGE, PICK_MONTH_ADD_MESSAGE, LINE_GONE_MESSAGE, LINE_KIND_MESSAGE,
   DUE_CHANGED_MESSAGE, PAY_AMOUNT_MESSAGE, LOCK_EARLY_MESSAGE, LOCK_ORDER_MESSAGE, PICK_MONTH_PAY_MESSAGE,
-  PICK_MONTH_LOCK_MESSAGE, PAY_METHOD_MESSAGE, LEAVE_CHOICE_MESSAGE, NO_SHOP_MESSAGE, KM_PART_MESSAGE,
+  PICK_MONTH_LOCK_MESSAGE, PAY_METHOD_MESSAGE, LEAVE_CHOICE_MESSAGE, NO_SHOP_MESSAGE, KM_PART_MESSAGE, PAY_EARLIEST_MESSAGE,
 };
