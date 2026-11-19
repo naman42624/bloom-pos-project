@@ -430,7 +430,7 @@ async function payslipFor(db, user, startQuery, self) {
     const cy = pc.cycleFor(start, cycleDay);
     cycles.push({ start: cy.start, end: cy.end, locked: !!r.locked, due: r.due, paid_total: r.paid_total });
   }
-  const out = { on_account: true, ...data, cycles };
+  const out = { on_account: true, ...data, closed_on: await closedOnFor(db, Number(user.id), data.cycle.start), cycles };
   if (self) {
     out.result = { ...out.result, given: (out.result.given || []).map((g) => ({ ...g, label: String(g.label || '').replace(/, given by .*$/, '') })) };
     delete out.can_lock;
@@ -608,6 +608,15 @@ async function lockOwedAdvances(tx, userId) {
   `).all(userId);
 }
 
+// Shop day a cycle was locked, or null. Shared by the owner cycle view and the payslip.
+async function closedOnFor(db, userId, cycleStart) {
+  const lockedRow = await db.prepare(`
+    SELECT to_char(locked_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS at FROM pay_cycles
+    WHERE user_id = ? AND cycle_start = CAST(? AS date) AND locked_at IS NOT NULL
+  `).get(userId, cycleStart);
+  return lockedRow ? todayStr(parseServerDate(lockedRow.at)) : null;
+}
+
 // What the owner cycle screen needs beside the figures (Task 8), read only:
 //   lines                bonus, fine and correction lines (with ids, to remove);
 //   closed_on            shop day the cycle was locked, else null;
@@ -625,11 +634,7 @@ async function ownerCycleExtras(db, user, s, view) {
     ORDER BY created_at, id
   `).all(userId, view.cycle.start);
   const lines = lineRows.map((l) => ({ id: Number(l.id), kind: l.kind, amount: toPaise(l.amount) / 100, reason: l.reason || '' }));
-  const lockedRow = await db.prepare(`
-    SELECT to_char(locked_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS at FROM pay_cycles
-    WHERE user_id = ? AND cycle_start = CAST(? AS date) AND locked_at IS NOT NULL
-  `).get(userId, view.cycle.start);
-  const closedOn = lockedRow ? todayStr(parseServerDate(lockedRow.at)) : null;
+  const closedOn = await closedOnFor(db, userId, view.cycle.start);
   const current = pc.cycleFor(todayStr(), cycleDay).start;
   let earliest = pc.cycleFor(from, cycleDay).start;
   while (earliest < current && await isLockedCycle(db, userId, earliest)) earliest = pc.nextCycleStart(earliest, cycleDay);

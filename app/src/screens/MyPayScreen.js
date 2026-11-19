@@ -20,6 +20,14 @@ import {
 } from '../utils/payAccount';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+// Plain-words captions under some breakdown labels.
+const CAPTIONS = {
+  Carried: 'Left from last month',
+  Given: 'Money you already took',
+  Corrections: 'Changes the owner made',
+  'Rider km': 'Your km money',
+  'Leave pay': 'Pay for leave you did not take',
+};
 const TONE_COLOR = { due: Colors.primaryDark, zero: Colors.secondaryDark, over: Colors.info };
 
 export default function MyPayScreen() {
@@ -64,6 +72,8 @@ export default function MyPayScreen() {
   const locked = !!view.locked;
   const due = dueLine(r.due);
   const { prev, next } = payslipNeighbours(view.cycles, view.cycle.start);
+  // Paid leave days that covered days off (full month only; a part month has none).
+  const leaveUsed = r.stay && r.stay.full ? Math.min(Number(r.days_off) || 0, Number(r.paid_leave_available) || 0) : 0;
   const days = daysToShow(r.days, showAll);
   const goTo = (start) => { if (start) { setShowAll(false); load(start); } };
 
@@ -108,7 +118,7 @@ export default function MyPayScreen() {
         {locked && (
           <View style={styles.closedChip}>
             <Ionicons name="lock-closed" size={16} color={Colors.textSecondary} />
-            <Text style={styles.closedText}>Closed on {shortDay(view.closed_on)}</Text>
+            <Text style={styles.closedText}>{view.closed_on ? `Closed on ${shortDay(view.closed_on)}` : 'Month closed'}</Text>
           </View>
         )}
       </View>
@@ -117,12 +127,18 @@ export default function MyPayScreen() {
         <Text style={styles.cardTitle}>How this is worked out</Text>
         {breakdownRows(r).map((row) => (
           <View key={row.label} style={[styles.bRow, row.sign === '=' && styles.bRowTotal]}>
-            <Text style={[styles.bLabel, row.sign === '=' && styles.bStrong]}>{row.label}</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.bLabel, row.sign === '=' && styles.bStrong]}>{row.label}</Text>
+              {!!CAPTIONS[row.label] && <Text style={styles.caption}>{CAPTIONS[row.label]}</Text>}
+            </View>
             <Text style={[styles.bValue, row.sign === '=' && styles.bStrong]}>{rowSignText(row, r.due)}{inr(row.amount)}</Text>
           </View>
         ))}
         {Number(r.days_cut) > 0 && (
-          <Text style={styles.hint}>{r.days_cut} day{Number(r.days_cut) === 1 ? '' : 's'} cut · paid leave {r.paid_leave_available || 0}</Text>
+          <Text style={styles.hint}>{r.days_cut} {Number(r.days_cut) === 1 ? 'day' : 'days'} cut</Text>
+        )}
+        {leaveUsed > 0 && (
+          <Text style={styles.hint}>{leaveUsed} paid leave {leaveUsed === 1 ? 'day' : 'days'} used</Text>
         )}
       </View>
 
@@ -205,6 +221,7 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },
   bRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: Spacing.xs },
   bRowTotal: { borderTopWidth: 1, borderTopColor: Colors.border, marginTop: Spacing.xs, paddingTop: Spacing.sm },
+  caption: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
   bLabel: { fontSize: FontSize.md, color: Colors.textSecondary },
   bValue: { fontSize: FontSize.md, color: Colors.text, fontVariant: ['tabular-nums'] },
   bStrong: { fontWeight: '800', color: Colors.text },

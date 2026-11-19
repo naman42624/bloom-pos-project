@@ -1037,6 +1037,8 @@ check('cycle GET: owner extras (lines, earliest open month, shop, shopping, clos
   eq((await lock(c, e)).status, 200, 'locked');
   const after = await cycleOf(c, e);
   eq([after.locked, after.closed_on, after.lines.length], [true, todayStr(), 1], 'October closed today, lines kept');
+  const mineLocked = await api('GET', `/pay/mine?start=${OCT}`, e);
+  eq([mineLocked.status, mineLocked.body.data.locked, mineLocked.body.data.closed_on], [200, true, todayStr()], 'payslip of a locked month has closed_on');
   eq((await cycleOf(c, e, '2026-11-01')).earliest_open_start, '2026-11-01', 'November is now the earliest open month');
   const self = await api('GET', `/pay/${e}/payslip?start=${OCT}`, c.owner);
   eq([self.status, 'lines' in self.body.data, 'shopping_total' in self.body.data], [200, false, false], 'payslip unchanged');
