@@ -814,7 +814,7 @@ router.get('/salary-advances', authorize('owner', 'manager', 'employee', 'counte
 });
 
 // Mark advance repaid (must be before /:action route)
-router.put('/salary-advance/:id/repay', authorize('owner', 'manager'), (req, res) => {
+router.put('/salary-advance/:id/repay', authorize('owner', 'manager'), async (req, res) => {
   try {
     const db = getDb();
     const { amount } = req.body;
@@ -822,6 +822,17 @@ router.put('/salary-advance/:id/repay', authorize('owner', 'manager'), (req, res
 
     if (!advance) {
       return res.status(404).json({ success: false, message: 'Advance not found.' });
+    }
+
+    // Pay account (final review I2): its advances are settled on the pay
+    // account (given lines, the opening carry and Lock), never repaid here.
+    const adb = await getAsyncDb();
+    const onAccount = await adb.prepare(`
+      SELECT u.name FROM employee_salaries s JOIN users u ON u.id = s.user_id
+      WHERE s.user_id = ? AND s.pay_account_from IS NOT NULL LIMIT 1
+    `).get(advance.user_id);
+    if (onAccount) {
+      return res.status(409).json({ success: false, message: `This advance is on ${onAccount.name}'s pay account. Add a correction there instead.` });
     }
 
     if (advance.status !== 'approved') {

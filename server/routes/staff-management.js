@@ -232,6 +232,17 @@ router.post('/salaries', authorize('owner'), (req, res) => {
 
     const existing = db.prepare('SELECT * FROM employee_salaries WHERE user_id = ?').get(user_id);
 
+    // Pay account (final review M7): the salary of a person on it changes
+    // only on the salary card (PUT /api/pay/card), which applies it from the
+    // next pay month.
+    if (existing && existing.pay_account_from) {
+      const samePay = Math.round(Number(monthly_salary) * 100) === Math.round(Number(existing.monthly_salary) * 100);
+      const sameType = (salary_type || 'monthly') === existing.salary_type;
+      if (!samePay || !sameType) {
+        return res.status(409).json({ success: false, message: 'This person is on the pay account. Change their salary on the salary card.' });
+      }
+    }
+
     if (existing) {
       // Record history
       db.prepare(`

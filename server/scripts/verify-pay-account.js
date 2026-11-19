@@ -111,10 +111,14 @@ check('nextCycleStart', async () => {
   eq(pc().nextCycleStart('2026-12-05', 5), '2027-01-05', 'across the year');
 });
 
+// Pay is after the month (final review I5): the first date after the cycle end with that day.
 check('paydayFor', async () => {
-  eq(pc().paydayFor({ start: '2026-11-05', end: '2026-12-04' }, 1, 5), '2026-12-01', 'payday 1, cycle day 5');
-  eq(pc().paydayFor({ start: '2026-11-05', end: '2026-12-04' }, null, 5), '2026-11-05', 'null payday = start day');
-  eq(pc().paydayFor({ start: '2026-11-01', end: '2026-11-30' }, 7, 1), '2026-11-07', 'payday 7, cycle day 1');
+  eq(pc().paydayFor({ start: '2026-11-05', end: '2026-12-04' }, 1, 5), '2027-01-01', 'payday 1, cycle day 5');
+  eq(pc().paydayFor({ start: '2026-11-05', end: '2026-12-04' }, null, 5), '2026-12-05', 'null payday = start day');
+  eq(pc().paydayFor({ start: '2026-11-01', end: '2026-11-30' }, 7, 1), '2026-12-07', 'payday 7, cycle day 1');
+  eq(pc().paydayFor({ start: '2026-11-01', end: '2026-11-30' }, 1, 1), '2026-12-01', 'payday 1 = the day after the end');
+  eq(pc().paydayFor({ start: '2026-12-10', end: '2027-01-09' }, 9, 10), '2027-02-09', 'the end day itself is not after the end');
+  eq(pc().paydayFor({ start: '2026-12-10', end: '2027-01-09' }, 15, 10), '2027-01-15', 'across the year');
 });
 
 check('daysBetween and isSunday', async () => {
@@ -1274,13 +1278,15 @@ check('reminders: tomorrow and today, each once however often it runs', async ()
   await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
   const { runPayReminders } = require('../utils/pay-reminders');
   const only = { userIds: [e] };
-  eq(await runPayReminders(db, '2026-10-05', only), 0, 'two days before');
-  eq(await runPayReminders(db, '2026-10-06', only), 1, 'tomorrow, first run');
-  eq(await runPayReminders(db, '2026-10-06', only), 0, 'tomorrow, second run');
+  // October's pay is after October: payday 7 is 7 Nov.
+  eq(await runPayReminders(db, '2026-10-06', only), 0, 'not inside the month itself');
+  eq(await runPayReminders(db, '2026-11-05', only), 0, 'two days before');
+  eq(await runPayReminders(db, '2026-11-06', only), 1, 'tomorrow, first run');
+  eq(await runPayReminders(db, '2026-11-06', only), 0, 'tomorrow, second run');
   let notes = await notesFor(c.owner, 'pay_reminder', e);
   eq(notes.map((n) => n.body), ["VerifyPA Reminder's pay is due tomorrow"], 'tomorrow copy');
-  eq(await runPayReminders(db, '2026-10-07', only), 1, 'today, first run');
-  eq(await runPayReminders(db, '2026-10-07', only), 0, 'today, second run');
+  eq(await runPayReminders(db, '2026-11-07', only), 1, 'today, first run');
+  eq(await runPayReminders(db, '2026-11-07', only), 0, 'today, second run');
   notes = await notesFor(c.owner, 'pay_reminder', e);
   eq(notes.length, 2, 'two notes in all');
   assert(/^VerifyPA Reminder's pay is due today: ₹[\d,.]+$/.test(notes[1].body), 'today copy ' + notes[1].body);
@@ -1296,7 +1302,7 @@ check('reminders: a locked month sends nothing', async () => {
   const l = await lock(c, e);
   assert(l.status === 200, `lock ${l.status} ${JSON.stringify(l.body)}`);
   const { runPayReminders } = require('../utils/pay-reminders');
-  eq(await runPayReminders(db, '2026-10-07', { userIds: [e] }), 0, 'nothing');
+  eq(await runPayReminders(db, '2026-11-07', { userIds: [e] }), 0, 'nothing');
 });
 
 check('reminders: tomorrow is not sent for a locked month', async () => {
@@ -1307,7 +1313,7 @@ check('reminders: tomorrow is not sent for a locked month', async () => {
   const l = await lock(c, e);
   assert(l.status === 200, `lock ${l.status} ${JSON.stringify(l.body)}`);
   const { runPayReminders } = require('../utils/pay-reminders');
-  eq(await runPayReminders(db, '2026-10-06', { userIds: [e] }), 0, 'nothing');
+  eq(await runPayReminders(db, '2026-11-06', { userIds: [e] }), 0, 'nothing');
 });
 
 check('reminders: only the earliest open month is reminded', async () => {
@@ -1315,8 +1321,8 @@ check('reminders: only the earliest open month is reminded', async () => {
   const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderOrder', from: '2026-09-01' });
   await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
   const { runPayReminders } = require('../utils/pay-reminders');
-  eq(await runPayReminders(db, '2026-10-06', { userIds: [e] }), 0, 'October is not the earliest open month');
-  eq(await runPayReminders(db, '2026-09-06', { userIds: [e] }), 1, 'September is');
+  eq(await runPayReminders(db, '2026-11-06', { userIds: [e] }), 0, 'October is not the earliest open month');
+  eq(await runPayReminders(db, '2026-10-06', { userIds: [e] }), 1, 'September is (paid 7 Oct)');
 });
 
 check('reminders: two runs at once send once', async () => {
@@ -1325,7 +1331,7 @@ check('reminders: two runs at once send once', async () => {
   const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderRace' });
   await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
   const { runPayReminders } = require('../utils/pay-reminders');
-  const out = await Promise.all([runPayReminders(db, '2026-10-06', { userIds: [e] }), runPayReminders(db, '2026-10-06', { userIds: [e] })]);
+  const out = await Promise.all([runPayReminders(db, '2026-11-06', { userIds: [e] }), runPayReminders(db, '2026-11-06', { userIds: [e] })]);
   eq(out[0] + out[1], 1, 'sent once');
   eq((await notesFor(c.owner, 'pay_reminder', e)).length, 1, 'one note');
 });
@@ -1357,6 +1363,235 @@ check('payslip: owner route works for anyone, other roles get 403', async () => 
   eq((await api('GET', `/pay/${c.counter}/payslip`, c.owner)).body.data, { on_account: false }, 'not on account');
 });
 
+// ══ Final review fixes (C1, I2-I6, M7, M11) ══
+const { withMoneyTx } = require('../config/database-async');
+const ON_ACCOUNT_ADVANCE = (n) => `This advance is on ${n}'s pay account. Add a correction there instead.`;
+const PAY_SALARY_EXPENSE = 'This is a salary payment on the pay account. Add a correction there instead.';
+const ON_ACCOUNT_SALARY = 'This person is on the pay account. Change their salary on the salary card.';
+const salaryOf = async (e, start, today = '2027-02-05') => (await pa().computeCycle(await getDb(), e, start, { today })).salary;
+const stepsOf = async (e) => (await rowsOf("SELECT to_char(from_date, 'YYYY-MM-DD') AS f, monthly_salary FROM pay_salary_steps WHERE user_id = ? ORDER BY from_date", e))
+  .map((r) => [r.f, Number(r.monthly_salary)]);
+const historyCount = async (e) => (await rowsOf('SELECT id FROM salary_history WHERE user_id = ?', e)).length;
+const changeSalary = (e, newSalary, today) => withMoneyTx(async (tx) => {
+  const c = await getCast();
+  const row = await tx.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1 FOR UPDATE').get(e);
+  return pa().applySalaryChange(tx, { userId: e, row, newSalary, today, ownerId: c.owner });
+});
+
+check('C1: schema pay_salary_steps', async () => {
+  const r = await (await getDb()).prepare('SELECT to_regclass(?) AS r').get('public.pay_salary_steps');
+  assert(r.r, 'missing table pay_salary_steps');
+});
+
+check('C1: pure, the latest step on or before the cycle start wins', async () => {
+  const card = {
+    next_monthly_salary: '7000.00', next_salary_from: '2027-01-01',
+    salary_steps: [{ from_date: '2026-12-01', monthly_salary: '6000.00' }, { from_date: '2027-01-01', monthly_salary: '7000.00' }],
+  };
+  eq(pa().computeCycleFromData(baseInput({ card })).salary, 5000, 'Nov');
+  eq(pa().computeCycleFromData(baseInput({ card, cycle: { start: '2026-12-01', end: '2026-12-31' } })).salary, 6000, 'Dec');
+  eq(pa().computeCycleFromData(baseInput({ card, cycle: { start: '2027-01-01', end: '2027-01-31' } })).salary, 7000, 'Jan');
+});
+
+check('C1: 5000 -> 6000 from Dec -> (in Dec) 7000 from Jan; retyping 6000 in Dec writes nothing', async () => {
+  const db = await getDb();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA Steps' });
+  const r1 = await changeSalary(e, 6000, '2026-11-20');
+  eq(r1.changed, true, 'Nov change');
+  eq(await stepsOf(e), [['2026-12-01', 6000]], 'one step');
+  const h1 = await historyCount(e);
+  const r2 = await changeSalary(e, 6000, '2026-12-05');
+  eq(r2.changed, false, 'retyping 6000 in Dec is no change');
+  eq(await stepsOf(e), [['2026-12-01', 6000]], 'still one step');
+  eq(await historyCount(e), h1, 'no history noise');
+  const r3 = await changeSalary(e, 7000, '2026-12-05');
+  eq(r3.changed, true, 'Dec change');
+  eq(await stepsOf(e), [['2026-12-01', 6000], ['2027-01-01', 7000]], 'two steps');
+  const s = (await rowsOf("SELECT monthly_salary, next_monthly_salary, to_char(next_salary_from, 'YYYY-MM-DD') AS f FROM employee_salaries WHERE user_id = ?", e))[0];
+  eq([Number(s.monthly_salary), Number(s.next_monthly_salary), s.f], [5000, 7000, '2027-01-01'], 'compat columns hold the latest future step');
+  eq([await salaryOf(e, '2026-11-01'), await salaryOf(e, '2026-12-01'), await salaryOf(e, '2027-01-01')], [5000, 6000, 7000], 'Nov, Dec, Jan salary');
+  const due = await pa().computeCycle(db, e, '2026-12-01', { today: '2027-02-05' });
+  eq(due.salary, 6000, 'Dec due is worked out at 6000');
+  // A pending step for the same month is replaced, not added to.
+  const r4 = await changeSalary(e, 7500, '2026-12-06');
+  eq(r4.changed, true, 'replace pending');
+  eq(await stepsOf(e), [['2026-12-01', 6000], ['2027-01-01', 7500]], 'pending Jan step replaced');
+});
+
+check('C1: a salary change made before this fix (no steps) keeps its month', async () => {
+  const db = await getDb();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA LegacyStep' });
+  await db.prepare("UPDATE employee_salaries SET next_monthly_salary = 6000, next_salary_from = '2026-12-01' WHERE user_id = ?").run(e);
+  eq(await salaryOf(e, '2026-12-01'), 6000, 'Dec from the old columns');
+  await changeSalary(e, 7000, '2026-12-05');
+  eq([await salaryOf(e, '2026-11-01'), await salaryOf(e, '2026-12-01'), await salaryOf(e, '2027-01-01')], [5000, 6000, 7000], 'Nov, Dec, Jan salary');
+});
+
+check('C1: card and people show the salary in effect now', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA SalaryNow' });
+  const cur = pc().cycleFor(todayStr(), 1).start;
+  await db.prepare('INSERT INTO pay_salary_steps (user_id, from_date, monthly_salary, created_by) VALUES (?, CAST(? AS date), 5500, ?)').run(e, cur, c.owner);
+  const g = await api('GET', `/pay/card/${e}`, c.owner);
+  eq([g.status, g.body.data.salary_now], [200, 5500], 'card salary_now');
+  const p = await api('GET', '/pay/people', c.owner);
+  eq(p.body.data.find((x) => x.user_id === e).salary_now, 5500, 'people salary_now');
+  // Typing the salary in effect for next month changes nothing.
+  const before = await historyCount(e);
+  const r = await api('PUT', `/pay/card/${e}`, c.owner, { monthly_salary: 5500 });
+  eq(r.status, 200, 'PUT ' + JSON.stringify(r.body));
+  eq([await historyCount(e), (await stepsOf(e)).length], [before, 1], 'no new step or history');
+});
+
+// I2: an advance on an opening carry line, or any advance of a person on the account.
+async function makeLinkedAdvance(db, e, { amount, date }) {
+  const c = await getCast();
+  const ex = await db.prepare(`INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id, given_to_user_id)
+    VALUES (?, 'salary', ?, 'advance', 'upi', CAST(? AS date), ?, ?, ?) RETURNING id`).get(TEST_LOCATION_ID, amount, date, c.owner, e, e);
+  const a = await db.prepare(`INSERT INTO salary_advances (user_id, amount, repaid_amount, status, date, expense_id, payment_method)
+    VALUES (?, ?, 0, 'approved', CAST(? AS date), ?, 'upi') RETURNING id`).get(e, amount, date, ex.id);
+  return { expenseId: Number(ex.id), advanceId: Number(a.id) };
+}
+check('I2: an advance on the opening carry cannot be edited, removed or repaid', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Carried' });
+  await makeSalary(db, e, 5000);
+  const start = pc().cycleFor(todayStr(), 1).start;
+  const { expenseId, advanceId } = await makeLinkedAdvance(db, e, { amount: 300, date: pc().addDays(start, -3) });
+  const g = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: start });
+  eq(g.status, 200, 'go-live ' + JSON.stringify(g.body));
+  const edit = await api('PUT', `/expenses/${expenseId}`, c.owner, { amount: 250 });
+  eq([edit.status, edit.body && edit.body.message], [409, ON_ACCOUNT_ADVANCE('VerifyPA Carried')], 'edit');
+  const del = await api('DELETE', `/expenses/${expenseId}`, c.owner);
+  eq([del.status, del.body && del.body.message], [409, ON_ACCOUNT_ADVANCE('VerifyPA Carried')], 'delete');
+  const rep = await api('PUT', `/attendance/salary-advance/${advanceId}/repay`, c.owner, { amount: 100 });
+  eq([rep.status, rep.body && rep.body.message], [409, ON_ACCOUNT_ADVANCE('VerifyPA Carried')], 'repay');
+  const a = (await rowsOf('SELECT amount, repaid_amount, status FROM salary_advances WHERE id = ?', advanceId))[0];
+  eq([Number(a.amount), Number(a.repaid_amount), a.status], [300, 0, 'approved'], 'advance unchanged');
+  eq((await rowsOf('SELECT id FROM expenses WHERE id = ?', expenseId)).length, 1, 'expense still there');
+});
+
+check('I2: repay refused for any advance of a person on the account; others still work', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA NoRepay' });
+  const a = await makeAdvance(db, e, { amount: 200, date: '2026-10-10' });
+  const rep = await api('PUT', `/attendance/salary-advance/${a}/repay`, c.owner, { amount: 50 });
+  eq([rep.status, rep.body && rep.body.message], [409, ON_ACCOUNT_ADVANCE('VerifyPA NoRepay')], 'repay on the account');
+  const plain = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA RepayOk' });
+  await makeSalary(db, plain, 5000);
+  const b = await makeAdvance(db, plain, { amount: 200, date: '2026-10-10' });
+  const ok = await api('PUT', `/attendance/salary-advance/${b}/repay`, c.owner, { amount: 50 });
+  eq(ok.status, 200, 'repay off the account ' + JSON.stringify(ok.body));
+});
+
+// I3: go-live must not strand last month's pay.
+check('I3: go-live refused while last month is unpaid; previous month allowed', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Strand' });
+  await makeSalary(db, e, 5000);
+  const cur = pc().cycleFor(todayStr(), 1);
+  const prev = pc().cycleFor(pc().addDays(cur.start, -1), 1);
+  const prev2 = pc().cycleFor(pc().addDays(prev.start, -1), 1);
+  await db.prepare('UPDATE employee_salaries SET created_at = CAST(? AS date) - 20 WHERE user_id = ?').run(prev2.start, e);
+  // The month before prev is paid by old Payroll; prev itself is not.
+  await db.prepare("INSERT INTO salary_payments (user_id, period_start, period_end, net_amount, status) VALUES (?, CAST(? AS date), CAST(? AS date), 100, 'paid')").run(e, prev2.start, prev2.end);
+  const card = await api('GET', `/pay/card/${e}`, c.owner);
+  eq(card.body.data.prev_cycle_unpaid, true, 'card says last month is unpaid');
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(prev.start.slice(5, 7)) - 1];
+  const r = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: cur.start });
+  eq([r.status, r.body && r.body.message, r.body && r.body.field], [400, `Pay ${mon} from Payroll first, or start the pay account from ${pc().dayMonth(prev.start)}.`, 'start_from'], 'refused');
+  const ok = await api('PUT', `/pay/card/${e}`, c.owner, { start_from: prev.start });
+  eq(ok.status, 200, 'from the previous month ' + JSON.stringify(ok.body));
+  // A salary started this month has no last month to strand.
+  const n = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA NewJoin' });
+  await makeSalary(db, n, 5000);
+  eq((await api('GET', `/pay/card/${n}`, c.owner)).body.data.prev_cycle_unpaid, false, 'new salary');
+  eq((await api('PUT', `/pay/card/${n}`, c.owner, { start_from: cur.start })).status, 200, 'new salary goes live now');
+});
+
+// I4: a person who left can still be paid and locked.
+check('I4: a deactivated person on the account can be paid and locked; listed as left while due', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA Leaver' });
+  await db.prepare("UPDATE employee_salaries SET pay_end_date = '2026-10-31' WHERE user_id = ?").run(e);
+  await db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(e);
+  let people = (await api('GET', '/pay/people', c.owner)).body.data;
+  const row = people.find((x) => x.user_id === e);
+  assert(row, 'listed while due');
+  eq([row.left, row.on_account], [true, true], 'left tag');
+  eq((await cycleOf(c, e)).result.due, 5000, 'cycle view works');
+  const p = await pay(c, e, { amount: 5000, expected_due: 5000 });
+  eq(p.status, 201, 'pay ' + JSON.stringify(p.body));
+  const l = await lock(c, e);
+  eq(l.status, 200, 'lock ' + JSON.stringify(l.body));
+  eq((await api('GET', `/pay/${e}/payslip?start=${OCT}`, c.owner)).status, 200, 'owner payslip');
+  people = (await api('GET', '/pay/people', c.owner)).body.data;
+  eq(!!people.find((x) => x.user_id === e), false, 'gone once nothing is due');
+  // Go-live still needs an active person.
+  const g = await api('PUT', `/pay/card/${e}`, c.owner, { paid_leaves_per_month: 1 });
+  eq(g.status, 404, 'card change refused');
+});
+
+// I5: people list payday is after the earliest open month.
+check('I5: people payday is the payday after the earliest open month', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA Payday', from: '2026-09-01' });
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const row = (await api('GET', '/pay/people', c.owner)).body.data.find((x) => x.user_id === e);
+  eq(row.payday, '2026-10-07', 'September (the earliest open month) is paid on 7 Oct');
+  eq((await cycleOf(c, e)).payday, '2026-11-07', 'cycle view payday');
+});
+
+// I6: the Salary expense a Pay wrote cannot be changed from the expense book.
+check('I6: a pay-account salary expense cannot be edited or removed', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA PaidExp' });
+  const p = await pay(c, e, { amount: 1000, expected_due: 5000 });
+  eq(p.status, 201, 'pay ' + JSON.stringify(p.body));
+  const exId = p.body.data.expense_id;
+  const edit = await api('PUT', `/expenses/${exId}`, c.owner, { amount: 900 });
+  eq([edit.status, edit.body && edit.body.message], [409, PAY_SALARY_EXPENSE], 'edit');
+  const note = await api('PUT', `/expenses/${exId}`, c.owner, { note: 'x' });
+  eq(note.status, 409, 'even a note');
+  const del = await api('DELETE', `/expenses/${exId}`, c.owner);
+  eq([del.status, del.body && del.body.message], [409, PAY_SALARY_EXPENSE], 'delete');
+  const ex = (await rowsOf('SELECT amount FROM expenses WHERE id = ?', exId))[0];
+  eq(Number(ex.amount), 1000, 'unchanged');
+});
+
+// M7: old salary route cannot change the salary of a person on the account.
+check('M7: POST /staff/salaries refuses salary or type changes for a person on the account', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA OldRoute' });
+  const r = await api('POST', '/staff/salaries', c.owner, { user_id: e, monthly_salary: 6000, salary_type: 'monthly' });
+  eq([r.status, r.body && r.body.message], [409, ON_ACCOUNT_SALARY], 'amount');
+  const t = await api('POST', '/staff/salaries', c.owner, { user_id: e, monthly_salary: 5000, salary_type: 'daily' });
+  eq([t.status, t.body && t.body.message], [409, ON_ACCOUNT_SALARY], 'type');
+  const s = (await rowsOf('SELECT monthly_salary, salary_type FROM employee_salaries WHERE user_id = ?', e))[0];
+  eq([Number(s.monthly_salary), s.salary_type], [5000, 'monthly'], 'unchanged');
+  const card = await api('PUT', `/pay/card/${e}`, c.owner, { monthly_salary: 6000 });
+  eq(card.status, 200, 'the card path still works ' + JSON.stringify(card.body));
+});
+
+// M11: notes carry user_id and cycle_start for the app to open Pay account.
+check('M11: pay notes carry user_id and cycle_start', async () => {
+  const c = await getCast();
+  const ran = await notesFor(c.owner, 'pay_ran_ahead', ranE);
+  const d1 = JSON.parse(ran[0].data);
+  eq([d1.screen, d1.user_id, typeof d1.cycle_start], ['PayAccount', ranE, 'string'], 'ran ahead');
+  const rem = await notesFor(c.owner, 'pay_reminder', remE);
+  const d2 = JSON.parse(rem[0].data);
+  eq([d2.screen, d2.user_id, d2.cycle_start, d2.name], ['PayAccount', remE, '2026-10-01', 'VerifyPA Reminder'], 'reminder');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
@@ -1383,6 +1618,7 @@ async function cleanup() {
     await del('own notifications', 'DELETE FROM notifications WHERE user_id = ?', id);
   }
   for (const id of createdUserIds) {
+    await del('salary steps', 'DELETE FROM pay_salary_steps WHERE user_id = ?', id);
     await del('pay lines', 'DELETE FROM pay_lines WHERE user_id = ?', id);
     await del('pay cycles', 'DELETE FROM pay_cycles WHERE user_id = ?', id);
     await del('day marks', 'DELETE FROM pay_day_marks WHERE user_id = ?', id);

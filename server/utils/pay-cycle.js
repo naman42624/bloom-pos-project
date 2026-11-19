@@ -47,12 +47,13 @@ function nextCycleStart(start, startDay) {
   return shiftMonth(p.y, p.m, 1, startDay);
 }
 
-// The first date on or after the cycle start whose day of month is the
-// payday (NULL payday = the cycle start day).
+// Pay is after the month: the first date after the cycle end whose day of
+// month is the payday (NULL payday = the cycle start day). Paydays are 1-28,
+// so every month has that day.
 function paydayFor(cycle, payday, startDay) {
   const day = payday == null ? startDay : payday;
-  const p = parts(cycle.start);
-  return day >= p.d ? ymd(p.y, p.m, day) : shiftMonth(p.y, p.m, 1, day);
+  const p = parts(cycle.end);
+  return day > p.d ? ymd(p.y, p.m, day) : shiftMonth(p.y, p.m, 1, day);
 }
 
 // Days from a to b, both included.

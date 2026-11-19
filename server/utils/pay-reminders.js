@@ -52,7 +52,7 @@ async function checkRanAhead(db, userId, giverId, today = todayStr()) {
       title: 'Advance ahead of pay',
       body: `${card.name} has been given ${inr(over)} more than earned so far this month.`,
       type: 'pay_ran_ahead',
-      data: { screen: 'PayAccount', userId: Number(userId), cycle_start: start },
+      data: { screen: 'PayAccount', userId: Number(userId), user_id: Number(userId), name: card.name, cycle_start: start },
     });
     return true;
   } catch (err) {
@@ -61,10 +61,11 @@ async function checkRanAhead(db, userId, giverId, today = todayStr()) {
   }
 }
 
-// Payday reminders. For everyone on the account, looks at the cycle before,
-// the current one and the next one that is still open; one whose payday is
-// tomorrow or today gets one note to the owner, recorded in audit_logs so a
-// second run (or a restart) sends nothing more. Returns how many were sent.
+// Payday reminders. For everyone on the account, looks at the earliest
+// open month; pay is after the month (pay-cycle paydayFor), so when that
+// payday is tomorrow or today the owner gets one note, recorded in
+// audit_logs so a second run (or a restart) sends nothing more. Returns how
+// many were sent.
 async function runPayReminders(db, today = todayStr(), opts = {}) {
   let sent = 0;
   const tomorrow = pc.addDays(today, 1);
@@ -107,7 +108,7 @@ async function runPayReminders(db, today = todayStr(), opts = {}) {
       });
       if (!claimed) continue;
       const body = when === 'tomorrow' ? `${card.name}'s pay is due tomorrow` : `${card.name}'s pay is due today: ${inr(r.due)}`;
-      await notifyOwners(db, { title: 'Pay due', body, type: 'pay_reminder', data: { screen: 'PayAccount', userId, cycleStart: cycle.start } });
+      await notifyOwners(db, { title: 'Pay due', body, type: 'pay_reminder', data: { screen: 'PayAccount', userId, user_id: userId, name: card.name, cycleStart: cycle.start, cycle_start: cycle.start } });
       sent++;
     } catch (err) {
       console.error('pay reminder failed for user', p.user_id, err.message);

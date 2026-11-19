@@ -10,6 +10,7 @@ const { getDb, withMoneyTx } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { todayStr, parseServerDate } = require('../utils/time');
 const pc = require('../utils/pay-cycle');
+const pa = require('../utils/pay-account');
 
 const router = express.Router();
 router.use(authenticate);
@@ -21,6 +22,8 @@ const ALREADY_ON_MESSAGE = (name) => `${name} is already on the pay account.`;
 const CYCLE_DAY_LOCKED_MESSAGE = "The pay month start day can't change once someone is on the pay account.";
 const AFTER_LAST_PAID_MESSAGE = (dm) => `Pick a pay month after the last salary paid (${dm}).`;
 const PERSON_MESSAGE = 'This person was not found. Go back and pick them again.';
+const STRANDED_MONTH_MESSAGE = (mon, dm) => `Pay ${mon} from Payroll first, or start the pay account from ${dm}.`;
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const OPENING_CARRY_REASON = 'Advances given before the pay account started';
 // Who can have a salary card (same as POST /staff/salaries: not the owner, not a customer).
 const NOT_STAFF_ROLES = ['owner', 'customer'];
@@ -54,10 +57,12 @@ const badBox = (field) => httpError(400, CARD_INPUT_MESSAGE, { field });
 
 // The card as the app sees it. Works on rows from either DB layer (the pool
 // returns NUMERIC as strings, withMoneyTx as numbers).
-function shapeCard(user, s, today = todayStr()) {
+// steps: the person's pay_salary_steps rows (salary_now / salary_next).
+function shapeCard(user, s, today = todayStr(), steps = []) {
   const cycleDay = s ? (numOrNull(s.cycle_start_day) || 1) : 1;
   const payday = s ? numOrNull(s.payday) : null;
   const cycle = pc.cycleFor(today, cycleDay);
+  const salaryCard = s ? { ...s, next_salary_from: dateOrNull(s.next_salary_from), salary_steps: steps } : null;
   return {
     user_id: Number(user.id),
     name: user.name,
@@ -74,6 +79,9 @@ function shapeCard(user, s, today = todayStr()) {
     pay_account_from: s ? dateOrNull(s.pay_account_from) : null,
     on_account: !!(s && s.pay_account_from),
     current_cycle: { ...cycle, payday: pc.paydayFor(cycle, payday, cycleDay) },
+    // The salary for this pay month and the next one, with any salary steps.
+    salary_now: salaryCard ? pa.salaryAt(salaryCard, cycle.start) : null,
+    salary_next: salaryCard ? pa.salaryAt(salaryCard, pc.nextCycleStart(cycle.start, cycleDay)) : null,
   };
 }
 // The fields audited on pay_card_set.
@@ -132,11 +140,41 @@ async function lockSalaryRow(tx, userId) {
   return tx.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1 FOR UPDATE').get(userId);
 }
 
-async function loadStaff(db, userId) {
-  // Active staff only, as POST /staff/salaries.
-  const u = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ? AND is_active = 1').get(userId);
+// Active staff only, as POST /staff/salaries. With allowLeft, also a person
+// who is no longer active but is on the pay account (they can still be
+// paid and their months locked); such a person comes back with left: true.
+async function loadStaff(db, userId, { allowLeft = false } = {}) {
+  const u = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ?').get(userId);
   if (!u || NOT_STAFF_ROLES.includes(u.role)) return null;
-  return u;
+  if (Number(u.is_active) === 1) return u;
+  if (!allowLeft) return null;
+  const on = await db.prepare('SELECT 1 AS x FROM employee_salaries WHERE user_id = ? AND pay_account_from IS NOT NULL').get(userId);
+  return on ? { ...u, left: true } : null;
+}
+
+// Go-live from start_from would leave the month before it unpaid (final
+// review I3): that month is over, the person had a monthly salary then, and
+// no salary payment covers its last day. Returns that month, or null.
+async function strandedMonth(db, userId, row, startFrom, today) {
+  if (!row || row.salary_type !== 'monthly') return null;
+  const cycleDay = numOrNull(row.cycle_start_day) || 1;
+  const prev = pc.cycleFor(pc.addDays(startFrom, -1), cycleDay);
+  if (!(prev.end < today)) return null;
+  const payStart = dateOrNull(row.pay_start_date);
+  const payEnd = dateOrNull(row.pay_end_date);
+  if ((payStart && payStart > prev.end) || (payEnd && payEnd < prev.start)) return null;
+  const had = await db.prepare(`
+    SELECT 1 AS x FROM employee_salaries
+    WHERE id = ? AND (created_at IS NULL OR CAST(created_at AS date) <= CAST(? AS date))
+  `).get(row.id, prev.end);
+  if (!had) return null;
+  const covered = await db.prepare(`
+    SELECT 1 AS x FROM salary_payments
+    WHERE user_id = ? AND COALESCE(status, '') <> 'cancelled'
+      AND period_start <= CAST(? AS date) AND period_end >= CAST(? AS date)
+    LIMIT 1
+  `).get(userId, prev.end, prev.end);
+  return covered ? null : prev;
 }
 
 // ─── GET /api/pay/card/:userId ───────────────────────────────
@@ -147,7 +185,11 @@ router.get('/card/:userId', authorize('owner'), async (req, res, next) => {
     const user = userId ? await loadStaff(db, userId) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const s = await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(userId);
-    res.json({ success: true, data: shapeCard(user, s) });
+    const today = todayStr();
+    const card = shapeCard(user, s, today, s ? await pa.loadSalarySteps(db, userId) : []);
+    // The month before this one is unpaid: the app offers that month as the go-live default.
+    card.prev_cycle_unpaid = !!(s && !s.pay_account_from && await strandedMonth(db, userId, s, card.current_cycle.start, today));
+    res.json({ success: true, data: card });
   } catch (err) { next(err); }
 });
 
@@ -213,6 +255,11 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
         if (lastEnd && sf <= lastEnd) {
           throw httpError(400, AFTER_LAST_PAID_MESSAGE(pc.dayMonth(lastEnd)), { field: 'start_from' });
         }
+        const stranded = await strandedMonth(tx, userId, { ...row, cycle_start_day: cycleDay }, sf, today);
+        if (stranded) {
+          const mon = MONTH_NAMES[Number(stranded.start.slice(5, 7)) - 1];
+          throw httpError(400, STRANDED_MONTH_MESSAGE(mon, pc.dayMonth(stranded.start)), { field: 'start_from' });
+        }
       }
 
       const set = { ...input.set };
@@ -220,15 +267,9 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
       if (input.monthlySalary !== null) {
         const newSalary = input.monthlySalary;
         if (alreadyOn) {
-          // On the account: a change applies from the next cycle (spec §7.1).
-          const from = pc.nextCycleStart(pc.cycleFor(today, cycleDay).start, cycleDay);
-          const pendingSame = before.next_monthly_salary === newSalary && before.next_salary_from === from;
-          const noChange = before.next_monthly_salary === null && before.monthly_salary === newSalary;
-          if (!pendingSame && !noChange) {
-            set.next_monthly_salary = newSalary;
-            set.next_salary_from = from;
-            history.push([before.next_monthly_salary ?? before.monthly_salary, newSalary, `From ${pc.dayMonth(from)}`]);
-          }
+          // On the account: a change applies from the next cycle (spec §7.1),
+          // as a salary step (it writes its own history row).
+          await pa.applySalaryChange(tx, { userId, row, newSalary, today, ownerId });
         } else if (before.monthly_salary !== newSalary) {
           // Not on the account yet: as today's POST /staff/salaries.
           set.monthly_salary = newSalary;
@@ -271,7 +312,7 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
         `).run(...cols.map((c) => set[c]), ownerId, row.id);
       }
       const afterRow = await tx.prepare('SELECT * FROM employee_salaries WHERE id = ?').get(row.id);
-      const after = shapeCard(user, afterRow, today);
+      const after = shapeCard(user, afterRow, today, await pa.loadSalarySteps(tx, userId));
       await tx.prepare(`
         INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
         VALUES ('pay_card', ?, ?, 'pay_card_set', ?, ?, CURRENT_TIMESTAMP)
@@ -283,7 +324,6 @@ router.put('/card/:userId', authorize('owner'), async (req, res, next) => {
 });
 
 // ─── Cycle view, day marks and lines (Task 3) ────────────────
-const pa = require('../utils/pay-account');
 
 const LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next month's pay instead.";
 const BEFORE_ACCOUNT_MESSAGE = (name) => `This month is before ${name} joined the pay account. See Payroll History for older pay.`;
@@ -323,16 +363,27 @@ async function writableCycle(tx, userId, name, date) {
   return { row, cycle, cycleDay };
 }
 
+// The earliest month on the account that is not locked (the only one Pay
+// and Lock accept), never later than the month holding today.
+async function earliestOpenStart(db, userId, from, cycleDay, today = todayStr()) {
+  const current = pc.cycleFor(today, cycleDay).start;
+  let earliest = pc.cycleFor(from, cycleDay).start;
+  while (earliest < current && await isLockedCycle(db, userId, earliest)) earliest = pc.nextCycleStart(earliest, cycleDay);
+  return earliest;
+}
+
 // ─── GET /api/pay/people ─────────────────────────────────────
+// Active staff, plus anyone who left while on the pay account and still has
+// an open month with something due either way (left: true).
 router.get('/people', authorize('owner'), async (req, res, next) => {
   try {
     const db = await getDb();
     const today = todayStr();
     const rows = await db.prepare(`
-      SELECT u.id, u.name, u.role, s.salary_type, s.cycle_start_day, s.payday, s.pay_account_from
+      SELECT u.id, u.name, u.role, u.is_active, s.salary_type, s.cycle_start_day, s.payday, s.pay_account_from
       FROM users u
       JOIN employee_salaries s ON s.id = (SELECT MIN(id) FROM employee_salaries WHERE user_id = u.id)
-      WHERE u.is_active = 1 AND u.role NOT IN ('owner', 'customer')
+      WHERE (u.is_active = 1 OR s.pay_account_from IS NOT NULL) AND u.role NOT IN ('owner', 'customer')
       ORDER BY u.name, u.id
     `).all();
     const seen = new Set();
@@ -340,23 +391,41 @@ router.get('/people', authorize('owner'), async (req, res, next) => {
     for (const r of rows) {
       if (seen.has(Number(r.id))) continue; // one row per person even if salary rows repeat
       seen.add(Number(r.id));
+      const userId = Number(r.id);
+      const left = Number(r.is_active) !== 1;
       const cycleDay = numOrNull(r.cycle_start_day) || 1;
       const cycle = pc.cycleFor(today, cycleDay);
       const item = {
-        user_id: Number(r.id), name: r.name, role: r.role, on_account: !!r.pay_account_from,
+        user_id: userId, name: r.name, role: r.role, on_account: !!r.pay_account_from,
         salary_type: r.salary_type, cycle, payday: pc.paydayFor(cycle, numOrNull(r.payday), cycleDay),
       };
+      if (left) item.left = true;
       if (r.pay_account_from) {
         try {
-          const result = await pa.computeCycle(db, Number(r.id), cycle.start);
+          // Pay is after the month: the payday shown is the earliest open month's.
+          const earliest = await earliestOpenStart(db, userId, dateOrNull(r.pay_account_from), cycleDay, today);
+          item.payday = pc.paydayFor(pc.cycleFor(earliest, cycleDay), numOrNull(r.payday), cycleDay);
+          const result = await pa.computeCycle(db, userId, cycle.start);
           item.due = result.due;
           item.locked = !!result.locked;
+          item.salary_now = result.salary;
+          if (left) {
+            // Listed only while an open month still has something due.
+            let owed = false;
+            for (let c = earliest; c <= cycle.start && !owed; c = pc.nextCycleStart(c, cycleDay)) {
+              const r2 = c === cycle.start ? result : await pa.computeCycle(db, userId, c);
+              owed = !r2.locked && toPaise(r2.due) !== 0;
+            }
+            if (!owed) continue;
+          }
         } catch (e) {
           console.error(`pay people: could not work out ${r.id}: ${e.message}`);
           item.due = null;
           item.locked = false;
           item.error = true;
         }
+      } else if (left) {
+        continue;
       }
       data.push(item);
     }
@@ -382,7 +451,7 @@ async function buildCycleView(db, user, s, startQuery) {
   const result = await pa.computeCycle(db, Number(user.id), cycle.start);
   const prev = pc.cycleFor(pc.addDays(cycle.start, -1), cycleDay).start;
   return {
-    person: { id: Number(user.id), name: user.name, role: user.role },
+    person: { id: Number(user.id), name: user.name, role: user.role, ...(user.left ? { left: true } : {}) },
     cycle, locked: !!result.locked,
     payday: pc.paydayFor(cycle, numOrNull(s.payday), cycleDay),
     result,
@@ -397,7 +466,7 @@ router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
   try {
     const userId = parseId(req.params.userId);
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     const s = user ? await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(userId) : null;
     if (!user || !s) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const data = await buildCycleView(db, user, s, req.query.start);
@@ -454,7 +523,7 @@ router.get('/:userId/payslip', authorize('owner'), async (req, res, next) => {
   try {
     const userId = parseId(req.params.userId);
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     res.json({ success: true, data: await payslipFor(db, user, req.query.start, false) });
   } catch (err) { sendError(res, next, err); }
@@ -467,7 +536,7 @@ router.put('/:userId/marks', authorize('owner'), async (req, res, next) => {
     const b = req.body || {};
     if (!pc.isIsoDate(b.date) || !(b.mark === null || MARKS.includes(b.mark))) throw httpError(400, MARK_INPUT_MESSAGE);
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const ownerId = req.user.id;
     await withMoneyTx(async (tx) => {
@@ -503,7 +572,7 @@ router.post('/:userId/lines', authorize('owner'), async (req, res, next) => {
       throw httpError(400, LINE_INPUT_MESSAGE);
     }
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const ownerId = req.user.id;
     const line = await withMoneyTx(async (tx) => {
@@ -635,9 +704,7 @@ async function ownerCycleExtras(db, user, s, view) {
   `).all(userId, view.cycle.start);
   const lines = lineRows.map((l) => ({ id: Number(l.id), kind: l.kind, amount: toPaise(l.amount) / 100, reason: l.reason || '' }));
   const closedOn = await closedOnFor(db, userId, view.cycle.start);
-  const current = pc.cycleFor(todayStr(), cycleDay).start;
-  let earliest = pc.cycleFor(from, cycleDay).start;
-  while (earliest < current && await isLockedCycle(db, userId, earliest)) earliest = pc.nextCycleStart(earliest, cycleDay);
+  const earliest = await earliestOpenStart(db, userId, from, cycleDay);
   const ul = await db.prepare('SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1').get(userId);
   const shopping = await payrollShopping(db, { userId });
   const km = user.role === 'delivery_partner' ? await payrollKm(db, userId, user.name) : null;
@@ -689,7 +756,7 @@ router.post('/:userId/pay', authorize('owner'), async (req, res, next) => {
     }
 
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
 
     const wantsKm = b.apply_km !== undefined && b.apply_km !== null;
@@ -826,7 +893,7 @@ router.post('/:userId/lock', authorize('owner'), async (req, res, next) => {
     if (!pc.isIsoDate(b.cycle_start)) throw httpError(400, PICK_MONTH_LOCK_MESSAGE);
     if (!LEAVE_CHOICES.includes(b.leave_choice)) throw httpError(400, LEAVE_CHOICE_MESSAGE);
     const db = await getDb();
-    const user = userId ? await loadStaff(db, userId) : null;
+    const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
     const ownerId = req.user.id;
     const today = todayStr();

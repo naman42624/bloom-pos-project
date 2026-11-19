@@ -1357,6 +1357,20 @@ function ensureCompatibilityColumns() {
       UNIQUE(user_id, date)
     )
   `);
+  // Salary steps (final review C1): the salary from a pay month on. The
+  // salary for a month is the latest step on or before its start; with no
+  // step, the old monthly_salary and next_* columns still decide.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_salary_steps (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      from_date DATE NOT NULL,
+      monthly_salary NUMERIC(10,2) NOT NULL,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT NOW(),
+      UNIQUE(user_id, from_date)
+    )
+  `);
 
   ensureColumn('product_materials', 'notes', 'TEXT');
   ensureColumn('product_materials', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');

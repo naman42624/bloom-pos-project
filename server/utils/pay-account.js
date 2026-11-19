@@ -29,11 +29,72 @@ function advanceLabel(a) {
   return a.given_by_name ? `${base}, given by ${a.given_by_name}` : base;
 }
 
-// Salary for the cycle: the new salary once its start is on or before the cycle start.
-function cycleSalary(card, cycle) {
+// Salary in effect for the pay month starting on `start` (final review C1):
+// the latest salary step on or before it. With no such step (rows from
+// before steps), the old rule: next_monthly_salary once next_salary_from is
+// on or before the start, else monthly_salary.
+function salaryAt(card, start) {
+  let best = null;
+  for (const st of (Array.isArray(card.salary_steps) ? card.salary_steps : [])) {
+    const f = dateStr(st.from_date);
+    if (f && f <= start && (!best || f > best.from)) best = { from: f, salary: Number(st.monthly_salary) || 0 };
+  }
+  if (best) return best.salary;
   const from = dateStr(card.next_salary_from);
-  if (card.next_monthly_salary != null && from && from <= cycle.start) return Number(card.next_monthly_salary);
+  if (card.next_monthly_salary != null && from && from <= start) return Number(card.next_monthly_salary);
   return Number(card.monthly_salary) || 0;
+}
+const cycleSalary = (card, cycle) => salaryAt(card, cycle.start);
+
+async function loadSalarySteps(db, userId) {
+  return db.prepare(`
+    SELECT to_char(from_date, 'YYYY-MM-DD') AS from_date, monthly_salary FROM pay_salary_steps
+    WHERE user_id = ? ORDER BY from_date
+  `).all(userId);
+}
+
+// A salary change on the card for someone on the account (spec 7.1): it
+// applies from the next pay month, as a step. Typing the salary already in
+// effect for that month changes nothing. Call inside a transaction holding
+// the salary row lock; `row` is that employee_salaries row.
+// Returns { changed, from }.
+async function applySalaryChange(tx, { userId, row, newSalary, today = todayStr(), ownerId }) {
+  const cycleDay = Number(row.cycle_start_day) || 1;
+  const from = pc.nextCycleStart(pc.cycleFor(today, cycleDay).start, cycleDay);
+  const steps = await loadSalarySteps(tx, userId);
+  const legacyFrom = dateStr(row.next_salary_from);
+  const inEffect = salaryAt({
+    monthly_salary: row.monthly_salary, next_monthly_salary: row.next_monthly_salary, next_salary_from: legacyFrom, salary_steps: steps,
+  }, from);
+  if (toPaise(inEffect) === toPaise(newSalary)) return { changed: false, from };
+  // A change saved before steps lives only in next_*: keep it as a step so
+  // writing this one does not bring back the older salary for its month.
+  if (row.next_monthly_salary != null && legacyFrom && !steps.some((st) => dateStr(st.from_date) === legacyFrom)) {
+    await tx.prepare(`
+      INSERT INTO pay_salary_steps (user_id, from_date, monthly_salary, created_by)
+      VALUES (?, CAST(? AS date), ?, ?) ON CONFLICT (user_id, from_date) DO NOTHING
+    `).run(userId, legacyFrom, Number(row.next_monthly_salary), ownerId);
+  }
+  await tx.prepare(`
+    INSERT INTO pay_salary_steps (user_id, from_date, monthly_salary, created_by)
+    VALUES (?, CAST(? AS date), ?, ?)
+    ON CONFLICT (user_id, from_date) DO UPDATE SET monthly_salary = EXCLUDED.monthly_salary,
+      created_by = EXCLUDED.created_by, created_at = NOW()
+  `).run(userId, from, newSalary, ownerId);
+  // next_* keep the latest step, for anything still reading them.
+  const latest = await tx.prepare(`
+    SELECT to_char(from_date, 'YYYY-MM-DD') AS from_date, monthly_salary FROM pay_salary_steps
+    WHERE user_id = ? ORDER BY from_date DESC LIMIT 1
+  `).get(userId);
+  await tx.prepare(`
+    UPDATE employee_salaries SET next_monthly_salary = ?, next_salary_from = CAST(? AS date), updated_by = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(Number(latest.monthly_salary), latest.from_date, ownerId, row.id);
+  await tx.prepare(`
+    INSERT INTO salary_history (user_id, old_salary, new_salary, salary_type, reason, changed_by)
+    VALUES (?, ?, ?, 'monthly', ?, ?)
+  `).run(userId, inEffect, newSalary, `From ${pc.dayMonth(from)}`, ownerId);
+  return { changed: true, from };
 }
 
 function computeCycleFromData(input) {
@@ -178,6 +239,7 @@ async function loadPerson(db, userId) {
     e.code = 'NO_SALARY_CARD';
     throw e;
   }
+  card.salary_steps = await loadSalarySteps(db, userId);
   const startDay = Number(card.cycle_start_day) || 1;
 
   const cycleRows = await db.prepare(`
@@ -314,4 +376,4 @@ async function computeCycle(db, userId, cycleStart, opts = {}) {
   return { ...computeCycleFromData(input), locked: false };
 }
 
-module.exports = { computeCycleFromData, loadCycle, computeCycle, advanceLabel };
+module.exports = { computeCycleFromData, loadCycle, computeCycle, advanceLabel, salaryAt, loadSalarySteps, applySalaryChange };
