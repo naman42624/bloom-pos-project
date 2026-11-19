@@ -11,6 +11,7 @@
  */
 require('dotenv').config();
 const { getDb } = require('../config/database-async');
+const { todayStr } = require('../utils/time'); // shop-local (IST) date, not UTC
 
 const API_BASE = process.env.API_BASE_URL || 'http://localhost:3001/api';
 const TEST_LOCATION_ID = 4; // "Test Loc"
@@ -202,7 +203,7 @@ check('close correctly sums a session spanning two calendar dates — nothing lo
   });
   const expRes = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 150, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test overnight expense',
+    expense_date: todayStr(), description: 'Test overnight expense',
   });
   assert(expRes.status === 201, `Expense creation failed: ${JSON.stringify(expRes.body)}`);
   createdExpenseIds.push(expRes.body.data.id);
@@ -226,7 +227,7 @@ check('two sessions same day: session 2\'s close does NOT include session 1\'s e
   await openRegister(owner.token, TEST_LOCATION_ID, 1000);
   const exp1 = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 100, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test session-1 expense',
+    expense_date: todayStr(), description: 'Test session-1 expense',
   });
   createdExpenseIds.push(exp1.body.data.id);
   await closeRegisterWith(owner.token, TEST_LOCATION_ID, 900); // 1000 - 100
@@ -234,7 +235,7 @@ check('two sessions same day: session 2\'s close does NOT include session 1\'s e
   const reg2 = await openRegister(owner.token, TEST_LOCATION_ID, 500);
   const exp2 = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 50, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test session-2 expense',
+    expense_date: todayStr(), description: 'Test session-2 expense',
   });
   createdExpenseIds.push(exp2.body.data.id);
   assert(exp2.body.data.register_id === reg2.id, `Expected the new expense to be tagged with session 2's register (${reg2.id}), got ${exp2.body.data.register_id}`);
@@ -249,7 +250,7 @@ check('FIXED: deleting a cash expense from an already-CLOSED session adjusts THA
   await openRegister(owner.token, TEST_LOCATION_ID, 1000);
   const exp1 = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 200, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test delete-after-close expense',
+    expense_date: todayStr(), description: 'Test delete-after-close expense',
   });
   const expenseId = exp1.body.data.id;
   const session1RegisterId = exp1.body.data.register_id;
@@ -288,13 +289,13 @@ check('cash expense blocked when no register is open; non-cash expense allowed r
   await ensureClosed(owner.token, TEST_LOCATION_ID);
   const cashRes = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 75, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test cash-no-register',
+    expense_date: todayStr(), description: 'Test cash-no-register',
   });
   assert(cashRes.status === 400, `Expected 400 (register closed), got ${cashRes.status}: ${JSON.stringify(cashRes.body)}`);
 
   const upiRes = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 75, payment_method: 'upi',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test upi-no-register',
+    expense_date: todayStr(), description: 'Test upi-no-register',
   });
   assert(upiRes.status === 201, `Expected 201 (non-cash unaffected by register state), got ${upiRes.status}: ${JSON.stringify(upiRes.body)}`);
   createdExpenseIds.push(upiRes.body.data.id);
@@ -306,10 +307,10 @@ check('GET /expenses reports which session a cash expense belongs to (register_o
   const reg = await openRegister(owner.token, TEST_LOCATION_ID, 1000);
   const expRes = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 40, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test session-visibility expense',
+    expense_date: todayStr(), description: 'Test session-visibility expense',
   });
   createdExpenseIds.push(expRes.body.data.id);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayStr();
   const listRes = await api('GET', `/expenses?location_id=${TEST_LOCATION_ID}&start_date=${today}&end_date=${today}`, owner.token);
   const row = (listRes.body.data || []).find((e) => e.id === expRes.body.data.id);
   assert(row, 'Expected the new expense to appear in the list');
@@ -326,7 +327,7 @@ check('cross-location isolation: a cash expense at one location does not affect 
 
   const expRes = await api('POST', '/expenses', owner.token, {
     location_id: TEST_LOCATION_ID, category: 'supplies', amount: 60, payment_method: 'cash',
-    expense_date: new Date().toISOString().slice(0, 10), description: 'Test cross-location isolation',
+    expense_date: todayStr(), description: 'Test cross-location isolation',
   });
   assert(expRes.status === 201, `Expense creation failed: ${JSON.stringify(expRes.body)}`);
   createdExpenseIds.push(expRes.body.data.id);
