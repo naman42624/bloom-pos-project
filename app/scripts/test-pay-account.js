@@ -56,4 +56,55 @@ t('nextMark leave and absent follow the cycle', () => {
   assert.strictEqual(h.nextMark('absent'), 'present');
 });
 t('dayKindLabel unknown is empty', () => assert.strictEqual(h.dayKindLabel('zzz'), ''));
+t('salaryUserId never uses the salary row id', () => {
+  assert.strictEqual(h.salaryUserId({ id: 99, user_id: 7 }), 7);
+  assert.strictEqual(h.salaryUserId({ id: 5 }), 5);
+  assert.strictEqual(h.salaryUserId(null), null);
+});
+t('previous and next cycle start', () => {
+  assert.strictEqual(h.previousCycleStart('2026-11-01'), '2026-10-01');
+  assert.strictEqual(h.previousCycleStart('2026-01-15'), '2025-12-15');
+  assert.strictEqual(h.nextCycleStart('2026-12-05'), '2027-01-05');
+  assert.strictEqual(h.nextCycleStart('2026-11-28'), '2026-12-28');
+  assert.strictEqual(h.previousCycleStart(''), '');
+});
+t('startFromChoices current first then previous', () => {
+  assert.deepStrictEqual(h.startFromChoices({ current_cycle: { start: '2026-11-01' } }),
+    [{ value: '2026-11-01', label: '1 Nov' }, { value: '2026-10-01', label: '1 Oct' }]);
+  assert.deepStrictEqual(h.startFromChoices(null), []);
+});
+t('wholeInRange', () => {
+  assert.strictEqual(h.wholeInRange('28', 1, 28), 28);
+  assert.strictEqual(h.wholeInRange('29', 1, 28), null);
+  assert.strictEqual(h.wholeInRange('0', 1, 28), null);
+  assert.strictEqual(h.wholeInRange('1.5', 1, 28), null);
+  assert.strictEqual(h.wholeInRange('', 0, 31), null);
+});
+t('buildCardBody defaults and blanks', () => {
+  const r = h.buildCardBody({ leaves: '', startDay: '', payday: '', startedOn: '', lastDay: '' });
+  assert.deepStrictEqual(r.body, { paid_leaves_per_month: 0, cycle_start_day: 1, payday: null, pay_start_date: null, pay_end_date: null });
+});
+t('buildCardBody typed values, salary and start_from', () => {
+  const r = h.buildCardBody({ leaves: '2', startDay: '5', payday: '10', startedOn: '2026-01-02', lastDay: '', monthlySalary: 6000, startFrom: '2026-11-05' });
+  assert.deepStrictEqual(r.body, { paid_leaves_per_month: 2, cycle_start_day: 5, payday: 10, pay_start_date: '2026-01-02', pay_end_date: null, monthly_salary: 6000, start_from: '2026-11-05' });
+});
+t('buildCardBody points at the bad box', () => {
+  assert.strictEqual(h.buildCardBody({ leaves: '40', startDay: '1', payday: '' }).field, 'paid_leaves_per_month');
+  assert.strictEqual(h.buildCardBody({ leaves: '0', startDay: '31', payday: '' }).field, 'cycle_start_day');
+  assert.strictEqual(h.buildCardBody({ leaves: '0', startDay: '1', payday: '29' }).field, 'payday');
+});
+t('goLiveConfirm copy', () => {
+  assert.strictEqual(h.goLiveConfirm('Asha', '2026-11-01'), "From 1 Nov, Asha's pay is worked out on the pay account. Old Payroll stays as it is. Continue?");
+});
+t('salaryFromLine and onAccountLine', () => {
+  assert.strictEqual(h.salaryFromLine(6000, '2026-12-01'), '₹6,000 from 1 Dec');
+  assert.strictEqual(h.onAccountLine({ payday: '2026-11-10' }), 'On pay account · payday 10');
+  assert.strictEqual(h.onAccountLine({}), 'On pay account');
+});
+t('errorField reads body.field', () => {
+  assert.strictEqual(h.errorField({ body: { field: 'payday' } }), 'payday');
+  assert.strictEqual(h.errorField({ field: 'start_from' }), 'start_from');
+  assert.strictEqual(h.errorField({ body: { field: 'zzz' } }), null);
+  assert.strictEqual(h.errorText({ body: { message: 'A' }, message: 'B' }, 'C'), 'A');
+});
 console.log(`${n}/${n} passed`);
