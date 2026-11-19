@@ -43,6 +43,7 @@ const saleAttachmentsRoutes = require('./routes/sale-attachments');
 const diagnosticsRoutes = require('./routes/diagnostics');
 const staffMoneyRoutes = require('./routes/staff-money');
 const riderKmRoutes = require('./routes/rider-km');
+const payRoutes = require('./routes/pay');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { performanceMonitor } = require('./middleware/performance-monitor');
 const { getDb, closeDb } = require('./config/database');
@@ -101,6 +102,7 @@ app.use('/api/helper-cash', helperCashRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/staff-money', staffMoneyRoutes);
 app.use('/api/rider-km', riderKmRoutes);
+app.use('/api/pay', payRoutes); // staff pay account; router applies authenticate
 app.use('/api/customers', customersRoutes);
 app.use('/api/order-requests', orderRequestsRoutes);
 app.use('/api/production', productionRoutes);
