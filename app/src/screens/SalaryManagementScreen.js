@@ -162,7 +162,7 @@ export default function SalaryManagementScreen() {
       setCardLoading(true);
       api.getPayCard(uid).then((res) => {
         const c = res.data;
-        if (!c) return;
+        if (!c) { setCardFailed(true); return; }
         setCard(c);
         setLeaves(String(c.paid_leaves_per_month ?? 0));
         setStartDay(String(c.cycle_start_day ?? 1));
@@ -203,7 +203,7 @@ export default function SalaryManagementScreen() {
     const onAccount = !!(card && card.on_account);
     const isMonthly = salaryType === 'monthly';
     // Only wait for the card to load when the person already has a monthly salary.
-    if (cardLoading || cardFailed) return;
+    if (isMonthly && (cardLoading || cardFailed)) return;
     setCardError(null);
 
     let body = null;
@@ -815,13 +815,13 @@ export default function SalaryManagementScreen() {
               multiline
             />
             </>)}
-            {cardFailed && <Text style={styles.fieldError}>{CARD_LOAD_FAILED}</Text>}
+            {salaryType === 'monthly' && cardFailed && <Text style={styles.fieldError}>{CARD_LOAD_FAILED}</Text>}
 
             <View style={styles.modalActions}>
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setModal(false)}>
                 <Text style={styles.cancelBtnText}>Cancel</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.saveBtn} onPress={saveGuard(handleSave)} disabled={saving || cardLoading || cardFailed}>
+              <TouchableOpacity style={styles.saveBtn} onPress={saveGuard(handleSave)} disabled={saving || (salaryType === 'monthly' && (cardLoading || cardFailed))}>
                 <Text style={styles.saveBtnText}>{saving ? 'Saving...' : 'Save'}</Text>
               </TouchableOpacity>
             </View>
