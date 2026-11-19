@@ -246,4 +246,18 @@ t('isOnPayAccountRefusal: only the exact 409', () => {
   assert.strictEqual(h.isOnPayAccountRefusal({ status: 409, body: { message: 'Shopping money changed' } }), false);
   assert.strictEqual(h.isOnPayAccountRefusal(null), false);
 });
+t('payslipNeighbours: only the person own months', () => {
+  const cycles = [{ start: '2026-11-01' }, { start: '2026-10-01' }, { start: '2026-09-01' }];
+  assert.deepStrictEqual(h.payslipNeighbours(cycles, '2026-10-01'), { prev: '2026-09-01', next: '2026-11-01' });
+  assert.deepStrictEqual(h.payslipNeighbours(cycles, '2026-09-01'), { prev: null, next: '2026-10-01' });
+  assert.deepStrictEqual(h.payslipNeighbours(cycles, '2026-11-01'), { prev: '2026-10-01', next: null });
+  assert.deepStrictEqual(h.payslipNeighbours(cycles, '2026-08-01'), { prev: null, next: null });
+  assert.deepStrictEqual(h.payslipNeighbours(undefined, '2026-08-01'), { prev: null, next: null });
+});
+t('rowSignText', () => {
+  assert.strictEqual(h.rowSignText({ sign: '+' }, 100), '+');
+  assert.strictEqual(h.rowSignText({ sign: '-' }, 100), '−');
+  assert.strictEqual(h.rowSignText({ sign: '=' }, -5), '−');
+  assert.strictEqual(h.rowSignText({ sign: '=' }, 5), '');
+});
 console.log(`${n}/${n} passed`);

@@ -329,3 +329,21 @@ export function isOnPayAccountRefusal(err) {
   const text = (err && ((err.body && err.body.message) || err.raw_message)) || '';
   return !!err && err.status === 409 && / is on the new pay account\. Pay from Pay account → /.test(text);
 }
+
+// ─── My pay (a person's own payslip, Task 9) ─────────────────
+
+// The months either side of `start` among the person's own cycles (the
+// payslip list, newest first). null = no month that way.
+export function payslipNeighbours(cycles, start) {
+  const starts = (Array.isArray(cycles) ? cycles : []).map((c) => c && c.start).filter(Boolean).sort();
+  const i = starts.indexOf(start);
+  if (i < 0) return { prev: null, next: null };
+  return { prev: i > 0 ? starts[i - 1] : null, next: i < starts.length - 1 ? starts[i + 1] : null };
+}
+
+// Sign shown in front of a breakdown row's amount (Due keeps a minus only when negative).
+export function rowSignText(row, due) {
+  if (!row) return '';
+  if (row.sign === '=') return toPaise(due) < 0 ? '−' : '';
+  return row.sign === '-' ? '−' : '+';
+}

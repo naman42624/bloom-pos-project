@@ -50,6 +50,18 @@ export default function ProfileScreen() {
   }, [showMyMoney]);
   useFocusEffect(useCallback(() => { loadMyMoney(); }, [loadMyMoney]));
 
+  // My pay: the row shows only for a person on the pay account (checked once
+  // each time this screen is opened). Any failure just hides the row.
+  const canHavePay = !!user && user.role !== 'customer' && user.role !== 'helper' && user.role !== 'owner';
+  const [onPayAccount, setOnPayAccount] = useState(false);
+  useFocusEffect(useCallback(() => {
+    if (!canHavePay) return undefined;
+    let live = true;
+    api.getMyPay().then((res) => { if (live) setOnPayAccount(!!(res && res.data && res.data.on_account)); })
+      .catch(() => { if (live) setOnPayAccount(false); });
+    return () => { live = false; };
+  }, [canHavePay]));
+
   const handleSaveProfile = async () => {
     if (!name.trim()) {
       appAlert('Error', 'Name cannot be empty');
@@ -181,6 +193,21 @@ export default function ProfileScreen() {
           </View>
         )}
       </View>
+
+      {/* My pay (only for a person on the pay account) */}
+      {onPayAccount && (
+        <View style={styles.section}>
+          <TouchableOpacity
+            style={[styles.moneyRow, { borderTopWidth: 0, minHeight: 56 }]}
+            onPress={() => navigation.navigate('MyPay')}
+            accessibilityRole="button"
+            accessibilityLabel="My pay"
+          >
+            <Text style={[styles.sectionTitle, { flex: 1 }]}>My pay</Text>
+            <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+      )}
 
       {/* My money */}
       {showMyMoney && (
