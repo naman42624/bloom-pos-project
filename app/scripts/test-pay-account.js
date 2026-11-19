@@ -44,4 +44,16 @@ t('breakdownRows order and signs', () => {
   assert.deepStrictEqual(rows.map((r) => r.label + r.sign + r.amount),
     ['Earned+5000', 'Leave pay+100', 'Bonus+200', 'Fine-50', 'Corrections-30', 'Carried-300', 'Rider km+40', 'Given-1000', 'Paid-2000', 'Due=1960']);
 });
+t('breakdownRows negative km adds up to Due', () => {
+  const r = { earned: 5000, km_carry: -200, given_total: 1000, due: 3800 };
+  const rows = h.breakdownRows(r);
+  assert.deepStrictEqual(rows.map((x) => x.label + x.sign + x.amount), ['Earned+5000', 'Rider km-200', 'Given-1000', 'Due=3800']);
+  const sum = rows.filter((x) => x.sign !== '=').reduce((a, x) => a + (x.sign === '+' ? x.amount : -x.amount), 0);
+  assert.strictEqual(sum, 3800);
+});
+t('nextMark leave and absent follow the cycle', () => {
+  assert.strictEqual(h.nextMark('leave'), 'absent');
+  assert.strictEqual(h.nextMark('absent'), 'present');
+});
+t('dayKindLabel unknown is empty', () => assert.strictEqual(h.dayKindLabel('zzz'), ''));
 console.log(`${n}/${n} passed`);

@@ -37,13 +37,15 @@ export function dayKindLabel(kind) {
     case 'off': return 'Day off';
     case 'future': return 'Not yet';
     case 'outside': return 'Not working here';
-    default: return 'Not yet';
+    default: return '';
   }
 }
 
 // One tap moves a day on: Present -> Half day -> Leave -> Absent -> Present.
 // Takes a mark ('present','half','leave','absent') or a day kind; a day with
-// no mark ('off', 'future', null) starts at Present.
+// no mark ('off', 'future', null) starts at Present. The server collapses
+// leave and absent into day kind 'off', so screens must pass
+// `day.marked || day.kind` or a leave/absent day restarts at Present.
 export function nextMark(current) {
   switch (current) {
     case 'present': return 'half';
@@ -74,7 +76,7 @@ export function breakdownRows(result) {
   add('Fine', r.fine, '-');
   signed('Corrections', r.corrections);
   signed('Carried', r.carried);
-  add('Rider km', r.km_carry, '+');
+  signed('Rider km', r.km_carry);
   add('Given', r.given_total, '-');
   add('Paid', r.paid_total, '-');
   const due = toPaise(r.due);
