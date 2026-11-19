@@ -252,6 +252,9 @@ router.post('/advance', authenticate, authorize(...GIVER_ROLES), async (req, res
       type: 'staff_money_advance',
       data: { screen: 'Expenses', advanceId: result.advanceId, userId: g.userId },
     });
+    // Pay account: tell the owner if this advance puts the person ahead of
+    // what they have earned. Never changes the response; failures are logged.
+    await require('../utils/pay-reminders').checkRanAhead(g.db, g.userId, g.giver.id);
     const data = { advance_id: result.advanceId, expense_id: result.expenseId };
     // A colleague's unpaid advances are private (spec 5.8): only the owner,
     // a manager, or the person themself sees the total.

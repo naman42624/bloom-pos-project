@@ -217,6 +217,9 @@ const server = httpServer.listen(PORT, () => {
   processRecurringOrders();
   setInterval(processRecurringOrders, 30 * 60 * 1000);
 
+  // Staff pay account: payday reminders to the owner, once at boot then hourly (after 08:00 shop time)
+  require('./utils/pay-reminders').schedulePayReminders(getAsyncDb);
+
   // ─── Geofence timeout auto clock-out (check every 60 seconds) ──
   const CLOCKOUT_SWEEP_GRACE_HOURS = 4; // hours past the last matched shift-segment end before auto-closing
   const CLOCKOUT_SWEEP_FALLBACK_HOURS = 16; // no shift configured at all — flat safety net

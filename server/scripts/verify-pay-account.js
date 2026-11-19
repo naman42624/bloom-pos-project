@@ -1187,6 +1187,117 @@ check('pay: old figures of a person not on the account are byte-identical', asyn
   eq(JSON.stringify(await oldFigures()), oldBefore, 'old rows');
 });
 
+// ══ Task 5: ran-ahead notice, payday reminders, payslip ══
+const notesFor = async (userId, type, about) => (await rowsOf('SELECT * FROM notifications WHERE user_id = ? AND type = ? ORDER BY id', userId, type))
+  .filter((n) => { try { return Number(JSON.parse(n.data).userId) === Number(about); } catch { return false; } });
+// A person on the account from this month, who started today (earns one day, 100 a day on 3000), today marked present.
+async function makeTodayEmp(db, name) {
+  const c = await getCast();
+  const e = await makeUser(db, { role: 'counter_staff', name });
+  await makeSalary(db, e, 3000);
+  const today = require('../utils/time').todayStr();
+  const start = pc().cycleFor(today, 1).start;
+  await db.prepare('UPDATE employee_salaries SET cycle_start_day = 1, pay_account_from = CAST(? AS date), pay_start_date = CAST(? AS date) WHERE user_id = ?').run(start, today, e);
+  await db.prepare("INSERT INTO pay_day_marks (user_id, date, mark, set_by) VALUES (?, CAST(? AS date), 'present', ?)").run(e, today, c.owner);
+  return e;
+}
+const advanceFrom = (giver, userId, amount) => api('POST', '/staff-money/advance', giver, { location_id: TEST_LOCATION_ID, user_id: userId, amount, payment_method: 'upi' });
+
+let ranE = null;
+check('ran ahead: an advance past earned so far tells the owner, not the giver', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  ranE = await makeTodayEmp(db, 'VerifyPA RanAhead');
+  const view = await api('GET', `/pay/${ranE}/cycle`, c.owner);
+  eq(view.body.data.result.earned_to_date, 100, 'earned so far');
+  const r = await advanceFrom(c.counter, ranE, 500);
+  assert(r.status === 201, `advance ${r.status} ${JSON.stringify(r.body)}`);
+  eq(Object.keys(r.body.data).sort(), ['advance_id', 'expense_id'].concat(r.body.data.unpaid_after !== undefined ? ['unpaid_after'] : []).sort(), 'response shape unchanged');
+  const owner = await notesFor(c.owner, 'pay_ran_ahead', ranE);
+  eq(owner.length, 1, 'one note for the owner');
+  eq([owner[0].title, owner[0].body], ['Advance ahead of pay', 'VerifyPA RanAhead has been given ₹400 more than earned so far this month.'], 'copy');
+  eq((await notesFor(c.counter, 'pay_ran_ahead', ranE)).length, 0, 'none for the giver');
+});
+
+check('ran ahead: an advance under earned so far creates no note', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const e = await makeTodayEmp(db, 'VerifyPA UnderPace');
+  const r = await advanceFrom(c.counter, e, 50);
+  assert(r.status === 201, `advance ${r.status} ${JSON.stringify(r.body)}`);
+  eq((await notesFor(c.owner, 'pay_ran_ahead', e)).length, 0, 'no note');
+});
+
+check('ran ahead: a person not on the account creates no note', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyPA Plain' });
+  await makeSalary(db, e, 3000);
+  const r = await advanceFrom(c.counter, e, 50);
+  assert(r.status === 201, `advance ${r.status} ${JSON.stringify(r.body)}`);
+  eq((await notesFor(c.owner, 'pay_ran_ahead', e)).length, 0, 'no note');
+});
+
+let remE = null;
+check('reminders: tomorrow and today, each once however often it runs', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA Reminder' });
+  remE = e;
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const { runPayReminders } = require('../utils/pay-reminders');
+  const only = { userIds: [e] };
+  eq(await runPayReminders(db, '2026-10-05', only), 0, 'two days before');
+  eq(await runPayReminders(db, '2026-10-06', only), 1, 'tomorrow, first run');
+  eq(await runPayReminders(db, '2026-10-06', only), 0, 'tomorrow, second run');
+  let notes = await notesFor(c.owner, 'pay_reminder', e);
+  eq(notes.map((n) => n.body), ["VerifyPA Reminder's pay is due tomorrow"], 'tomorrow copy');
+  eq(await runPayReminders(db, '2026-10-07', only), 1, 'today, first run');
+  eq(await runPayReminders(db, '2026-10-07', only), 0, 'today, second run');
+  notes = await notesFor(c.owner, 'pay_reminder', e);
+  eq(notes.length, 2, 'two notes in all');
+  assert(/^VerifyPA Reminder's pay is due today: ₹[\d,.]+$/.test(notes[1].body), 'today copy ' + notes[1].body);
+  const audits = await rowsOf("SELECT action FROM audit_logs WHERE entity_type = 'pay_reminder' AND entity_id = ? ORDER BY id", e);
+  eq(audits.map((a) => a.action), ['tomorrow:2026-10-01', 'today:2026-10-01'], 'audit rows');
+});
+
+check('reminders: a locked month sends nothing', async () => {
+  const db = await getDb();
+  const c = await getCast();
+  const { e } = await makePayEmp(db, { name: 'VerifyPA ReminderLocked' });
+  await db.prepare('UPDATE employee_salaries SET payday = 7 WHERE user_id = ?').run(e);
+  const l = await lock(c, e);
+  assert(l.status === 200, `lock ${l.status} ${JSON.stringify(l.body)}`);
+  const { runPayReminders } = require('../utils/pay-reminders');
+  eq(await runPayReminders(db, '2026-10-07', { userIds: [e] }), 0, 'nothing');
+});
+
+check('payslip: /pay/mine returns only the caller own cycle', async () => {
+  const c = await getCast();
+  const mine = await api('GET', '/pay/mine', ranE);
+  eq(mine.status, 200, 'status');
+  const d = mine.body.data;
+  eq([d.on_account, d.person.id], [true, ranE], 'own data');
+  assert(Array.isArray(d.cycles) && d.cycles.length >= 1, 'cycles list');
+  eq(Object.keys(d.cycles[0]).sort(), ['due', 'end', 'locked', 'paid_total', 'start'], 'cycle keys');
+  assert(!JSON.stringify(d).includes('VerifyPA Counter'), 'giver name hidden');
+  assert(!('advance_limit' in d) && !JSON.stringify(d).includes('advance_limit'), 'no advance limit');
+  const other = await api('GET', '/pay/mine', c.counter);
+  eq([other.status, other.body.data], [200, { on_account: false }], 'someone not on the account');
+  const back = await api('GET', '/pay/mine?start=2020-01-01', ranE);
+  eq(back.status, 400, 'before go-live');
+});
+
+check('payslip: owner route works for anyone, other roles get 403', async () => {
+  const c = await getCast();
+  const r = await api('GET', `/pay/${ranE}/payslip`, c.owner);
+  eq([r.status, r.body.data.on_account, r.body.data.person.id], [200, true, ranE], 'owner read');
+  assert(JSON.stringify(r.body.data).includes('given by VerifyPA Counter'), 'owner still sees who gave');
+  eq((await api('GET', `/pay/${ranE}/payslip`, c.counter)).status, 403, 'counter');
+  eq((await api('GET', `/pay/${ranE}/payslip`, ranE)).status, 403, 'the person themself via the owner route');
+  eq((await api('GET', `/pay/${c.counter}/payslip`, c.owner)).body.data, { on_account: false }, 'not on account');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
@@ -1206,6 +1317,11 @@ async function cleanup() {
   for (const id of createdRegisterIds) {
     await del('register audits', "DELETE FROM audit_logs WHERE entity_type = 'cash_register' AND entity_id = ?", id);
     await del('register ' + id, 'DELETE FROM cash_registers WHERE id = ?', id);
+  }
+  for (const id of createdUserIds) {
+    await del('pay notifications', "DELETE FROM notifications WHERE type IN ('pay_ran_ahead', 'pay_reminder') AND CAST(data AS text) ~ ?", '\"userId\":' + id + '[,}]');
+    await del('reminder audits', "DELETE FROM audit_logs WHERE entity_type = 'pay_reminder' AND entity_id = ?", id);
+    await del('own notifications', 'DELETE FROM notifications WHERE user_id = ?', id);
   }
   for (const id of createdUserIds) {
     await del('pay lines', 'DELETE FROM pay_lines WHERE user_id = ?', id);

@@ -365,6 +365,34 @@ router.get('/people', authorize('owner'), async (req, res, next) => {
 });
 
 // ─── GET /api/pay/:userId/cycle ──────────────────────────────
+// Builds the cycle view shared by the owner cycle screen and the payslip
+// routes. Throws 400 errors with plain copy.
+async function buildCycleView(db, user, s, startQuery) {
+  const from = dateOrNull(s.pay_account_from);
+  if (!from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
+  const cycleDay = numOrNull(s.cycle_start_day) || 1;
+  const today = todayStr();
+  let date = today;
+  if (startQuery !== undefined && startQuery !== '') {
+    if (!pc.isIsoDate(String(startQuery))) throw httpError(400, PICK_MONTH_VIEW_MESSAGE);
+    date = String(startQuery);
+  }
+  const cycle = pc.cycleFor(date, cycleDay);
+  if (cycle.start < from) throw httpError(400, BEFORE_ACCOUNT_MESSAGE(user.name));
+  const result = await pa.computeCycle(db, Number(user.id), cycle.start);
+  const prev = pc.cycleFor(pc.addDays(cycle.start, -1), cycleDay).start;
+  return {
+    person: { id: Number(user.id), name: user.name, role: user.role },
+    cycle, locked: !!result.locked,
+    payday: pc.paydayFor(cycle, numOrNull(s.payday), cycleDay),
+    result,
+    prev_start: prev >= from ? prev : null,
+    next_start: pc.nextCycleStart(cycle.start, cycleDay),
+    can_lock: cycle.end < today && !result.locked,
+  };
+}
+
+// ─── GET /api/pay/:userId/cycle ──────────────────────────────
 router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
   try {
     const userId = parseId(req.params.userId);
@@ -372,31 +400,63 @@ router.get('/:userId/cycle', authorize('owner'), async (req, res, next) => {
     const user = userId ? await loadStaff(db, userId) : null;
     const s = user ? await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(userId) : null;
     if (!user || !s) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
-    const from = dateOrNull(s.pay_account_from);
-    if (!from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
-    const cycleDay = numOrNull(s.cycle_start_day) || 1;
-    const today = todayStr();
-    let date = today;
-    if (req.query.start !== undefined && req.query.start !== '') {
-      if (!pc.isIsoDate(String(req.query.start))) throw httpError(400, PICK_MONTH_VIEW_MESSAGE);
-      date = String(req.query.start);
-    }
-    const cycle = pc.cycleFor(date, cycleDay);
-    if (cycle.start < from) throw httpError(400, BEFORE_ACCOUNT_MESSAGE(user.name));
-    const result = await pa.computeCycle(db, userId, cycle.start);
-    const prev = pc.cycleFor(pc.addDays(cycle.start, -1), cycleDay).start;
-    res.json({
-      success: true,
-      data: {
-        person: { id: Number(user.id), name: user.name, role: user.role },
-        cycle, locked: !!result.locked,
-        payday: pc.paydayFor(cycle, numOrNull(s.payday), cycleDay),
-        result,
-        prev_start: prev >= from ? prev : null,
-        next_start: pc.nextCycleStart(cycle.start, cycleDay),
-        can_lock: cycle.end < today && !result.locked,
-      },
-    });
+    const data = await buildCycleView(db, user, s, req.query.start);
+    res.json({ success: true, data });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── Payslip ─────────────────────────────────────────────────
+// The cycle view plus the list of the person's cycles since go-live. A person
+// reads only their own (req.user.id, never a URL id); the self view drops
+// the names of who gave each advance (they can be staff) and anything about
+// audits or limits. The cycle list is capped to the latest 36 months.
+const PAYSLIP_CYCLES_MAX = 36;
+async function payslipFor(db, user, startQuery, self) {
+  const s = await db.prepare('SELECT * FROM employee_salaries WHERE user_id = ? ORDER BY id LIMIT 1').get(Number(user.id));
+  if (!s || !s.pay_account_from || s.salary_type !== 'monthly') return { on_account: false };
+  const data = await buildCycleView(db, user, s, startQuery);
+  const cycleDay = numOrNull(s.cycle_start_day) || 1;
+  const from = dateOrNull(s.pay_account_from);
+  const today = todayStr();
+  const starts = [];
+  let c = pc.cycleFor(today, cycleDay).start;
+  while (c >= from && starts.length < PAYSLIP_CYCLES_MAX) {
+    starts.push(c);
+    c = pc.cycleFor(pc.addDays(c, -1), cycleDay).start;
+  }
+  const cycles = [];
+  for (const start of starts) {
+    const r = await pa.computeCycle(db, Number(user.id), start);
+    const cy = pc.cycleFor(start, cycleDay);
+    cycles.push({ start: cy.start, end: cy.end, locked: !!r.locked, due: r.due, paid_total: r.paid_total });
+  }
+  const out = { on_account: true, ...data, cycles };
+  if (self) {
+    out.result = { ...out.result, given: (out.result.given || []).map((g) => ({ ...g, label: String(g.label || '').replace(/, given by .*$/, '') })) };
+    delete out.can_lock;
+  }
+  return out;
+}
+
+// ─── GET /api/pay/mine ───────────────────────────────────────
+router.get('/mine', async (req, res, next) => {
+  try {
+    if (req.user.role === 'customer') return res.status(403).json({ success: false, message: 'This page is for staff.' });
+    const db = await getDb();
+    const user = await loadStaff(db, Number(req.user.id));
+    if (!user) return res.json({ success: true, data: { on_account: false } });
+    res.json({ success: true, data: await payslipFor(db, user, req.query.start, true) });
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ─── GET /api/pay/:userId/payslip (owner) ────────────────────
+router.get('/:userId/payslip', authorize('owner'), async (req, res, next) => {
+  try {
+    const userId = parseId(req.params.userId);
+    const db = await getDb();
+    const user = userId ? await loadStaff(db, userId) : null;
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    res.json({ success: true, data: await payslipFor(db, user, req.query.start, false) });
   } catch (err) { sendError(res, next, err); }
 });
 
