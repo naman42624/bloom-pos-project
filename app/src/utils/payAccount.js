@@ -101,11 +101,32 @@ export const previousCycleStart = (start) => shiftMonth(start, -1);
 export const nextCycleStart = (start) => shiftMonth(start, 1);
 
 // The two choices for "Use the pay account from": this pay month's start
-// (first) or the one before.
+// or the one before. The first is the default: the month before when it is
+// still unpaid (the server refuses this month then), else this month.
 export function startFromChoices(card) {
   const cur = card && card.current_cycle && card.current_cycle.start;
   if (!cur) return [];
-  return [cur, previousCycleStart(cur)].map((value) => ({ value, label: shortDay(value) }));
+  const prev = previousCycleStart(cur);
+  const order = card.prev_cycle_unpaid ? [prev, cur] : [cur, prev];
+  return order.map((value) => ({ value, label: shortDay(value) }));
+}
+
+// The salary to show for a person: the one in effect this pay month when
+// the pay account knows it (salary steps), else the saved salary.
+export function salaryShown(salaryRow, payPerson) {
+  const now = payPerson && payPerson.salary_now;
+  if (now != null && Number.isFinite(Number(now))) return Number(now);
+  return Number(salaryRow && salaryRow.monthly_salary) || 0;
+}
+
+// On the account: the salary to send on the card, or null. Only a salary the
+// owner typed is sent, and not one equal to what already applies next month.
+export function salaryChangeToSend(card, amountText, edited) {
+  if (!edited) return null;
+  const n = Number(String(amountText == null ? '' : amountText).trim());
+  if (!(n > 0)) return null;
+  const next = card && card.salary_next != null ? Number(card.salary_next) : null;
+  return next !== null && toPaise(next) === toPaise(n) ? null : n;
 }
 
 // Whole number in [lo, hi] from typed text, or null when it is not one.
@@ -151,7 +172,8 @@ export function buildCardBody(f) {
 }
 
 export function goLiveConfirm(name, startFrom) {
-  return `From ${shortDay(startFrom)}, ${name}'s pay is worked out on the pay account. Old Payroll stays as it is. Continue?`;
+  return `From ${shortDay(startFrom)}, ${name}'s pay is worked out on the pay account. Old Payroll stays as it is.\n`
+    + 'Sundays and days off past the paid leave are cut from pay.\nContinue?';
 }
 
 // Line under the salary box when a change applies from the next pay month.
@@ -285,6 +307,23 @@ export function leaveChoices(result) {
     { value: 'carry', label: 'Carry to next month' },
     { value: 'pay', label: `Pay ${inr(leavePayPaise(r.salary, n) / 100)}` },
   ];
+}
+
+// The shop owes a rider km money but there is no pay due to add it to:
+// it is paid from the rider's km account instead.
+export function kmBalanceHint(km, due) {
+  if (!km || !((Number(km.carried_paise) || 0) > 0)) return '';
+  return toPaise(due) <= 0 ? 'Pay the km balance from Rider km.' : '';
+}
+
+// A tapped pay note (pay_reminder, pay_ran_ahead) opens that person's pay
+// account; owner only for now. null = not a pay note or not for this role.
+export function payNoteTarget(data, role) {
+  const d = data || {};
+  if (d.screen !== 'PayAccount' || role !== 'owner') return null;
+  const userId = Number(d.user_id != null ? d.user_id : d.userId);
+  if (!Number.isInteger(userId) || userId <= 0) return null;
+  return { userId, name: typeof d.name === 'string' ? d.name : '' };
 }
 
 // The shop a Pay goes to: the person primary shop, else the shop this

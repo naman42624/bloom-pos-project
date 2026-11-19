@@ -73,6 +73,10 @@ t('startFromChoices current first then previous', () => {
     [{ value: '2026-11-01', label: '1 Nov' }, { value: '2026-10-01', label: '1 Oct' }]);
   assert.deepStrictEqual(h.startFromChoices(null), []);
 });
+t('startFromChoices: previous month first when it is unpaid', () => {
+  assert.deepStrictEqual(h.startFromChoices({ current_cycle: { start: '2026-11-01' }, prev_cycle_unpaid: true }),
+    [{ value: '2026-10-01', label: '1 Oct' }, { value: '2026-11-01', label: '1 Nov' }]);
+});
 t('wholeInRange', () => {
   assert.strictEqual(h.wholeInRange('28', 1, 28), 28);
   assert.strictEqual(h.wholeInRange('29', 1, 28), null);
@@ -94,7 +98,7 @@ t('buildCardBody points at the bad box', () => {
   assert.strictEqual(h.buildCardBody({ leaves: '0', startDay: '1', payday: '29' }).field, 'payday');
 });
 t('goLiveConfirm copy', () => {
-  assert.strictEqual(h.goLiveConfirm('Asha', '2026-11-01'), "From 1 Nov, Asha's pay is worked out on the pay account. Old Payroll stays as it is. Continue?");
+  assert.strictEqual(h.goLiveConfirm('Asha', '2026-11-01'), "From 1 Nov, Asha's pay is worked out on the pay account. Old Payroll stays as it is.\nSundays and days off past the paid leave are cut from pay.\nContinue?");
 });
 t('salaryFromLine and onAccountLine', () => {
   assert.strictEqual(h.salaryFromLine(6000, '2026-12-01'), '₹6,000 from 1 Dec (current pay stays until then)');
@@ -109,6 +113,34 @@ t('errorField reads body.field', () => {
   assert.strictEqual(h.errorField({ field: 'start_from' }), 'start_from');
   assert.strictEqual(h.errorField({ body: { field: 'zzz' } }), null);
   assert.strictEqual(h.errorText({ body: { message: 'A' }, message: 'B' }, 'C'), 'A');
+});
+t('salaryShown: the salary in effect now, else the saved one', () => {
+  assert.strictEqual(h.salaryShown({ monthly_salary: 5000 }, { salary_now: 6000 }), 6000);
+  assert.strictEqual(h.salaryShown({ monthly_salary: 5000 }, null), 5000);
+  assert.strictEqual(h.salaryShown({ monthly_salary: 5000 }, { salary_now: null }), 5000);
+});
+t('salaryChangeToSend: only a salary the owner typed, and not the one already coming', () => {
+  const card = { on_account: true, salary_now: 6000, salary_next: 7000 };
+  assert.strictEqual(h.salaryChangeToSend(card, '6000', false), null);
+  assert.strictEqual(h.salaryChangeToSend(card, '8000', true), 8000);
+  assert.strictEqual(h.salaryChangeToSend(card, '7000', true), null);
+  assert.strictEqual(h.salaryChangeToSend(card, '6000', true), 6000);
+  assert.strictEqual(h.salaryChangeToSend(card, '', true), null);
+});
+t('kmBalanceHint: only when the shop owes km and nothing is due', () => {
+  assert.strictEqual(h.kmBalanceHint({ carried_paise: 5000 }, 0), 'Pay the km balance from Rider km.');
+  assert.strictEqual(h.kmBalanceHint({ carried_paise: 5000 }, -10), 'Pay the km balance from Rider km.');
+  assert.strictEqual(h.kmBalanceHint({ carried_paise: 5000 }, 100), '');
+  assert.strictEqual(h.kmBalanceHint({ carried_paise: -5000 }, 0), '');
+  assert.strictEqual(h.kmBalanceHint(null, 0), '');
+});
+t('payNoteTarget: pay notes open Pay account, owner only', () => {
+  const data = { screen: 'PayAccount', user_id: 7, name: 'Asha', cycle_start: '2026-10-01' };
+  assert.deepStrictEqual(h.payNoteTarget(data, 'owner'), { userId: 7, name: 'Asha' });
+  assert.deepStrictEqual(h.payNoteTarget({ screen: 'PayAccount', userId: 7 }, 'owner'), { userId: 7, name: '' });
+  assert.strictEqual(h.payNoteTarget(data, 'manager'), null);
+  assert.strictEqual(h.payNoteTarget({ screen: 'SaleDetail', saleId: 1 }, 'owner'), null);
+  assert.strictEqual(h.payNoteTarget({ screen: 'PayAccount' }, 'owner'), null);
 });
 // ─── Task 8: Pay account screen helpers ───
 t('sortPeople: on the account by payday then name; others by name', () => {

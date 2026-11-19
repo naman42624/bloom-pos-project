@@ -5,6 +5,7 @@ import * as Device from 'expo-device';
 import Constants from 'expo-constants';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { payNoteTarget } from '../utils/payAccount';
 
 // Configure how notifications appear when app is in foreground
 try {
@@ -79,7 +80,11 @@ export default function usePushNotifications(isExpoGo = false, navigationRef) {
         if (navigationRef?.current) {
           try {
             // Navigate to nested screens within tabs
-            if (data.screen === 'SaleDetail' && data.saleId) {
+            const pay = payNoteTarget(data, user && user.role);
+            if (pay) {
+              // Pay reminders and ran-ahead notes (owner only): Pay account in the More tab.
+              navigationRef.current.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
+            } else if (data.screen === 'SaleDetail' && data.saleId) {
               // SaleDetail is in DashboardStack → Dashboard tab
               navigationRef.current.navigate('Dashboard', {
                 screen: 'SaleDetail',

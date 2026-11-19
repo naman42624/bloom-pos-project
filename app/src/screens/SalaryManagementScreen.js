@@ -12,7 +12,7 @@ import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTake
 import { payrollKmView, kmApplyDefault, kmDisburseFields } from '../utils/riderKm';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import { salaryTargetId } from '../utils/staffMoney';
-import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay, isOnPayAccountRefusal } from '../utils/payAccount';
+import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay, isOnPayAccountRefusal, salaryShown, salaryChangeToSend } from '../utils/payAccount';
 
 const SALARY_TYPES = [
   { label: 'Monthly', value: 'monthly' },
@@ -62,6 +62,9 @@ export default function SalaryManagementScreen() {
   // Form state
   const [editUser, setEditUser] = useState(null);
   const [amount, setAmount] = useState('');
+  // The owner typed in the salary box since the form opened (pay account:
+  // only a typed salary is sent as a change).
+  const [amountEdited, setAmountEdited] = useState(false);
   const [salaryType, setSalaryType] = useState('monthly');
   const [notes, setNotes] = useState('');
   // Pay account settings (monthly salaries only). people = who is on the account.
@@ -149,6 +152,7 @@ export default function SalaryManagementScreen() {
   const openSetModal = (staffMember, existing = null) => {
     setEditUser(staffMember);
     setAmount(existing ? String(existing.monthly_salary) : '');
+    setAmountEdited(false);
     setSalaryType(existing?.salary_type || 'monthly');
     setNotes('');
     setCard(null);
@@ -164,6 +168,11 @@ export default function SalaryManagementScreen() {
         const c = res.data;
         if (!c) { setCardFailed(true); return; }
         setCard(c);
+        // On the account the box shows the salary in effect this pay month.
+        // (only while the box still holds the saved salary, so typing is never overwritten).
+        if (c.on_account && c.salary_now != null && existing) {
+          setAmount((prev) => (prev === String(existing.monthly_salary) ? String(c.salary_now) : prev));
+        }
         setLeaves(String(c.paid_leaves_per_month ?? 0));
         setStartDay(String(c.cycle_start_day ?? 1));
         setPayday(c.payday == null ? '' : String(c.payday));
@@ -209,12 +218,10 @@ export default function SalaryManagementScreen() {
     let body = null;
     let goLiveDay = '';
     if (isMonthly) {
-      const salaryChanged = !editUser.monthly_salary && editUser.monthly_salary !== 0
-        ? true : Number(amount) !== Number(editUser.monthly_salary);
       const built = buildCardBody({
         leaves, startDay, payday, startedOn, lastDay,
         // On the account a salary change goes through the card (applies from the next pay month).
-        monthlySalary: onAccount && salaryChanged ? Number(amount) : null,
+        monthlySalary: onAccount ? salaryChangeToSend(card, amount, amountEdited) : null,
         startFrom: !onAccount && goLive ? goLiveFrom : '',
       });
       if (built.error) { showCardError(built.field, built.error); return; }
@@ -283,7 +290,7 @@ export default function SalaryManagementScreen() {
     const newAmount = Number(amount);
     // On the account a changed salary applies from the next pay month.
     const nextFrom = card && card.current_cycle ? nextCycleStart(card.current_cycle.start) : '';
-    const changed = onAccount && newAmount > 0 && newAmount !== Number(card.monthly_salary);
+    const changed = onAccount && salaryChangeToSend(card, amount, amountEdited) !== null;
     return (
       <View style={styles.paySection}>
         <Text style={styles.paySectionTitle}>Pay account</Text>
@@ -669,7 +676,7 @@ export default function SalaryManagementScreen() {
                   )}
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={styles.salaryAmount}>{formatCurrency(s.monthly_salary)}</Text>
+                  <Text style={styles.salaryAmount}>{formatCurrency(salaryShown(s, payPeople[s.user_id]))}</Text>
                   <Text style={styles.salaryType}>
                     {s.salary_type === 'monthly' ? '/month' : s.salary_type === 'daily' ? '/day' : '/hour'}
                   </Text>
@@ -729,7 +736,7 @@ export default function SalaryManagementScreen() {
                       <Text style={styles.cardName}>{s.user_name}</Text>
                       <View style={styles.metaRow}>
                         {roleBadge(s.user_role)}
-                        <Text style={styles.metaText}>{formatCurrency(s.monthly_salary)}/{s.salary_type === 'monthly' ? 'mo' : s.salary_type === 'daily' ? 'day' : 'hr'}</Text>
+                        <Text style={styles.metaText}>{formatCurrency(salaryShown(s, payPeople[s.user_id]))}/{s.salary_type === 'monthly' ? 'mo' : s.salary_type === 'daily' ? 'day' : 'hr'}</Text>
                       </View>
                       {s.pending_advance_amount > 0 && (
                         <View style={styles.advanceBadge}>
@@ -807,7 +814,7 @@ export default function SalaryManagementScreen() {
             <TextInput
               style={styles.input}
               value={amount}
-              onChangeText={setAmount}
+              onChangeText={(t) => { setAmount(t); setAmountEdited(true); }}
               keyboardType="numeric"
               placeholder="e.g. 15000"
               placeholderTextColor={Colors.textLight}

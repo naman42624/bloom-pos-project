@@ -31,7 +31,7 @@ import { payrollKmView } from '../utils/riderKm';
 import {
   shortDay, cycleLabel, dueLine, nextMark, breakdownRows, sortPeople, daysToShow, dayRowLabel, dayName, markName,
   payAmountDefault, checkPayAmount, canPayAndLock, buildPayBody, buildLineBody, lineText, leaveChoices,
-  pickShop, isRegisterClosed, payOrderNote, serverWords, shoppingFits, shoppingTooBigLine,
+  pickShop, isRegisterClosed, payOrderNote, serverWords, shoppingFits, shoppingTooBigLine, kmBalanceHint,
 } from '../utils/payAccount';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -92,10 +92,13 @@ function PeopleList({ navigation }) {
                 style={styles.personRow}
                 onPress={() => navigation.push('PayAccount', { userId: p.user_id, name: p.name })}
                 accessibilityRole="button"
-                accessibilityLabel={`${p.name}, ${line.text}`}
+                accessibilityLabel={`${p.name}${p.left ? ', left' : ''}, ${line.text}`}
               >
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.personName}>{p.name}</Text>
+                  <View style={styles.nameRow}>
+                    <Text style={styles.personName}>{p.name}</Text>
+                    {!!p.left && <Text style={styles.leftTag}>Left</Text>}
+                  </View>
                   <Text style={styles.personMeta}>{cycleLabel(p.cycle)}{p.payday ? ` · payday ${shortDay(p.payday)}` : ''}</Text>
                 </View>
                 <Text style={[styles.personDue, { color: TONE_COLOR[line.tone] }]}>{line.text}</Text>
@@ -195,6 +198,7 @@ function PersonPay({ userId, name }) {
   const cycleStart = view.cycle.start;
   const locked = !!view.locked;
   const isEarliest = !locked && view.earliest_open_start === cycleStart;
+  const kmHint = isEarliest ? kmBalanceHint(view.km, r.due) : '';
   const orderNote = payOrderNote(view);
   const due = dueLine(r.due);
   const dueP = toPaise(r.due);
@@ -427,6 +431,7 @@ function PersonPay({ userId, name }) {
             </TouchableOpacity>
           </View>
         )}
+        {!!kmHint && <Text style={styles.hint}>{kmHint}</Text>}
         {canPay && (
           <TouchableOpacity style={styles.primaryBtn} onPress={openPay} accessibilityRole="button">
             <Ionicons name="wallet" size={22} color={Colors.white} />
@@ -770,6 +775,11 @@ const styles = StyleSheet.create({
   personRowOff: { backgroundColor: Colors.surfaceAlt },
   personName: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   personMeta: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
+  nameRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.xs },
+  leftTag: {
+    fontSize: FontSize.xs, fontWeight: '700', color: Colors.textSecondary, backgroundColor: Colors.background,
+    borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.sm, paddingHorizontal: 6, paddingVertical: 1, overflow: 'hidden',
+  },
   personDue: { fontSize: FontSize.md, fontWeight: '700', textAlign: 'right', flexShrink: 1, maxWidth: '50%', fontVariant: ['tabular-nums'] },
   monthRow: { flexDirection: 'row', alignItems: 'center', marginBottom: Spacing.md },
   monthBtn: {
