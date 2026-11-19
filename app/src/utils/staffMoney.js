@@ -497,3 +497,7 @@ export function deactivateWarning(name, userId, openResults) {
   if (owed > 0) lines.push(`The shop still owes ${n} ${inr(fromPaise(owed))}. Pay it back first.`);
   return lines.length ? lines.join('\n') : null;
 }
+
+// The user a salary row belongs to. A salary row's own id is NOT a user id
+// (sending it as one was a live bug); a person with no salary yet is a user.
+export const salaryTargetId = (row) => row.user_id ?? row.id;

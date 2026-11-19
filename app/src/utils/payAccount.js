@@ -86,13 +86,6 @@ export function breakdownRows(result) {
 
 // ─── Salary card (owner Set Salary form) ──────────────────────
 
-// The user a salary row belongs to. A salary row's own id is NOT a user id
-// (sending it as one was a live bug); a person with no salary yet is a user.
-export function salaryUserId(row) {
-  if (!row) return null;
-  return row.user_id ?? row.id ?? null;
-}
-
 // Same day of the month, `delta` months away ('YYYY-MM-DD'). Cycle starts are
 // days 1-28, so the day always exists.
 function shiftMonth(start, delta) {
@@ -163,8 +156,21 @@ export function goLiveConfirm(name, startFrom) {
 
 // Line under the salary box when a change applies from the next pay month.
 export function salaryFromLine(newAmount, from) {
-  return `${inr(newAmount)} from ${shortDay(from)}`;
+  return `${inr(newAmount)} from ${shortDay(from)} (current pay stays until then)`;
 }
+
+// A salary change already waiting for a later pay month, or ''.
+export function alreadySetLine(card) {
+  if (!card || card.next_monthly_salary == null || !card.next_salary_from) return '';
+  return `Already set: ${inr(card.next_monthly_salary)} from ${shortDay(card.next_salary_from)}`;
+}
+
+// Salary saved but the pay account settings did not.
+export function partialSaveMessage(serverText) {
+  return `Salary saved. Pay account not changed: ${serverText}`;
+}
+
+export const CARD_LOAD_FAILED = 'Could not load pay settings. Close and try again.';
 
 // Card footer line for a person on the account.
 export function onAccountLine(person) {

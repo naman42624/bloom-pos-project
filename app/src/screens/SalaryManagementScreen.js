@@ -11,7 +11,8 @@ import { appAlert, showAlert, showConfirm } from '../utils/alert';
 import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTakenNow } from '../utils/staffMoney';
 import { payrollKmView, kmApplyDefault, kmDisburseFields } from '../utils/riderKm';
 import useSubmitGuard from '../hooks/useSubmitGuard';
-import { nextCycleStart, salaryUserId, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay } from '../utils/payAccount';
+import { salaryTargetId } from '../utils/staffMoney';
+import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay } from '../utils/payAccount';
 
 const SALARY_TYPES = [
   { label: 'Monthly', value: 'monthly' },
@@ -67,6 +68,7 @@ export default function SalaryManagementScreen() {
   const [payPeople, setPayPeople] = useState({});
   const [card, setCard] = useState(null);
   const [cardLoading, setCardLoading] = useState(false);
+  const [cardFailed, setCardFailed] = useState(false);
   const [leaves, setLeaves] = useState('0');
   const [startDay, setStartDay] = useState('1');
   const [payday, setPayday] = useState('');
@@ -150,11 +152,12 @@ export default function SalaryManagementScreen() {
     setSalaryType(existing?.salary_type || 'monthly');
     setNotes('');
     setCard(null);
+    setCardFailed(false);
     setLeaves('0'); setStartDay('1'); setPayday(''); setStartedOn(''); setLastDay('');
     setGoLive(false); setGoLiveFrom(''); setCardError(null);
     setModal(true);
     // Fetch the pay account settings so the boxes show what is saved (a new person gets defaults).
-    const uid = salaryUserId(staffMember);
+    const uid = salaryTargetId(staffMember);
     if (uid) {
       setCardLoading(true);
       api.getPayCard(uid).then((res) => {
@@ -169,7 +172,7 @@ export default function SalaryManagementScreen() {
         const ch = startFromChoices(c);
         if (ch.length) setGoLiveFrom(ch[0].value);
       }).catch((e) => {
-        appAlert('Error', e.message || 'Could not load the pay account settings.');
+        setCardFailed(true);
       }).finally(() => setCardLoading(false));
     }
   };
@@ -196,11 +199,11 @@ export default function SalaryManagementScreen() {
       return;
     }
     // A salary row's own id is not a user id: use user_id for existing rows.
-    const userId = salaryUserId(editUser);
+    const userId = salaryTargetId(editUser);
     const onAccount = !!(card && card.on_account);
     const isMonthly = salaryType === 'monthly';
     // Only wait for the card to load when the person already has a monthly salary.
-    if (isMonthly && cardLoading) return;
+    if (cardLoading || cardFailed) return;
     setCardError(null);
 
     let body = null;
@@ -238,7 +241,7 @@ export default function SalaryManagementScreen() {
             const field = errorField(e);
             const text = errorText(e, 'Could not save the pay account settings.');
             if (field) setCardError({ field, message: text });
-            appAlert('Error', text);
+            appAlert('Error', onAccount ? text : partialSaveMessage(text));
             await fetchData();
             return; // keep the form open so the box can be fixed
           }
@@ -285,6 +288,7 @@ export default function SalaryManagementScreen() {
       <View style={styles.paySection}>
         <Text style={styles.paySectionTitle}>Pay account</Text>
         {cardLoading && <ActivityIndicator color={Colors.primary} />}
+        {onAccount && !!alreadySetLine(card) && <Text style={styles.payNote}>{alreadySetLine(card)}</Text>}
         {changed && !!nextFrom && (
           <Text style={styles.payNote}>{salaryFromLine(newAmount, nextFrom)}</Text>
         )}
@@ -800,6 +804,7 @@ export default function SalaryManagementScreen() {
 
             {salaryType === 'monthly' && renderPayAccount()}
 
+            {!(card && card.on_account) && (<>
             <Text style={styles.label}>Reason / Notes</Text>
             <TextInput
               style={[styles.input, { height: 60 }]}
@@ -809,12 +814,14 @@ export default function SalaryManagementScreen() {
               placeholderTextColor={Colors.textLight}
               multiline
             />
+            </>)}
+            {cardFailed && <Text style={styles.fieldError}>{CARD_LOAD_FAILED}</Text>}
 
             <View style={styles.modalActions}>
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setModal(false)}>
                 <Text style={styles.cancelBtnText}>Cancel</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.saveBtn} onPress={saveGuard(handleSave)} disabled={saving || (salaryType === 'monthly' && cardLoading)}>
+              <TouchableOpacity style={styles.saveBtn} onPress={saveGuard(handleSave)} disabled={saving || cardLoading || cardFailed}>
                 <Text style={styles.saveBtnText}>{saving ? 'Saving...' : 'Save'}</Text>
               </TouchableOpacity>
             </View>

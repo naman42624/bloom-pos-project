@@ -13,6 +13,7 @@ function loadModule(file) {
   return m.exports;
 }
 const h = loadModule(path.join(__dirname, '../src/utils/payAccount.js'));
+const sm = loadModule(path.join(__dirname, '../src/utils/staffMoney.js'));
 let n = 0;
 const t = (name, fn) => { fn(); n += 1; console.log('ok', name); };
 
@@ -56,10 +57,9 @@ t('nextMark leave and absent follow the cycle', () => {
   assert.strictEqual(h.nextMark('absent'), 'present');
 });
 t('dayKindLabel unknown is empty', () => assert.strictEqual(h.dayKindLabel('zzz'), ''));
-t('salaryUserId never uses the salary row id', () => {
-  assert.strictEqual(h.salaryUserId({ id: 99, user_id: 7 }), 7);
-  assert.strictEqual(h.salaryUserId({ id: 5 }), 5);
-  assert.strictEqual(h.salaryUserId(null), null);
+t('salaryTargetId never uses the salary row id', () => {
+  assert.strictEqual(sm.salaryTargetId({ id: 99, user_id: 7 }), 7);
+  assert.strictEqual(sm.salaryTargetId({ id: 5 }), 5);
 });
 t('previous and next cycle start', () => {
   assert.strictEqual(h.previousCycleStart('2026-11-01'), '2026-10-01');
@@ -97,7 +97,10 @@ t('goLiveConfirm copy', () => {
   assert.strictEqual(h.goLiveConfirm('Asha', '2026-11-01'), "From 1 Nov, Asha's pay is worked out on the pay account. Old Payroll stays as it is. Continue?");
 });
 t('salaryFromLine and onAccountLine', () => {
-  assert.strictEqual(h.salaryFromLine(6000, '2026-12-01'), '₹6,000 from 1 Dec');
+  assert.strictEqual(h.salaryFromLine(6000, '2026-12-01'), '₹6,000 from 1 Dec (current pay stays until then)');
+  assert.strictEqual(h.alreadySetLine({ next_monthly_salary: 7000, next_salary_from: '2026-12-01' }), 'Already set: ₹7,000 from 1 Dec');
+  assert.strictEqual(h.alreadySetLine({ next_monthly_salary: null }), '');
+  assert.strictEqual(h.partialSaveMessage('Boom'), 'Salary saved. Pay account not changed: Boom');
   assert.strictEqual(h.onAccountLine({ payday: '2026-11-10' }), 'On pay account · payday 10');
   assert.strictEqual(h.onAccountLine({}), 'On pay account');
 });
