@@ -224,6 +224,7 @@ export default function SalaryManagementScreen() {
       });
       setPayrollCalc(res.data);
       setPayStale(false);
+      setDaySavedNote('');
       return true;
     } catch (e) {
       appAlert('Error', e.message || 'Failed to calculate.');
@@ -237,6 +238,7 @@ export default function SalaryManagementScreen() {
     if (!isEditable(day, getShopTodayStr())) return;
     const t = startingTimes(day, payrollCalc && payrollCalc.default_times);
     setDayTimesError('');
+    setDaySavedNote('');
     setDayEdit({ day, status: chipFor(day), inText: t.inText, outText: t.outText });
   };
 
@@ -691,81 +693,7 @@ export default function SalaryManagementScreen() {
       </Modal>
 
       {/* ─── Payroll Calculation Modal ───────────────────── */}
-      <Modal visible={!!dayEdit} transparent animationType="slide" onRequestClose={() => setDayEdit(null)}>
-        <View style={styles.modalOverlay} onTouchStart={bumpActivity}>
-          <View style={styles.modalContent}>
-            {dayEdit && (() => {
-              const { day, status, inText, outText } = dayEdit;
-              const multi = (day.sessions || 0) >= 2;
-              const wantsTimes = status === 'present' || status === 'half_day';
-              const chips = [['present', 'Present'], ['half_day', 'Half day'], ['on_leave', 'Leave'], ['absent', 'Absent']];
-              return (
-                <>
-                  <Text style={styles.modalTitle}>Change {formatDate(day.date, 'en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</Text>
-                  <View style={styles.dayChips}>
-                    {chips.map(([key, label]) => (
-                      <TouchableOpacity
-                        key={key}
-                        style={[styles.dayChip, status === key && styles.dayChipOn]}
-                        onPress={() => { setDayTimesError(''); setDayEdit({ ...dayEdit, status: key }); }}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: status === key }}
-                      >
-                        <Text style={[styles.dayChipText, status === key && styles.dayChipTextOn]}>{label}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                  {wantsTimes && multi && (
-                    <Text style={styles.daysHint}>Times can be changed from Attendance</Text>
-                  )}
-                  {wantsTimes && !multi && (
-                    <View style={{ flexDirection: 'row', marginTop: Spacing.md }}>
-                      <View style={{ flex: 1, marginRight: Spacing.sm }}>
-                        <Text style={styles.dayFieldLabel}>Start</Text>
-                        <TextInput
-                          style={styles.dayInput}
-                          value={inText}
-                          onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, inText: v }); }}
-                          placeholder="09:00"
-                          keyboardType="numbers-and-punctuation"
-                          maxLength={5}
-                          accessibilityLabel="Start time"
-                        />
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.dayFieldLabel}>End</Text>
-                        <TextInput
-                          style={styles.dayInput}
-                          value={outText}
-                          onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, outText: v }); }}
-                          placeholder="18:00"
-                          keyboardType="numbers-and-punctuation"
-                          maxLength={5}
-                          accessibilityLabel="End time"
-                        />
-                      </View>
-                    </View>
-                  )}
-                  {!!dayTimesError && <Text style={styles.dayError}>{dayTimesError}</Text>}
-                  <TouchableOpacity
-                    style={[styles.saveBtn, { marginTop: Spacing.lg, alignSelf: 'stretch', alignItems: 'center', minHeight: 52, justifyContent: 'center' }, daySaving && { opacity: 0.6 }]}
-                    onPress={dayGuard(saveDay)}
-                    disabled={daySaving}
-                    accessibilityRole="button"
-                  >
-                    {daySaving ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.saveBtnText}>Save</Text>}
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.dayCancel} onPress={() => setDayEdit(null)} disabled={daySaving} accessibilityRole="button">
-                    <Text style={styles.daysToggleText}>Cancel</Text>
-                  </TouchableOpacity>
-                </>
-              );
-            })()}
-          </View>
-        </View>
-      </Modal>
-
-      <Modal visible={payrollModal} transparent animationType="slide" onRequestClose={() => setPayrollModal(false)}>
+      <Modal visible={payrollModal} transparent animationType="slide" onRequestClose={() => { if (dayEdit) setDayEdit(null); else setPayrollModal(false); }}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView style={styles.modalContent} bounces={false} keyboardShouldPersistTaps="handled">
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: Spacing.md }}>
@@ -1083,6 +1011,85 @@ export default function SalaryManagementScreen() {
           </ScrollView>
         </KeyboardAvoidingView>
 
+        {/* Day edit sheet: drawn inside the Payroll sheet so it is never hidden behind it */}
+        {!!dayEdit && (
+          <KeyboardAvoidingView
+            style={styles.dayEditOverlay}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            onTouchStart={bumpActivity}
+          >
+            <View style={styles.modalContent}>
+              {dayEdit && (() => {
+                const { day, status, inText, outText } = dayEdit;
+                const multi = (day.sessions || 0) >= 2;
+                const wantsTimes = status === 'present' || status === 'half_day';
+                const chips = [['present', 'Present'], ['half_day', 'Half day'], ['on_leave', 'Leave'], ['absent', 'Absent']];
+                return (
+                  <>
+                    <Text style={styles.modalTitle}>Change {formatDate(day.date, 'en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</Text>
+                    <View style={styles.dayChips}>
+                      {chips.map(([key, label]) => (
+                        <TouchableOpacity
+                          key={key}
+                          style={[styles.dayChip, status === key && styles.dayChipOn]}
+                          onPress={() => { setDayTimesError(''); setDayEdit({ ...dayEdit, status: key }); }}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: status === key }}
+                        >
+                          <Text style={[styles.dayChipText, status === key && styles.dayChipTextOn]}>{label}</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                    {wantsTimes && multi && (
+                      <Text style={styles.daysHint}>This day has more than one clock-in, so only the status can be changed.</Text>
+                    )}
+                    {wantsTimes && !multi && (
+                      <View style={{ flexDirection: 'row', marginTop: Spacing.md }}>
+                        <View style={{ flex: 1, marginRight: Spacing.sm }}>
+                          <Text style={styles.dayFieldLabel}>Start</Text>
+                          <TextInput
+                            style={styles.dayInput}
+                            value={inText}
+                            onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, inText: v }); }}
+                            placeholder="09:00"
+                            keyboardType="numbers-and-punctuation"
+                            maxLength={5}
+                            accessibilityLabel="Start time"
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.dayFieldLabel}>End</Text>
+                          <TextInput
+                            style={styles.dayInput}
+                            value={outText}
+                            onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, outText: v }); }}
+                            placeholder="18:00"
+                            keyboardType="numbers-and-punctuation"
+                            maxLength={5}
+                            accessibilityLabel="End time"
+                          />
+                        </View>
+                      </View>
+                    )}
+                    {!!dayTimesError && <Text style={styles.dayError}>{dayTimesError}</Text>}
+                    <TouchableOpacity
+                      style={[styles.saveBtn, { marginTop: Spacing.lg, alignSelf: 'stretch', alignItems: 'center', minHeight: 52, justifyContent: 'center' }, daySaving && { opacity: 0.6 }]}
+                      onPress={dayGuard(saveDay)}
+                      disabled={daySaving}
+                      accessibilityRole="button"
+                    >
+                      {daySaving ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.saveBtnText}>Save</Text>}
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.dayCancel} onPress={() => setDayEdit(null)} disabled={daySaving} accessibilityRole="button">
+                      <Text style={styles.daysToggleText}>Cancel</Text>
+                    </TouchableOpacity>
+                  </>
+                );
+              })()}
+            </View>
+          </KeyboardAvoidingView>
+        )}
+
         <DateTimePickerModal
           visible={!!periodPickerTarget}
           mode="date"
@@ -1153,6 +1160,7 @@ const styles = StyleSheet.create({
   advanceBadgeText: { fontSize: FontSize.xs, color: Colors.warning, fontWeight: '600' },
   // Modal
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
+  dayEditOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
   modalContent: {
     backgroundColor: Colors.surface, borderTopLeftRadius: BorderRadius.lg, borderTopRightRadius: BorderRadius.lg,
     padding: Spacing.lg, maxHeight: '80%',

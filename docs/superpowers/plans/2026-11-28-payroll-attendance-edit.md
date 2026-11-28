@@ -32,7 +32,7 @@ There is no other spec. The rulings below are the design calls.
 
 1. **Days up to yesterday only.** Today can't be changed, since staff may still be clocking in or out. Message: `You can change days up to yesterday.`
 2. **A day inside an already-paid period can't be changed.** "Paid" means a `salary_payments` row overlaps that day, using the same overlap rule as disburse (status not cancelled). The pay would no longer match.
-3. **A day with two or more clock-ins** (a split shift): the status can be changed, and it applies to every row that day. The times can't be changed here. Message: `This day has 2 clock-ins. Change its times from Attendance.`
+3. **A day with two or more clock-ins** (a split shift): the status can be changed, and it applies to every row that day. The times can't be changed here. Message: `This day has 2 clock-ins, so its times can't be changed here. You can still pick Present, Half day, Leave or Absent.`
 4. **An added day (no row yet)** goes to the person's primary shop and gets `clock_in_method = clock_out_method = 'manual'`. Its `total_hours` and `effective_hours` are set from the times, and `late_arrival` is 0. The times are pre-filled from the person's active shift; if there is no shift, from the existing row; if neither, `09:00`–`18:00`.
 5. **Absent on a day with no row** saves nothing and returns success. That day already counts as absent.
 6. **Every edit is audited** in `audit_logs` (`entity_type 'attendance'`, action `attendance_day_edited`, before and after rows). It also stamps the additive columns `attendance.edited_by`, `attendance.edited_at` and `attendance.edit_note` (`'Changed in Payroll'`).
@@ -80,7 +80,7 @@ Each line has its test in Task 1 (marked **RF1–RF5**).
   - `DAY_TODAY_MESSAGE` = `'You can change days up to yesterday.'`
   - `DAY_TIMES_MESSAGE` = `'Type a start and end time, with the end after the start.'`
   - `DAY_PAID_MESSAGE(id)` = `` `This day is in a period already paid (payment #${id}). Check Payroll History.` ``
-  - `DAY_SESSIONS_MESSAGE(n)` = `` `This day has ${n} clock-ins. Change its times from Attendance.` ``
+  - `DAY_SESSIONS_MESSAGE(n)` = `` `This day has ${n} clock-ins, so its times can't be changed here. You can still pick Present, Half day, Leave or Absent.` ``
   - `DAY_NO_SHOP_MESSAGE` = `'This person has no shop set. Add one in their profile first.'`
 
 - [ ] **Step 1: Write failing checks** in `verify-payroll-attendance-edit.js`.
@@ -143,7 +143,7 @@ Each line has its test in Task 1 (marked **RF1–RF5**).
 2. Each row is a big tap target showing the date, `dayLabel` and a chevron. Today and future rows are greyed and can't be tapped.
 3. Tapping a row opens a sheet titled `Change <Mon 3 Nov>`:
    - four chips: Present, Half day, Leave, Absent. The current status is selected; for `none`, Present is selected.
-   - for Present or Half day, `Start` and `End` time fields pre-filled from the row, else from `default_times`. They are hidden with the note `Times can be changed from Attendance` when `sessions >= 2`.
+   - for Present or Half day, `Start` and `End` time fields pre-filled from the row, else from `default_times`. They are hidden with the note `This day has more than one clock-in, so only the status can be changed.` when `sessions >= 2`.
    - one **Save** button.
 4. **Save** saves, then runs Calculate again. It keeps the confirmed half-day dates, through the existing `handleCalculatePayroll`. A short line `Saved. Pay worked out again.` appears.
 5. A server refusal shows its words with `showAlert`. A Save that would change nothing does nothing.

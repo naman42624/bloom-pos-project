@@ -12,7 +12,7 @@ const DAY_INPUT_MESSAGE = 'Pick Present, Half day, Leave or Absent.';
 const DAY_TODAY_MESSAGE = 'You can change days up to yesterday.';
 const DAY_TIMES_MESSAGE = 'Type a start and end time, with the end after the start.';
 const DAY_PAID_MESSAGE = (id) => `This day is in a period already paid (payment #${id}). Check Payroll History.`;
-const DAY_SESSIONS_MESSAGE = (n) => `This day has ${n} clock-ins. Change its times from Attendance.`;
+const DAY_SESSIONS_MESSAGE = (n) => `This day has ${n} clock-ins, so its times can't be changed here. You can still pick Present, Half day, Leave or Absent.`;
 const DAY_NO_SHOP_MESSAGE = 'This person has no shop set. Add one in their profile first.';
 
 const HHMM = /^([01]?\d|2[0-3]):([0-5]\d)$/;

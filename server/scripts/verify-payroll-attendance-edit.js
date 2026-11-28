@@ -196,6 +196,7 @@ check('Refusals', async () => {
   eq(r.status, 400, 'bad status'); eq(r.json.message, DAY_INPUT_MESSAGE, 'bad status msg');
   r = await edit(ctx.staffId, ctx.d(3), 'present', { clock_in: '10:00', clock_out: '19:00' });
   eq(r.status, 400, 'split with times'); eq(r.json.message, DAY_SESSIONS_MESSAGE(2), 'split msg');
+  eq(r.json.message, "This day has 2 clock-ins, so its times can't be changed here. You can still pick Present, Half day, Leave or Absent.", 'split msg wording');
   r = await edit(ctx.staffId, ctx.d(3), 'on_leave');
   eq(r.status, 200, 'split status only'); const rows = await rowsOn(ctx.staffId, ctx.d(3));
   eq(rows.length, 2, 'two rows'); assert(rows.every((x) => x.status === 'on_leave'), 'both changed');
@@ -240,6 +241,24 @@ check('Absent on a worked day raises the deduction by exactly 200', async () => 
   const r = await edit(ctx.staffId, ctx.d(2), 'absent'); eq(r.status, 200, 'absent');
   const a = await calc(ctx.staffId);
   near(a.calculation.deductions - b.calculation.deductions, 200, 'deduction up by 200');
+});
+
+check('I2: Absent or Leave on a confirmed half day carries no half-day cut', async () => {
+  const day = ctx.d(4);
+  let r = await edit(ctx.staffId, day, 'present'); eq(r.status, 200, 'back to present');
+  const full = await calc(ctx.staffId, [day]);
+  eq(full.attendance_summary.half_days, 1, 'confirmed half day counts while Present');
+  r = await edit(ctx.staffId, day, 'absent'); eq(r.status, 200, 'absent');
+  const withConfirm = await calc(ctx.staffId, [day]);
+  const plain = await calc(ctx.staffId);
+  eq(withConfirm.attendance_summary.half_days, 0, 'absent: no half day');
+  near(withConfirm.calculation.deductions, plain.calculation.deductions, 'absent: confirm changes nothing');
+  near(withConfirm.calculation.deductions - full.calculation.deductions, 100, 'absent costs a day (200) instead of a half day (100)');
+  r = await edit(ctx.staffId, day, 'on_leave'); eq(r.status, 200, 'leave');
+  const lv = await calc(ctx.staffId, [day]);
+  eq(lv.attendance_summary.half_days, 0, 'leave: no half day');
+  near(lv.calculation.deductions, (await calc(ctx.staffId)).calculation.deductions, 'leave: confirm changes nothing');
+  assert(lv.partial_days.every((p) => p.date !== day), 'leave day is not a partial candidate');
 });
 
 async function cleanup() {

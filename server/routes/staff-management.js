@@ -436,20 +436,18 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     }
     const uniqueAttendance = Array.from(uniqueByDate.values());
     const daysWorked = uniqueAttendance.filter(a => a.status === 'present' || a.status === 'half_day').length;
-    // NOTE: attendance.status is never actually written as 'half_day' by any
-    // clock-in path (every clock-in hardcodes status: 'present') — this
-    // filter has always silently evaluated to 0. Replaced below by
-    // confirmedHalfDaysCount, computed from real split-shift detection
-    // (findPartialDays) plus explicit caller confirmation, not this dead
-    // column read. Left here (unused) rather than deleted so the historical
-    // intent — and the fact this was always 0 — stays visible in a diff.
-    const halfDays = uniqueAttendance.filter(a => a.status === 'half_day').length; // eslint-disable-line no-unused-vars
-    const lateDays = uniqueAttendance.filter(a => a.late_arrival === 1).length;
-    // Hours count only on days saved as present or half day (or never given
-    // a status). Leave and Absent rows changed from the Payroll tab keep their
-    // clock times but must not pay for them.
-    const totalHours = attendance
-      .filter((a) => a.status == null || a.status === 'present' || a.status === 'half_day')
+    // NOTE: the clock-in paths always write status 'present'. Status
+    // 'half_day' is written only by the Payroll tab day edit
+    // (PUT /payroll/attendance-day); half days are counted below from
+    // confirmed partial days plus rows saved as half_day.
+    // Only rows saved as present or half day (or never given a status) count
+    // for hours, late days, shift work and partial-day detection. Leave and
+    // Absent rows changed from the Payroll tab keep their clock times but must
+    // not pay for them or carry a half-day cut.
+    const payableRows = attendance.filter((a) => a.status == null || a.status === 'present' || a.status === 'half_day');
+    const lateDays = uniqueAttendance
+      .filter((a) => (a.status == null || a.status === 'present' || a.status === 'half_day') && a.late_arrival === 1).length;
+    const totalHours = payableRows
       .reduce((sum, a) => sum + (a.effective_hours || 0), 0);
     const shift = db.prepare(
       'SELECT shift_start, shift_end, shift_segments FROM employee_shifts WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC, id DESC LIMIT 1'
@@ -459,12 +457,12 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     // recomputation, which is fine for a live display but wrong to bake
     // into a disbursement amount; only a session's real, final clock_out
     // should ever count toward payroll.
-    const shiftWork = computeShiftWork(attendance, shift || null, { includeInProgress: false });
+    const shiftWork = computeShiftWork(payableRows, shift || null, { includeInProgress: false });
     // Detection only — every candidate partial day, regardless of whether
     // the caller has confirmed any of them yet. Computed from the SAME
-    // `attendance` array already fetched above (has .date and .clock_in on
+    // payable rows (absent and leave days are never candidates) (has .date and .clock_in on
     // every row).
-    const partialDays = findPartialDays(attendance, shift || null);
+    const partialDays = findPartialDays(payableRows, shift || null);
     // A plain calculate call with no confirmed_half_day_dates must produce
     // EXACTLY today's output — nothing has been confirmed yet, so this
     // defaults to [] / 0 and every downstream formula behaves unchanged.
