@@ -298,6 +298,8 @@ t('loanCutLine: instalment and what is left', () => {
   assert.strictEqual(h.loanCutLine({ amount: 126.67, instalment: 500, left_after: 873.33, edited: false }), 'Cut this month ₹126.67 (usually ₹500, not enough pay left) · ₹873.33 left after this');
   assert.strictEqual(h.loanCutLine({ amount: 200, instalment: 500, left_after: 800, edited: true }), 'Cut this month ₹200 · ₹800 left after this');
   assert.strictEqual(h.loanCutLine({ amount: 300, instalment: 500, left_after: 0, edited: false }), 'Cut this month ₹300 · ₹0 left after this');
+  assert.strictEqual(h.loanCutLine({ amount: 0, instalment: 100, left_after: 200, edited: false }), 'Nothing cut this month, no pay left · ₹200 left');
+  assert.strictEqual(h.loanCutLine({ amount: 0, instalment: 100, left_after: 200, edited: true }), 'Skipped this month · ₹200 left');
 });
 t('loanCutLine: a skipped month', () => {
   assert.strictEqual(h.loanCutLine({ amount: 0, left_after: 9000 }), 'Skipped this month · ₹9,000 left');

@@ -96,7 +96,11 @@ const cutOverDueText = (max) => `Cut at most ${inr(max)} this month — the rest
 // instalment was cut down because not enough pay is left, say so.
 export function loanCutLine(cut) {
   const c = cut || {};
-  if (toPaise(c.amount) === 0) return `Skipped this month · ${inr(c.left_after)} left`;
+  if (toPaise(c.amount) === 0) {
+    return c.edited === false
+      ? `Nothing cut this month, no pay left · ${inr(c.left_after)} left`
+      : `Skipped this month · ${inr(c.left_after)} left`;
+  }
   const short = !c.edited && c.instalment != null && toPaise(c.amount) < toPaise(c.instalment)
     && toPaise(c.left_after) > 0;
   const why = short ? ` (usually ${inr(c.instalment)}, not enough pay left)` : '';
