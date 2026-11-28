@@ -200,6 +200,10 @@ check('spec 10: an advance turned into a loan leaves this month, the instalment 
   const e = await makeUser(db, { role: 'counter_staff', name: 'VerifyLoan Spec10' });
   await makeSalary(db, e, 5000, 'monthly', c.owner);
   await db.prepare('UPDATE employee_salaries SET cycle_start_day = 1, pay_account_from = CAST(? AS date) WHERE user_id = ?').run(M.prev2, e);
+  await db.prepare(`
+    INSERT INTO pay_day_marks (user_id, date, mark, set_by)
+    SELECT ?, d::date, 'present', ? FROM generate_series(CAST(? AS date), CAST(? AS date), interval '1 day') d
+  `).run(e, c.owner, M.prev2, M.curEnd);
   const view = async (start) => (await api('GET', `/pay/${e}/cycle?start=${start}`, c.owner)).body.data.result;
   const before = await view(M.prev);
   const adv = await makeAdvance(db, e, { amount: 10000, status: 'approved', date: pc().addDays(M.prev, 9) });
@@ -658,6 +662,72 @@ check('Task 3: only the owner can close a loan', async () => {
   const other = await makeUser(db, { role: 'counter_staff', name: 'VerifyLoan Other3' });
   const r = await api('POST', '/pay/loans/1/close', other, { how: 'written_off', expected_left: 1, reason: 'x' });
   eq(r.status, 403, 'staff refused');
+});
+
+// ══ Final review fixes ══
+check('FF I1: a month where earnings are below the instalment cuts only up to Due', async () => {
+  const r = pa().computeCycleFromData(baseInput({
+    advances: [{ id: 9, date: '2026-11-03', amount: 4500, source: 'cash' }],
+    loans: [{ id: 1, instalment: 1000, left_before: 9000, explicit_cut: null }, { id: 2, instalment: 1000, left_before: 9000, explicit_cut: null }],
+  }));
+  eq([r.loan_cuts.map((x) => x.amount), r.due], [[500, 0], 0], 'first loan takes the 500 due, second 0');
+  eq(r.given[0].source, 'cash', 'given carries source');
+});
+
+check('FF I1: two months after pay_end_date with an open loan: cut 0, Due 0', async () => {
+  const r = pa().computeCycleFromData(baseInput({
+    card: { pay_end_date: '2026-09-20' }, presentDates: [],
+    loans: [{ id: 1, instalment: 1000, left_before: 9000, explicit_cut: null }],
+  }));
+  eq([r.loan_cuts[0].amount, r.due, r.final_month], [0, 0, false], 'nothing earned, nothing cut');
+});
+
+check('FF I1: leaver with an open loan stays on /people; a post-leave month cuts 0 and Lock writes no loan_cut line', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan Gone', salary: 6000 });
+  await db.prepare('UPDATE employee_salaries SET pay_account_from = CAST(? AS date) WHERE user_id = ?').run(M.prev2, e);
+  await db.prepare(`
+    INSERT INTO pay_day_marks (user_id, date, mark, set_by)
+    SELECT ?, d::date, 'present', ? FROM generate_series(CAST(? AS date), CAST(? AS date) - 1, interval '1 day') d
+  `).run(e, c.owner, M.prev2, M.prev);
+  const g = await give(c, e, { amount: 9000, instalment: 1000, first_cycle_start: M.prev2 });
+  eq(g.status, 201, 'give ' + JSON.stringify(g.body));
+  const id = g.body.data.loan_id;
+  await db.prepare('UPDATE employee_salaries SET pay_end_date = CAST(? AS date) WHERE user_id = ?').run(pc().addDays(M.prev2, 14), e);
+  eq((await lockIt(c, e, M.prev2)).status, 200, 'lock the final month');
+  await db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(e);
+  const people = await api('GET', '/pay/people', c.owner);
+  const me = (people.body.data || []).find((x) => Number(x.user_id) === e);
+  assert(me && me.left === true, 'leaver with an open loan is listed ' + JSON.stringify(me));
+  const post = (await cycleOf(c, e, M.prev)).result;
+  eq([post.loan_cuts[0].amount, post.due], [0, 0], 'post-leave month: cut 0, due 0');
+  const lk = await lockIt(c, e, M.prev);
+  eq(lk.status, 200, 'lock post-leave month ' + JSON.stringify(lk.body));
+  eq((await rowsOf("SELECT 1 FROM pay_lines WHERE user_id = ? AND kind = 'loan_cut' AND cycle_start = CAST(? AS date)", e, M.prev)).length, 0, 'no loan_cut line');
+  eq((await loanRow(id)).status, 'open', 'loan still open to close by hand');
+  const left = await sl().loanLeft(db, id) / 100;
+  const w = await closeIt(c, id, { how: 'written_off', expected_left: left, reason: 'Left' });
+  eq(w.status, 200, 'written off ' + JSON.stringify(w.body));
+  const after = await api('GET', '/pay/people', c.owner);
+  assert(!(after.body.data || []).find((x) => Number(x.user_id) === e), 'leaver drops off once nothing is owed');
+});
+
+check('FF m1: Collected with nothing left closes the loan as paid by cuts, no expense, no drawer move', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan Zero' });
+  const g = await give(c, e, { amount: 2000, instalment: 1000, first_cycle_start: M.prev });
+  const id = g.body.data.loan_id;
+  eq((await lockIt(c, e, M.prev)).status, 200, 'lock');
+  await db.prepare('UPDATE staff_loans SET amount = 1000 WHERE id = ?').run(id);
+  eq(await sl().loanLeft(db, id), 0, 'left 0');
+  const n0 = (await rowsOf("SELECT 1 FROM expenses WHERE employee_id = ? AND is_return = 1", e)).length;
+  const r = await closeIt(c, id, { how: 'collected', expected_left: 0, method: 'cash', location_id: TEST_LOCATION_ID });
+  eq(r.status, 200, 'collected ' + JSON.stringify(r.body));
+  eq([r.body.data.amount, r.body.data.expense_id], [0, null], 'response');
+  const l = await loanRow(id);
+  eq([l.status, l.close_how, l.close_expense_id], ['repaid', 'cut', null], 'loan row');
+  eq((await rowsOf("SELECT 1 FROM expenses WHERE employee_id = ? AND is_return = 1", e)).length, n0, 'no expense');
+  eq((await rowsOf("SELECT 1 FROM audit_logs WHERE action = 'staff_loan_repaid' AND entity_id = ?", id)).length >= 1, true, 'audited');
 });
 
 async function cleanup() {

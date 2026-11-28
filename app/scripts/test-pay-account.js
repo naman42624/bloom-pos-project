@@ -358,4 +358,33 @@ t('loanLeftTotal sums left_after; missing loan_cuts is none', () => {
 t('closeLoanConfirm', () => {
   assert.strictEqual(h.closeLoanConfirm(6000, 'Asha', 'cash'), '₹6,000 back from Asha by Cash');
 });
+t('personHasLeft: left flag, or last pay day before the day given', () => {
+  assert.strictEqual(h.personHasLeft({ person: { left: true } }, '2026-11-01'), true);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: '2026-10-31' }, '2026-11-01'), true);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: '2026-11-01' }, '2026-11-01'), false);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: null }, '2026-11-01'), false);
+});
+t('loanStillOwed: leaver on any view, or the locked final month; never with nothing left', () => {
+  const cycle = { start: '2026-11-01' };
+  const loan = { left: 6000 };
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, pay_end_date: '2026-09-20' }, {}, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: { left: true }, cycle }, {}, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, locked: true }, { final_month: true }, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, locked: false }, { final_month: true }, loan), false);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, pay_end_date: '2026-09-20' }, {}, { left: 0 }), false);
+});
+t('canMakeLoan: not shopping money', () => {
+  assert.strictEqual(h.canMakeLoan({ source: 'shopping_money' }), false);
+  assert.strictEqual(h.canMakeLoan({ source: null }), true);
+  assert.strictEqual(h.canMakeLoan({ source: 'cash' }), true);
+});
+t('makeLoanConfirm: first cut this month says so', () => {
+  assert.strictEqual(h.makeLoanConfirm(3000, 500, '2026-11-01', '2026-11-01'), "This ₹3,000 advance becomes a loan. ₹500 of it is cut from this month's pay.");
+  assert.strictEqual(h.makeLoanConfirm(3000, 500, '2026-12-01', '2026-11-01'), "This ₹3,000 advance becomes a loan. It is no longer cut from this month's pay.");
+});
+t('closeLoanConfirmFull: adds the pay rise only when this month cuts the loan', () => {
+  assert.strictEqual(h.closeLoanConfirmFull(6000, 'Asha', 'cash', 0), '₹6,000 back from Asha by Cash');
+  assert.strictEqual(h.closeLoanConfirmFull(6000, 'Asha', 'cash', 1000), "₹6,000 back from Asha by Cash. This month's pay goes up by ₹1,000.");
+});
+t('todayIso is YYYY-MM-DD', () => { assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(h.todayIso())); });
 console.log(`${n}/${n} passed`);

@@ -33,6 +33,7 @@ import {
   payAmountDefault, checkPayAmount, canPayAndLock, buildPayBody, buildLineBody, lineText, leaveChoices,
   pickShop, isRegisterClosed, payOrderNote, serverWords, shoppingFits, shoppingTooBigLine, kmBalanceHint,
   loanCutLine, checkCutAmount, buildLoanBody, buildFromAdvanceBody, buildCutBody, firstMonthChoices, closeLoanConfirm, giveLoanConfirm,
+  personHasLeft, todayIso, loanStillOwed, canMakeLoan, makeLoanConfirm, closeLoanConfirmFull,
 } from '../utils/payAccount';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -148,6 +149,8 @@ function PersonPay({ userId, name }) {
   const [applyKm, setApplyKm] = useState(false);
   const [regSheet, setRegSheet] = useState(false);
   const pendingPay = useRef(null);
+  const pendingLoan = useRef(null); // { kind: 'give' | 'close', body }
+  const [loanRegSheet, setLoanRegSheet] = useState(false);
   // Lock sheet
   const [lockSheet, setLockSheet] = useState(false);
   // Add line sheet
@@ -392,6 +395,7 @@ function PersonPay({ userId, name }) {
   const loans = view.loans || [];
   const loanCuts = r.loan_cuts || [];
   const canEditLoans = isEarliest;
+  const canGiveLoan = canEditLoans && !personHasLeft(view, todayIso());
   const firstChoices = firstMonthChoices(view);
   const defaultShop = () => pickShop(shopList, view.primary_location_id, activeLocation && activeLocation.id);
   const afterLoanWrite = async (msg) => { setNotice(msg); await reload(); };
@@ -402,6 +406,26 @@ function PersonPay({ userId, name }) {
     loanRef.current = Date.now().toString(36) + Math.random().toString(36).slice(2);
     setLoanSheet(true);
   };
+  const sendLoan = async (body) => {
+    setBusy(true);
+    try {
+      await api.giveLoan(userId, body);
+      setLoanSheet(false);
+      await afterLoanWrite(`Loan of ${inr(body.amount)} given to ${name}.`);
+    } catch (e) {
+      const text = serverWords(e, 'Could not give the loan. Try again.');
+      if (body.method === 'cash' && isRegisterClosed(text)) {
+        pendingLoan.current = { kind: 'give', body };
+        setLoanSheet(false);
+        setLoanRegSheet(true);
+        return;
+      }
+      setLoanError(text);
+      if (e && e.status === 409) { setLoanSheet(false); showAlert('Loan not given', text); await reload(); }
+    } finally {
+      setBusy(false);
+    }
+  };
   const saveLoan = guardLoan(async () => {
     const built = buildLoanBody({ amountText: loanAmount, instalmentText: loanInst, method: loanMethod, locationId: loanShop, firstStart: loanFirst, clientRef: loanRef.current });
     if (built.error) { setLoanError(built.error); return; }
@@ -409,19 +433,7 @@ function PersonPay({ userId, name }) {
     showConfirm(
       'Give this loan?',
       giveLoanConfirm(built.body.amount, name, built.body.instalment, built.body.first_cycle_start),
-      guardLoan(async () => {
-        setBusy(true);
-        try {
-          await api.giveLoan(userId, built.body);
-          setLoanSheet(false);
-          await afterLoanWrite(`Loan of ${inr(built.body.amount)} given to ${name}.`);
-        } catch (e) {
-          setLoanError(serverWords(e, 'Could not give the loan. Try again.'));
-          if (e && e.status === 409) { setLoanSheet(false); showAlert('Loan not given', serverWords(e, 'Could not give the loan. Try again.')); await reload(); }
-        } finally {
-          setBusy(false);
-        }
-      }),
+      guardLoan(() => sendLoan(built.body)),
       { confirmLabel: 'Give loan' },
     );
   });
@@ -447,6 +459,26 @@ function PersonPay({ userId, name }) {
     setCloseFor({ loan, mode }); setCloseMethod('cash'); setCloseReason(''); setCloseError('');
     setCloseShop(defaultShop());
   };
+  const sendClose = async (loan, mode, body) => {
+    setBusy(true);
+    try {
+      await api.closeLoan(loan.id, body);
+      setCloseFor(null);
+      await afterLoanWrite(mode === 'collected' ? `${inr(loan.left)} back from ${name}. Loan closed.` : 'Loan written off.');
+    } catch (e) {
+      const text = serverWords(e, 'Could not close the loan. Try again.');
+      if (body.method === 'cash' && isRegisterClosed(text)) {
+        pendingLoan.current = { kind: 'close', loan, mode, body };
+        setCloseFor(null);
+        setLoanRegSheet(true);
+        return;
+      }
+      setCloseError(text);
+      if (e && e.status === 409) { setCloseFor(null); showAlert('Loan not closed', text); await reload(); }
+    } finally {
+      setBusy(false);
+    }
+  };
   const saveClose = guardLoan(async () => {
     const { loan, mode } = closeFor;
     const body = { how: mode, expected_left: Number(loan.left).toFixed(2) };
@@ -459,20 +491,8 @@ function PersonPay({ userId, name }) {
       body.reason = why;
     }
     setCloseError('');
-    const run = guardLoan(async () => {
-      setBusy(true);
-      try {
-        await api.closeLoan(loan.id, body);
-        setCloseFor(null);
-        await afterLoanWrite(mode === 'collected' ? `${inr(loan.left)} back from ${name}. Loan closed.` : 'Loan written off.');
-      } catch (e) {
-        setCloseError(serverWords(e, 'Could not close the loan. Try again.'));
-        if (e && e.status === 409) { setCloseFor(null); showAlert('Loan not closed', serverWords(e, 'Could not close the loan. Try again.')); await reload(); }
-      } finally {
-        setBusy(false);
-      }
-    });
-    if (mode === 'collected') showConfirm('Loan paid back?', closeLoanConfirm(loan.left, name, closeMethod), run, { confirmLabel: 'Yes, paid back' });
+    const run = guardLoan(() => sendClose(loan, mode, body));
+    if (mode === 'collected') showConfirm('Loan paid back?', closeLoanConfirmFull(loan.left, name, closeMethod, (loanCuts.find((c) => Number(c.loan_id) === Number(loan.id)) || {}).amount), run, { confirmLabel: 'Yes, paid back' });
     else showConfirm('Write off this loan?', `${inr(loan.left)} of ${name}'s loan will be written off: ${body.reason}`, run, { confirmLabel: 'Write off', destructive: true });
   });
 
@@ -483,7 +503,7 @@ function PersonPay({ userId, name }) {
     setAdvError('');
     showConfirm(
       'Make it a loan?',
-      `This ${inr(advFor.amount)} advance becomes a loan. It is no longer cut from this month's pay.`,
+      makeLoanConfirm(advFor.amount, built.body.instalment, built.body.first_cycle_start, cycleStart),
       guardLoan(async () => {
         setBusy(true);
         try {
@@ -639,7 +659,7 @@ function PersonPay({ userId, name }) {
                   <Text style={styles.listMain}>{g.label}</Text>
                   <Text style={styles.personMeta}>{shortDay(g.date)}</Text>
                 </View>
-                {canEditLoans && (
+                {canEditLoans && canMakeLoan(g) && (
                   <TouchableOpacity style={styles.smallLink} onPress={() => openAdv(g)} accessibilityRole="button" accessibilityLabel={`Make the ${inr(g.amount)} advance a loan`}>
                     <Text style={styles.linkText}>Make it a loan</Text>
                   </TouchableOpacity>
@@ -657,7 +677,7 @@ function PersonPay({ userId, name }) {
             {loans.length === 0 && loanCuts.length === 0 && <Text style={styles.hint}>No loans.</Text>}
             {loans.map((loan) => {
               const cut = loanCuts.find((c) => Number(c.loan_id) === Number(loan.id));
-              const stillOwed = locked && !!r.final_month && Number(loan.left) > 0;
+              const stillOwed = loanStillOwed(view, r, loan);
               return (
                 <View key={loan.id} style={styles.loanBlock}>
                   <Text style={styles.listMain}>Loan {inr(loan.amount)}</Text>
@@ -687,7 +707,7 @@ function PersonPay({ userId, name }) {
                 <Text style={styles.loanLine}>{loanCutLine(c)}</Text>
               </View>
             ))}
-            {canEditLoans && <BigButton label="Give a loan" icon="add" outline onPress={openLoan} />}
+            {canGiveLoan && <BigButton label="Give a loan" icon="add" outline onPress={openLoan} />}
           </View>
         )}
 
@@ -829,6 +849,27 @@ function PersonPay({ userId, name }) {
         }}
       />
 
+      {/* A cash loan give or close with the register shut: open it here, then the same call goes through. */}
+      <OpenRegisterSheet
+        visible={loanRegSheet}
+        locationId={pendingLoan.current && pendingLoan.current.body ? (pendingLoan.current.body.location_id || null) : null}
+        actionLabel={pendingLoan.current && pendingLoan.current.kind === 'close' ? 'take the cash' : 'give the loan'}
+        onClose={() => {
+          setLoanRegSheet(false);
+          const p = pendingLoan.current;
+          pendingLoan.current = null;
+          if (p && p.kind === 'give') setLoanSheet(true);
+          else if (p && p.kind === 'close') setCloseFor({ loan: p.loan, mode: p.mode });
+        }}
+        onOpened={() => {
+          setLoanRegSheet(false);
+          const p = pendingLoan.current;
+          pendingLoan.current = null;
+          if (p && p.kind === 'give') guardLoan(() => sendLoan(p.body))();
+          else if (p && p.kind === 'close') guardLoan(() => sendClose(p.loan, p.mode, p.body))();
+        }}
+      />
+
       {/* ── Lock sheet ── */}
       <Sheet visible={lockSheet} onClose={() => !busy && setLockSheet(false)} title={`Lock ${cycleLabel(view.cycle)}`}>
         <Text style={styles.sheetText}>
@@ -858,9 +899,9 @@ function PersonPay({ userId, name }) {
         <TextInput style={styles.input} value={loanAmount} onChangeText={(v) => { setLoanAmount(v); setLoanError(''); }} keyboardType="decimal-pad" accessibilityLabel="Loan amount" />
         <Text style={styles.fieldLabel}>Cut each month (₹)</Text>
         <TextInput style={styles.input} value={loanInst} onChangeText={(v) => { setLoanInst(v); setLoanError(''); }} keyboardType="decimal-pad" accessibilityLabel="Cut each month" />
-        <ChipRow label="Given by" options={METHODS.map((m) => ({ key: m.value, label: m.label, icon: m.icon }))} value={loanMethod} onPick={setLoanMethod} />
-        <ChipRow label="First cut from" options={firstChoices.map((c) => ({ key: c.start, label: `${c.label} (${shortDay(c.start)})` }))} value={loanFirst} onPick={setLoanFirst} />
-        {shopList.length > 1 && <ChipRow label="Shop" options={shopList.map((l) => ({ key: Number(l.id), label: l.name }))} value={loanShop == null ? null : Number(loanShop)} onPick={setLoanShop} />}
+        <ChipRow label="Given by" options={METHODS.map((m) => ({ key: m.value, label: m.label, icon: m.icon }))} value={loanMethod} onPick={(v) => { setLoanMethod(v); setLoanError(''); }} />
+        <ChipRow label="First cut from" options={firstChoices.map((c) => ({ key: c.start, label: `${c.label} (${shortDay(c.start)})` }))} value={loanFirst} onPick={(v) => { setLoanFirst(v); setLoanError(''); }} />
+        {shopList.length > 1 && <ChipRow label="Shop" options={shopList.map((l) => ({ key: Number(l.id), label: l.name }))} value={loanShop == null ? null : Number(loanShop)} onPick={(v) => { setLoanShop(v); setLoanError(''); }} />}
         {!!loanError && <Text style={styles.errorText}>{loanError}</Text>}
         <BigButton label="Save" icon="checkmark" busy={busy} onPress={saveLoan} />
         <TouchableOpacity style={styles.cancelBtn} disabled={busy} onPress={() => setLoanSheet(false)} accessibilityRole="button">
@@ -893,8 +934,8 @@ function PersonPay({ userId, name }) {
             )}
             {closeFor.mode === 'collected' && (
               <>
-                <ChipRow label="Paid by" options={METHODS.map((m) => ({ key: m.value, label: m.label, icon: m.icon }))} value={closeMethod} onPick={setCloseMethod} />
-                {shopList.length > 1 && <ChipRow label="Shop" options={shopList.map((l) => ({ key: Number(l.id), label: l.name }))} value={closeShop == null ? null : Number(closeShop)} onPick={setCloseShop} />}
+                <ChipRow label="Paid by" options={METHODS.map((m) => ({ key: m.value, label: m.label, icon: m.icon }))} value={closeMethod} onPick={(v) => { setCloseMethod(v); setCloseError(''); }} />
+                {shopList.length > 1 && <ChipRow label="Shop" options={shopList.map((l) => ({ key: Number(l.id), label: l.name }))} value={closeShop == null ? null : Number(closeShop)} onPick={(v) => { setCloseShop(v); setCloseError(''); }} />}
               </>
             )}
             {closeFor.mode === 'written_off' && (
@@ -917,7 +958,7 @@ function PersonPay({ userId, name }) {
         {!!advFor && <Text style={styles.sheetText}>Advance of {inr(advFor.amount)}.</Text>}
         <Text style={styles.fieldLabel}>Cut each month (₹)</Text>
         <TextInput style={styles.input} value={advInst} onChangeText={(v) => { setAdvInst(v); setAdvError(''); }} keyboardType="decimal-pad" accessibilityLabel="Cut each month" />
-        <ChipRow label="First cut from" options={firstChoices.map((c) => ({ key: c.start, label: `${c.label} (${shortDay(c.start)})` }))} value={advFirst} onPick={setAdvFirst} />
+        <ChipRow label="First cut from" options={firstChoices.map((c) => ({ key: c.start, label: `${c.label} (${shortDay(c.start)})` }))} value={advFirst} onPick={(v) => { setAdvFirst(v); setAdvError(''); }} />
         {!!advError && <Text style={styles.errorText}>{advError}</Text>}
         <BigButton label="Save" icon="checkmark" busy={busy} onPress={saveAdv} />
         <TouchableOpacity style={styles.cancelBtn} disabled={busy} onPress={() => setAdvFor(null)} accessibilityRole="button">

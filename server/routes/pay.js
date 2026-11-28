@@ -410,8 +410,8 @@ router.get('/people', authorize('owner'), async (req, res, next) => {
           item.locked = !!result.locked;
           item.salary_now = result.salary;
           if (left) {
-            // Listed only while an open month still has something due.
-            let owed = false;
+            // Listed while an open month still has something due, or a loan is still open.
+            let owed = !!(await db.prepare("SELECT 1 AS x FROM staff_loans WHERE user_id = ? AND status = 'open' LIMIT 1").get(userId));
             for (let c = earliest; c <= cycle.start && !owed; c = pc.nextCycleStart(c, cycleDay)) {
               const r2 = c === cycle.start ? result : await pa.computeCycle(db, userId, c);
               owed = !r2.locked && toPaise(r2.due) !== 0;
@@ -693,6 +693,7 @@ async function closedOnFor(db, userId, cycleStart) {
 //   earliest_open_start  the only month Pay and Lock accept (as /pay walks it);
 //   primary_location_id  the shop a Pay defaults to (as /pay picks it);
 //   shopping_total       open shopping money a Pay can take (rupees);
+//   pay_end_date         the last pay day, else null;
 //   km                   the rider km balance as Payroll calculate gives it, else null.
 async function ownerCycleExtras(db, user, s, view) {
   const userId = Number(user.id);
@@ -725,6 +726,7 @@ async function ownerCycleExtras(db, user, s, view) {
   }
   return {
     loans,
+    pay_end_date: dateOrNull(s.pay_end_date),
     lines,
     closed_on: closedOn,
     earliest_open_start: earliest,
@@ -1283,6 +1285,16 @@ router.post('/loans/:loanId/close', authorize('owner'), async (req, res, next) =
       if (b.how !== 'collected' && b.how !== 'written_off') throw httpError(400, LOAN_CLOSE_HOW_MESSAGE);
       const leftP = await loanLeft(tx, loanId);
       if (expectedP === null || expectedP !== leftP) throw httpError(409, LOAN_CHANGED_MESSAGE);
+
+      // Nothing left (every cut was locked): it is already paid. No expense, no drawer move.
+      if (b.how === 'collected' && leftP === 0) {
+        await tx.prepare(`
+          UPDATE staff_loans SET status = 'repaid', close_how = 'cut', close_amount = 0, closed_at = CURRENT_TIMESTAMP, closed_by = ?
+          WHERE id = ?
+        `).run(ownerId, loanId);
+        await auditLoan(tx, loanId, ownerId, 'staff_loan_repaid', { status: 'open', left: 0 }, { status: 'repaid', close_how: 'cut', amount: 0 });
+        return { loan_id: loanId, how: 'collected', amount: 0, expense_id: null };
+      }
 
       let reason = null;
       let method = null;

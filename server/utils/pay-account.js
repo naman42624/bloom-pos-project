@@ -180,7 +180,7 @@ function computeCycleFromData(input) {
     : (leaveChoice === 'pay' ? dayPaise(salaryP, unusedLeave) : 0);
 
   const given = (input.advances || []).map((a) => ({
-    id: a.id, date: dateStr(a.date), amount: rupees(toPaise(a.amount)), label: advanceLabel(a),
+    id: a.id, date: dateStr(a.date), amount: rupees(toPaise(a.amount)), label: advanceLabel(a), source: a.source || null,
   }));
   const givenP = (input.advances || []).reduce((s, a) => s + toPaise(a.amount), 0);
   const paid = ofKind('salary').map((l) => ({
@@ -191,7 +191,7 @@ function computeCycleFromData(input) {
   const dueBeforeLoansP = earnedP + bonusP - fineP + correctionsP + carriedP + leavePayP + kmP - givenP - paidP;
 
   // Loan cuts (staff loans): per loan in id order. A normal month cuts
-  // min(instalment, left); the final month cuts as much as Due allows, up to
+  // min(instalment, left, what Due allows); the final month cuts as much as Due allows, up to
   // what is left. An explicit cut (including 0) wins.
   const finalMonth = !!(payEnd && payEnd >= cycle.start && payEnd <= cycle.end);
   const loanCuts = [];
@@ -202,7 +202,7 @@ function computeCycleFromData(input) {
     const edited = ln.explicit_cut != null;
     if (edited) cutP = toPaise(ln.explicit_cut);
     else if (finalMonth) cutP = Math.min(leftP, Math.max(0, dueBeforeLoansP - cutsP));
-    else cutP = Math.min(toPaise(ln.instalment), leftP);
+    else cutP = Math.min(toPaise(ln.instalment), leftP, Math.max(0, dueBeforeLoansP - cutsP));
     cutsP += cutP;
     loanCuts.push({ loan_id: Number(ln.id), amount: rupees(cutP), left_before: rupees(leftP), left_after: rupees(Math.max(0, leftP - cutP)), edited });
   }

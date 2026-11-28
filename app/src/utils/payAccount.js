@@ -461,3 +461,40 @@ export function rowSignText(row, due) {
   if (row.sign === '=') return toPaise(due) < 0 ? '−' : '';
   return row.sign === '-' ? '−' : '+';
 }
+
+// ─── Loans: final review fixes ───────────────────────────────
+// Has the person left? Marked left, or the last pay day is before the day given.
+export function personHasLeft(view, day) {
+  if (view && view.person && view.person.left) return true;
+  const end = view && view.pay_end_date;
+  return !!(end && day && String(end) < String(day));
+}
+// "Still owed" box: money left on the loan once the person has left (before this
+// month starts), or this is the locked final month.
+export function loanStillOwed(view, result, loan) {
+  if (!(Number(loan && loan.left) > 0)) return false;
+  if (view && view.locked && result && result.final_month) return true;
+  const start = view && view.cycle && view.cycle.start;
+  return personHasLeft(view, start);
+}
+// Only an advance taken from pay can become a loan; shopping money cannot.
+export const canMakeLoan = (given) => !!given && given.source !== 'shopping_money';
+// Make-it-a-loan confirm. When the first cut is the month on screen, say so.
+export function makeLoanConfirm(amount, instalment, firstStart, cycleStart) {
+  if (firstStart && firstStart === cycleStart) {
+    return `This ${inr(amount)} advance becomes a loan. ${inr(instalment)} of it is cut from this month's pay.`;
+  }
+  return `This ${inr(amount)} advance becomes a loan. It is no longer cut from this month's pay.`;
+}
+// Paid back now confirm; adds the pay rise when this month already cuts this loan.
+export function closeLoanConfirmFull(left, name, method, cutThisMonth) {
+  const base = closeLoanConfirm(left, name, method);
+  return Number(cutThisMonth) > 0 ? `${base}. This month's pay goes up by ${inr(cutThisMonth)}.` : base;
+}
+
+// Today as YYYY-MM-DD on the device (shop day for a shop-side device).
+export function todayIso() {
+  const d = new Date();
+  const z = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
+}
