@@ -96,7 +96,8 @@ export default function SalaryManagementScreen() {
   const [dayEdit, setDayEdit] = useState(null); // { day, status, inText, outText }
   const [daySaving, setDaySaving] = useState(false);
   const [dayTimesError, setDayTimesError] = useState('');
-  const [daySavedNote, setDaySavedNote] = useState(false);
+  const [daySavedNote, setDaySavedNote] = useState(''); // '' | 'ok' | 'failed'
+  const [payStale, setPayStale] = useState(false); // saved a day but the new pay is not worked out yet
   // Back from Settle km first: open this payroll again and recalculate.
   const resumePayroll = useRef(false);
   const [payrollHistory, setPayrollHistory] = useState([]);
@@ -189,7 +190,8 @@ export default function SalaryManagementScreen() {
     setPeriodStart(start);
     setPeriodEnd(end);
     setPayrollCalc(null);
-    setDaySavedNote(false);
+    setDaySavedNote('');
+    setPayStale(false);
     setShowAllDays(false);
     setPaymentMethod('cash');
     setPaymentRef('');
@@ -209,7 +211,7 @@ export default function SalaryManagementScreen() {
   const handleCalculatePayroll = async (datesOverride) => {
     if (!periodStart || !periodEnd) {
       appAlert('Error', 'Please enter period dates.');
-      return;
+      return false;
     }
     const confirmedDates = datesOverride !== undefined ? datesOverride : confirmedHalfDays;
     setPayrollCalculating(true);
@@ -221,8 +223,11 @@ export default function SalaryManagementScreen() {
         confirmed_half_day_dates: confirmedDates,
       });
       setPayrollCalc(res.data);
+      setPayStale(false);
+      return true;
     } catch (e) {
       appAlert('Error', e.message || 'Failed to calculate.');
+      return false;
     } finally {
       setPayrollCalculating(false);
     }
@@ -251,8 +256,10 @@ export default function SalaryManagementScreen() {
         date: day.date, status, inText, outText, sessions: day.sessions,
       }));
       setDayEdit(null);
-      setDaySavedNote(true);
-      await handleCalculatePayroll();
+      setPayStale(true);
+      setDaySavedNote('');
+      const worked = await handleCalculatePayroll();
+      setDaySavedNote(worked ? 'ok' : 'failed');
     } catch (e) {
       showAlert('Could not change this day', e.message || 'Please try again.');
     } finally {
@@ -879,7 +886,8 @@ export default function SalaryManagementScreen() {
                     <View style={{ marginTop: Spacing.md }}>
                       <Text style={styles.sectionTitle}>Days</Text>
                       <Text style={styles.daysHint}>Tap a day to change it. Pay is worked out again.</Text>
-                      {daySavedNote && <Text style={styles.daySavedNote}>Saved. Pay worked out again.</Text>}
+                      {daySavedNote === 'ok' && <Text style={styles.daySavedNote}>Saved. Pay worked out again.</Text>}
+                      {daySavedNote === 'failed' && <Text style={styles.dayError}>Saved, but pay could not be worked out. Tap Calculate.</Text>}
                       <TouchableOpacity
                         style={styles.daysToggle}
                         onPress={() => setShowAllDays(!showAllDays)}
@@ -1063,10 +1071,10 @@ export default function SalaryManagementScreen() {
                 <TouchableOpacity
                   style={[styles.saveBtn, { marginTop: Spacing.lg, alignSelf: 'stretch', alignItems: 'center', backgroundColor: Colors.success }]}
                   onPress={handleDisburse}
-                  disabled={payrollCalculating || saving || !!overlappingPayment}
+                  disabled={payrollCalculating || saving || payStale || !!overlappingPayment}
                 >
                   <Text style={styles.saveBtnText}>
-                    {saving ? 'Processing...' : payrollCalculating ? 'Updating...' : overlappingPayment ? 'Adjust dates to disburse' : 'Disburse Salary'}
+                    {saving ? 'Processing...' : payrollCalculating ? 'Updating...' : payStale ? 'Tap Calculate first' : overlappingPayment ? 'Adjust dates to disburse' : 'Disburse Salary'}
                   </Text>
                 </TouchableOpacity>
               </View>
