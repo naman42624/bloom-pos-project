@@ -23,6 +23,7 @@ const RIDER_LOCK_NS = 7304;
 const BACK_DAYS = 7;
 
 const MSG = {
+  riderNoShop: 'You are not added to this shop yet. Ask the owner to add you.',
   location: 'Pick a shop first.',
   rider: 'Pick the rider from the list.',
   kind: 'Pick Arriving, Going home or Type km instead.',
@@ -101,8 +102,7 @@ const upload = multer({
   storage,
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const allowed = /jpeg|jpg|png|webp/;
-    if (allowed.test(path.extname(file.originalname).toLowerCase()) && allowed.test(file.mimetype.split('/')[1])) {
+    if (/^\.(jpe?g|png|webp)$/i.test(path.extname(file.originalname)) && /^image\/(jpeg|png|webp)$/i.test(file.mimetype)) {
       cb(null, true);
     } else {
       cb(new Error('Only JPEG/PNG/WebP images allowed'));
@@ -417,7 +417,7 @@ async function addReading(tx, {
 
 // ─── POST /api/rider-km/readings ─────────────────────────────
 // JSON, or multipart with an optional 'photo' of the meter.
-router.post('/readings', authenticate, photoUpload, forGivers, async (req, res, next) => {
+router.post('/readings', authenticate, forGivers, photoUpload, async (req, res, next) => {
   try {
     const b = req.body || {};
     const riderId = parseId(b.user_id);
@@ -704,7 +704,7 @@ router.post('/mine/readings', authenticate, riderOnly, photoUpload, async (req, 
     if (!locationId) return res.status(400).json({ success: false, message: MSG.location });
     const riderId = Number(req.user.id);
     const db = await getDb();
-    if (!(await isRider(db, riderId, locationId))) return res.status(403).json({ success: false, message: MSG.notYourShop });
+    if (!(await isRider(db, riderId, locationId))) return res.status(403).json({ success: false, message: MSG.riderNoShop });
 
     const out = await withMoneyTx((tx) => addReading(tx, {
       riderId, locationId, kind: b.kind, meter, typedKm: null, readAt: fmtLocal(new Date()), note: null,

@@ -353,6 +353,39 @@ check('required=1: GET /mine/status after a failed clock-out and a saved leave h
   eq((await clockOut(r)).status, 200, 'clock-out after leave');
 });
 
+check('rider with no shop link gets the rider copy (403) and no file is left', async () => {
+  const db = await getDb();
+  const r = await makeUser(db, { role: 'delivery_partner', name: 'VerifyRKP Unlinked', location: null });
+  const before = uploads();
+  const res = await mine(r, 'arrive', 100);
+  eq(res.status, 403, 'status');
+  eq(res.body.message, 'You are not added to this shop yet. Ask the owner to add you.', 'copy');
+  eq(JSON.stringify(uploads()), JSON.stringify(before), 'no file left');
+});
+
+check('a .xjpgx filename is refused', async () => {
+  const r = await freshRider();
+  const before = uploads();
+  const fd = new FormData();
+  fd.append('kind', 'arrive'); fd.append('meter', '100'); fd.append('location_id', String(TEST_LOCATION_ID));
+  fd.append('photo', new Blob([PNG], { type: 'image/png' }), 'meter.xjpgx');
+  const res = await fetch(`${API_BASE}/rider-km/mine/readings`, { method: 'POST', headers: { Authorization: `Bearer ${tok(r)}` }, body: fd });
+  eq(res.status, 400, 'status');
+  eq(JSON.stringify(uploads()), JSON.stringify(before), 'no file left');
+});
+
+check('customer and florist multipart POST /readings get 403 and write no file', async () => {
+  const db = await getDb();
+  const rider = await freshRider();
+  const before = uploads();
+  for (const role of ['customer', 'florist_staff']) {
+    const u = await makeUser(db, { role, name: 'VerifyRKP ' + role });
+    const res = await multipart('/rider-km/readings', u, { user_id: rider, kind: 'arrive', meter: 100, location_id: TEST_LOCATION_ID });
+    eq(res.status, 403, role + ' status');
+  }
+  eq(JSON.stringify(uploads()), JSON.stringify(before), 'no file written');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
