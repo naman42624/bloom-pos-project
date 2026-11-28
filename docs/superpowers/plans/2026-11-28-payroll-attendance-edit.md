@@ -36,7 +36,7 @@ There is no other spec. The rulings below are the design calls.
 4. **An added day (no row yet)** goes to the person's primary shop and gets `clock_in_method = clock_out_method = 'manual'`. Its `total_hours` and `effective_hours` are set from the times, and `late_arrival` is 0. The times are pre-filled from the person's active shift; if there is no shift, from the existing row; if neither, `09:00`–`18:00`.
 5. **Absent on a day with no row** saves nothing and returns success. That day already counts as absent.
 6. **Every edit is audited** in `audit_logs` (`entity_type 'attendance'`, action `attendance_day_edited`, before and after rows). It also stamps the additive columns `attendance.edited_by`, `attendance.edited_at` and `attendance.edit_note` (`'Changed in Payroll'`).
-7. **Follow-up, not in this PR:** the new pay account (#52) counts any clock-in as present. Once this merges, it must also respect `absent` / `on_leave` / `half_day` statuses. This is a one-line change in `pay-account.js` `buildInput`, logged for the #52 branch.
+7. **Follow-up, not in this PR:** the new pay account (#52) counts any clock-in as present. Once this merges, it must also respect `absent` / `on_leave` / `half_day` statuses. `buildInput` in `pay-account.js` must read the status, leave absent/leave rows out of present days and partial days, count `half_day` as a half day, and add tests (see CLAUDE.md), logged for the #52 branch.
 
 ## Review Focus
 
