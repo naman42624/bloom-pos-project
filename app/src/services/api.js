@@ -1577,6 +1577,23 @@ class ApiService {
     return this.request(`/pay/${userId}/lock`, { method: 'POST', body: JSON.stringify(body) });
   }
 
+  // Staff loans (owner). Server messages are shown as they come.
+  giveLoan(userId, body) {
+    return this.request(`/pay/${userId}/loans`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  loanFromAdvance(userId, body) {
+    return this.request(`/pay/${userId}/loans/from-advance`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  setLoanCut(loanId, body) {
+    return this.request(`/pay/loans/${loanId}/cut`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+
+  closeLoan(loanId, body) {
+    return this.request(`/pay/loans/${loanId}/close`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
   getMyPay(start) {
     return this.request(`/pay/mine${start ? `?start=${encodeURIComponent(start)}` : ''}`);
   }
