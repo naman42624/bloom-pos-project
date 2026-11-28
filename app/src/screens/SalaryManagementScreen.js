@@ -5,12 +5,14 @@ import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { formatDate } from '../utils/datetime';
+import { formatDate, getShopTodayStr } from '../utils/datetime';
 import DateTimePickerModal from '../components/DateTimePickerModal';
 import { appAlert, showAlert, showConfirm } from '../utils/alert';
 import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTakenNow } from '../utils/staffMoney';
 import { payrollKmView, kmApplyDefault, kmDisburseFields } from '../utils/riderKm';
 import useSubmitGuard from '../hooks/useSubmitGuard';
+import { bumpActivity } from '../hooks/useIdleLock';
+import { dayLabel, daysToShow, checkTimes, buildDayBody, isEditable, chipFor, startingTimes, isNoChange } from '../utils/payrollDays';
 
 const SALARY_TYPES = [
   { label: 'Monthly', value: 'monthly' },
@@ -88,6 +90,13 @@ export default function SalaryManagementScreen() {
   // "Apply to this pay" tick. Starts on only when nothing waits for Settle km.
   const [kmApply, setKmApply] = useState(false);
   const disburseGuard = useSubmitGuard();
+  // Change a day's attendance from the Payroll tab
+  const dayGuard = useSubmitGuard();
+  const [showAllDays, setShowAllDays] = useState(false);
+  const [dayEdit, setDayEdit] = useState(null); // { day, status, inText, outText }
+  const [daySaving, setDaySaving] = useState(false);
+  const [dayTimesError, setDayTimesError] = useState('');
+  const [daySavedNote, setDaySavedNote] = useState(false);
   // Back from Settle km first: open this payroll again and recalculate.
   const resumePayroll = useRef(false);
   const [payrollHistory, setPayrollHistory] = useState([]);
@@ -180,6 +189,8 @@ export default function SalaryManagementScreen() {
     setPeriodStart(start);
     setPeriodEnd(end);
     setPayrollCalc(null);
+    setDaySavedNote(false);
+    setShowAllDays(false);
     setPaymentMethod('cash');
     setPaymentRef('');
     setBonusAmount('');
@@ -214,6 +225,38 @@ export default function SalaryManagementScreen() {
       appAlert('Error', e.message || 'Failed to calculate.');
     } finally {
       setPayrollCalculating(false);
+    }
+  };
+
+  const openDayEdit = (day) => {
+    if (!isEditable(day, getShopTodayStr())) return;
+    const t = startingTimes(day, payrollCalc && payrollCalc.default_times);
+    setDayTimesError('');
+    setDayEdit({ day, status: chipFor(day), inText: t.inText, outText: t.outText });
+  };
+
+  const saveDay = async () => {
+    if (!dayEdit || !payrollCalc) return;
+    const { day, status, inText, outText } = dayEdit;
+    const wantsTimes = (status === 'present' || status === 'half_day') && (day.sessions || 0) < 2;
+    if (wantsTimes) {
+      const t = checkTimes(inText, outText);
+      if (!t.ok) { setDayTimesError(t.message); return; }
+    }
+    if (isNoChange(day, { status, inText, outText })) { setDayEdit(null); return; }
+    setDaySaving(true);
+    try {
+      await api.editPayrollDay(buildDayBody({
+        userId: payrollUser.user_id || payrollUser.id,
+        date: day.date, status, inText, outText, sessions: day.sessions,
+      }));
+      setDayEdit(null);
+      setDaySavedNote(true);
+      await handleCalculatePayroll();
+    } catch (e) {
+      showAlert('Could not change this day', e.message || 'Please try again.');
+    } finally {
+      setDaySaving(false);
     }
   };
 
@@ -641,6 +684,80 @@ export default function SalaryManagementScreen() {
       </Modal>
 
       {/* ─── Payroll Calculation Modal ───────────────────── */}
+      <Modal visible={!!dayEdit} transparent animationType="slide" onRequestClose={() => setDayEdit(null)}>
+        <View style={styles.modalOverlay} onTouchStart={bumpActivity}>
+          <View style={styles.modalContent}>
+            {dayEdit && (() => {
+              const { day, status, inText, outText } = dayEdit;
+              const multi = (day.sessions || 0) >= 2;
+              const wantsTimes = status === 'present' || status === 'half_day';
+              const chips = [['present', 'Present'], ['half_day', 'Half day'], ['on_leave', 'Leave'], ['absent', 'Absent']];
+              return (
+                <>
+                  <Text style={styles.modalTitle}>Change {formatDate(day.date, 'en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</Text>
+                  <View style={styles.dayChips}>
+                    {chips.map(([key, label]) => (
+                      <TouchableOpacity
+                        key={key}
+                        style={[styles.dayChip, status === key && styles.dayChipOn]}
+                        onPress={() => { setDayTimesError(''); setDayEdit({ ...dayEdit, status: key }); }}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: status === key }}
+                      >
+                        <Text style={[styles.dayChipText, status === key && styles.dayChipTextOn]}>{label}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  {wantsTimes && multi && (
+                    <Text style={styles.daysHint}>Times can be changed from Attendance</Text>
+                  )}
+                  {wantsTimes && !multi && (
+                    <View style={{ flexDirection: 'row', marginTop: Spacing.md }}>
+                      <View style={{ flex: 1, marginRight: Spacing.sm }}>
+                        <Text style={styles.dayFieldLabel}>Start</Text>
+                        <TextInput
+                          style={styles.dayInput}
+                          value={inText}
+                          onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, inText: v }); }}
+                          placeholder="09:00"
+                          keyboardType="numbers-and-punctuation"
+                          maxLength={5}
+                          accessibilityLabel="Start time"
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.dayFieldLabel}>End</Text>
+                        <TextInput
+                          style={styles.dayInput}
+                          value={outText}
+                          onChangeText={(v) => { setDayTimesError(''); setDayEdit({ ...dayEdit, outText: v }); }}
+                          placeholder="18:00"
+                          keyboardType="numbers-and-punctuation"
+                          maxLength={5}
+                          accessibilityLabel="End time"
+                        />
+                      </View>
+                    </View>
+                  )}
+                  {!!dayTimesError && <Text style={styles.dayError}>{dayTimesError}</Text>}
+                  <TouchableOpacity
+                    style={[styles.saveBtn, { marginTop: Spacing.lg, alignSelf: 'stretch', alignItems: 'center', minHeight: 52, justifyContent: 'center' }, daySaving && { opacity: 0.6 }]}
+                    onPress={dayGuard(saveDay)}
+                    disabled={daySaving}
+                    accessibilityRole="button"
+                  >
+                    {daySaving ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.saveBtnText}>Save</Text>}
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.dayCancel} onPress={() => setDayEdit(null)} disabled={daySaving} accessibilityRole="button">
+                    <Text style={styles.daysToggleText}>Cancel</Text>
+                  </TouchableOpacity>
+                </>
+              );
+            })()}
+          </View>
+        </View>
+      </Modal>
+
       <Modal visible={payrollModal} transparent animationType="slide" onRequestClose={() => setPayrollModal(false)}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView style={styles.modalContent} bounces={false} keyboardShouldPersistTaps="handled">
@@ -754,6 +871,47 @@ export default function SalaryManagementScreen() {
                     })}
                   </View>
                 )}
+
+                {Array.isArray(payrollCalc.days) && payrollCalc.days.length > 0 && (() => {
+                  const today = getShopTodayStr();
+                  const rows = daysToShow(payrollCalc.days, showAllDays);
+                  return (
+                    <View style={{ marginTop: Spacing.md }}>
+                      <Text style={styles.sectionTitle}>Days</Text>
+                      <Text style={styles.daysHint}>Tap a day to change it. Pay is worked out again.</Text>
+                      {daySavedNote && <Text style={styles.daySavedNote}>Saved. Pay worked out again.</Text>}
+                      <TouchableOpacity
+                        style={styles.daysToggle}
+                        onPress={() => setShowAllDays(!showAllDays)}
+                        accessibilityRole="button"
+                      >
+                        <Text style={styles.daysToggleText}>{showAllDays ? 'Show changed and missing days only' : 'Show all days'}</Text>
+                      </TouchableOpacity>
+                      {rows.length === 0 && (
+                        <Text style={styles.daysHint}>Every day has a normal Present record.</Text>
+                      )}
+                      {rows.map((day) => {
+                        const ok = isEditable(day, today);
+                        return (
+                          <TouchableOpacity
+                            key={day.date}
+                            style={[styles.dayRow, !ok && { opacity: 0.45 }]}
+                            onPress={() => openDayEdit(day)}
+                            disabled={!ok || payrollCalculating}
+                            accessibilityRole="button"
+                            accessibilityLabel={`${formatDate(day.date, 'en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}, ${dayLabel(day)}`}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.partialDayDate}>{formatDate(day.date, 'en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</Text>
+                              <Text style={styles.dayLabelText}>{ok ? dayLabel(day) : 'Today and later can not be changed'}</Text>
+                            </View>
+                            {ok && <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />}
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  );
+                })()}
 
                 <Text style={[styles.sectionTitle, { marginTop: Spacing.md, marginBottom: Spacing.sm }]}>Salary Breakdown</Text>
                 {payrollCalculating && (
@@ -1059,6 +1217,32 @@ const styles = StyleSheet.create({
   },
   kmSettleText: { flex: 1, fontSize: FontSize.md, fontWeight: '700', color: Colors.white },
   kmHint: { fontSize: FontSize.md, color: Colors.textSecondary },
+  daysHint: { fontSize: FontSize.sm, color: Colors.textSecondary, marginBottom: Spacing.sm },
+  daySavedNote: { fontSize: FontSize.md, fontWeight: '700', color: Colors.success, marginBottom: Spacing.sm },
+  daysToggle: { minHeight: 44, justifyContent: 'center', marginBottom: Spacing.xs },
+  daysToggleText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  dayRow: {
+    flexDirection: 'row', alignItems: 'center', minHeight: 56,
+    paddingVertical: Spacing.sm, paddingHorizontal: Spacing.xs,
+    borderBottomWidth: 1, borderBottomColor: Colors.border,
+  },
+  dayLabelText: { fontSize: FontSize.md, color: Colors.textSecondary, marginTop: 2 },
+  dayChips: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -Spacing.xs },
+  dayChip: {
+    minHeight: 48, minWidth: 100, paddingHorizontal: Spacing.md, margin: Spacing.xs,
+    borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.white,
+  },
+  dayChipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  dayChipText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
+  dayChipTextOn: { color: Colors.white },
+  dayFieldLabel: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, marginBottom: Spacing.xs },
+  dayInput: {
+    minHeight: 48, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md,
+    paddingHorizontal: Spacing.md, fontSize: FontSize.lg, color: Colors.text, backgroundColor: Colors.white,
+  },
+  dayError: { fontSize: FontSize.md, color: Colors.error, marginTop: Spacing.sm },
+  dayCancel: { minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: Spacing.xs },
   partialDayRow: {
     flexDirection: 'row', alignItems: 'center',
     paddingVertical: Spacing.sm, paddingHorizontal: Spacing.xs,
