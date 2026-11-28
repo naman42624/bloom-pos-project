@@ -6,7 +6,9 @@ import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { formatTime as formatServerTime, parseServerDate, DEFAULT_TZ } from '../utils/datetime';
-import { appAlert } from '../utils/alert';
+import { appAlert, showAlert } from '../utils/alert';
+import RiderMeterSheet from '../components/attendance/RiderMeterSheet';
+import { meterStepFor, showKmBanner, suggestKind, shopToday } from '../utils/riderKm';
 
 const confirm = (title, msg, onOk) => {
   appAlert(title, msg, [{ text: 'Cancel', style: 'cancel' }, { text: 'OK', onPress: onOk }]);
@@ -48,11 +50,16 @@ export default function AttendanceScreen({ navigation }) {
   const [overtimeMinutesToday, setOvertimeMinutesToday] = useState(0);
   const [missedClockInSent, setMissedClockInSent] = useState(false);
   const [myShiftStart, setMyShiftStart] = useState(null);
+  // Rider bike meter readings (rider km place). kmStatus null = no gating.
+  const [kmStatus, setKmStatus] = useState(null);
+  // { kind, then: 'clock_in' | 'clock_out' | null, choose, locationId }
+  const [meterSheet, setMeterSheet] = useState(null);
 
   const role = user?.role;
   const isOwner = role === 'owner';
   const isStaff = role === 'owner' || role === 'manager' || role === 'employee' || role === 'counter_staff' || role === 'florist_staff' || role === 'delivery_partner';
   const isManagerOrOwner = role === 'owner' || role === 'manager';
+  const isRider = role === 'delivery_partner';
   
   const managerOverrideOn = settings?.pref_manager_override?.value === '1';
   // Owners don't clock in/out. If manager override is ON, regular staff cannot clock in/out either.
@@ -60,12 +67,15 @@ export default function AttendanceScreen({ navigation }) {
 
   const fetchData = useCallback(async () => {
     try {
-      const [todayRes, locsRes, histRes, outdoorRes] = await Promise.all([
+      const [todayRes, locsRes, histRes, outdoorRes, kmRes] = await Promise.all([
         api.getTodayAttendance(),
         api.getLocations(),
         api.getAttendanceHistory({ limit: 7 }),
         isManagerOrOwner ? api.getOutdoorDutyRequests({ status: 'requested' }) : Promise.resolve({ data: [] }),
+        // A failed status leaves kmStatus null: no meter step, the server still decides.
+        isRider ? api.getMyKmStatus().catch(() => null) : Promise.resolve(null),
       ]);
+      setKmStatus(kmRes?.data || null);
       setAttendance(todayRes.data?.attendance || null);
       setTodayLogs(todayRes.data?.logs || []);
       setTotalHoursToday(todayRes.data?.totalEffectiveToday || 0);
@@ -95,39 +105,90 @@ export default function AttendanceScreen({ navigation }) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [selectedLocation, activeLocation, isManagerOrOwner]);
+  }, [selectedLocation, activeLocation, isManagerOrOwner, isRider]);
 
   useFocusEffect(useCallback(() => { fetchData(); }, [fetchData]));
 
-  const handleClockIn = async () => {
-    const locationId = selectedLocation?.id || activeLocation?.id || locations[0]?.id;
-    if (!locationId) {
-      appAlert('Select Location', 'Please select a location to clock in.');
-      return;
+  const clockInLocationId = () => selectedLocation?.id || activeLocation?.id || locations[0]?.id;
+  // The shop the rider's meter reading belongs to: today's open log first.
+  const meterLocationId = () => (isClockedIn && attendance?.location_id) || clockInLocationId();
+
+  const openMeterSheet = (kind, then, extra = {}) => {
+    setMeterSheet({ kind, then, choose: false, locationId: then === 'clock_in' ? clockInLocationId() : meterLocationId(), ...extra });
+  };
+
+  // A clock 409 KM_* means our status was stale: reload it and show the
+  // matching step (the sheet, or the "missing" message).
+  const handleKmBlock = async (e, action) => {
+    let st = null;
+    try { st = (await api.getMyKmStatus())?.data || null; } catch (_) { st = null; }
+    if (st) setKmStatus(st);
+    let step = st ? meterStepFor(st, action) : null;
+    if (!step) {
+      if (e.code === 'KM_LEAVE_NEEDED') step = { kind: 'leave' };
+      else if (action === 'clock_in') step = { kind: 'arrive' };
+      else step = { blocked: e.raw_message || e.message };
     }
+    if (step.kind) openMeterSheet(step.kind, action);
+    else showAlert('Bike meter reading missing', step.blocked);
+  };
+  const isKmBlock = (e) => e && (e.code === 'KM_ARRIVE_NEEDED' || e.code === 'KM_LEAVE_NEEDED');
+
+  const doClockIn = async (locationId) => {
     setActionLoading(true);
     try {
       await api.clockIn({ location_id: locationId, method: 'manual' });
       await fetchData();
     } catch (e) {
-      appAlert('Error', e.message || 'Failed to clock in.');
+      if (isKmBlock(e)) await handleKmBlock(e, 'clock_in');
+      else appAlert('Error', e.message || 'Failed to clock in.');
     } finally {
       setActionLoading(false);
     }
   };
 
+  const doClockOut = async () => {
+    setActionLoading(true);
+    try {
+      await api.clockOut({ method: 'manual' });
+      await fetchData();
+    } catch (e) {
+      if (isKmBlock(e)) await handleKmBlock(e, 'clock_out');
+      else appAlert('Error', e.message || 'Failed to clock out.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleClockIn = async () => {
+    const locationId = clockInLocationId();
+    if (!locationId) {
+      appAlert('Select Location', 'Please select a location to clock in.');
+      return;
+    }
+    const step = isRider ? meterStepFor(kmStatus, 'clock_in') : null;
+    if (step?.kind) { openMeterSheet(step.kind, 'clock_in'); return; }
+    await doClockIn(locationId);
+  };
+
   const handleClockOut = async () => {
-    confirm('Clock Out', 'Are you sure you want to clock out?', async () => {
-      setActionLoading(true);
-      try {
-        await api.clockOut({ method: 'manual' });
-        await fetchData();
-      } catch (e) {
-        appAlert('Error', e.message || 'Failed to clock out.');
-      } finally {
-        setActionLoading(false);
-      }
-    });
+    const step = isRider ? meterStepFor(kmStatus, 'clock_out') : null;
+    if (step?.blocked) { showAlert('Bike meter reading missing', step.blocked); return; }
+    // Saving the Going home reading is the confirmation: no extra "Are you sure".
+    if (step?.kind) { openMeterSheet(step.kind, 'clock_out'); return; }
+    confirm('Clock Out', 'Are you sure you want to clock out?', doClockOut);
+  };
+
+  const openAddReading = () => {
+    openMeterSheet(suggestKind(kmStatus?.last_reading, shopToday()), null, { choose: true });
+  };
+
+  const handleMeterSaved = async () => {
+    const sheet = meterSheet;
+    setMeterSheet(null);
+    if (sheet?.then === 'clock_in') await doClockIn(sheet.locationId);
+    else if (sheet?.then === 'clock_out') await doClockOut();
+    else await fetchData();
   };
 
   const handleUndoAutoClockIn = async () => {
@@ -280,6 +341,24 @@ export default function AttendanceScreen({ navigation }) {
           <Ionicons name="shield-checkmark" size={40} color={Colors.warning} />
           <Text style={[styles.statusTitle, { marginTop: 8 }]}>Manager Override Active</Text>
           <Text style={[styles.statusSubtitle, { textAlign: 'center' }]}>Your attendance is currently being managed by the store manager. You do not need to clock in/out manually.</Text>
+        </View>
+      )}
+
+      {/* ─── Rider: clocked in (even automatically) without Arriving ─── */}
+      {isRider && showKmBanner(kmStatus) && (
+        <View style={styles.kmBanner}>
+          <View style={styles.kmBannerHead}>
+            <Ionicons name="speedometer-outline" size={26} color={Colors.warning} />
+            <Text style={styles.kmBannerText}>Add your bike meter reading</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.kmBannerBtn}
+            onPress={() => openMeterSheet('arrive', null)}
+            accessibilityRole="button"
+          >
+            <Ionicons name="camera" size={22} color={Colors.textOnPrimary} />
+            <Text style={styles.kmBannerBtnText}>Add km reading</Text>
+          </TouchableOpacity>
         </View>
       )}
 
@@ -440,6 +519,18 @@ export default function AttendanceScreen({ navigation }) {
             </TouchableOpacity>
           )}
         </View>
+
+        {isRider && (
+          <TouchableOpacity
+            style={styles.addKmLink}
+            onPress={openAddReading}
+            disabled={actionLoading}
+            accessibilityRole="button"
+          >
+            <Ionicons name="speedometer-outline" size={20} color={Colors.primary} />
+            <Text style={styles.addKmLinkText}>Add km reading</Text>
+          </TouchableOpacity>
+        )}
 
         {!isClockedIn && !isClockedOut && !missedClockInSent && isPastMyShiftStart() && (
           <TouchableOpacity style={styles.missedClockInLink} onPress={handleMissedClockIn} disabled={actionLoading}>
@@ -615,6 +706,18 @@ export default function AttendanceScreen({ navigation }) {
       </View>
       )}
 
+      {isRider && (
+        <RiderMeterSheet
+          visible={!!meterSheet}
+          kind={meterSheet?.kind || 'arrive'}
+          locationId={meterSheet?.locationId}
+          allowKindChoice={!!meterSheet?.choose}
+          lastReading={kmStatus?.last_reading || null}
+          onSaved={handleMeterSaved}
+          onClose={() => setMeterSheet(null)}
+        />
+      )}
+
       {/* ─── Outdoor Duty Modal ──────────────────────────── */}
       <Modal visible={outdoorModal} transparent animationType="fade" onRequestClose={() => setOutdoorModal(false)}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -717,6 +820,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 6,
     paddingVertical: Spacing.xs, justifyContent: 'center', marginTop: Spacing.xs,
   },
+  kmBanner: {
+    backgroundColor: Colors.warningLight, borderRadius: BorderRadius.lg,
+    padding: Spacing.md, marginBottom: Spacing.md, gap: Spacing.sm,
+  },
+  kmBannerHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  kmBannerText: { flex: 1, fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  kmBannerBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.sm,
+    minHeight: 52, borderRadius: BorderRadius.md, backgroundColor: Colors.primary,
+  },
+  kmBannerBtnText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.textOnPrimary },
+  addKmLink: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.xs,
+    minHeight: 48, marginTop: Spacing.xs,
+  },
+  addKmLinkText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   missedClockInText: { fontSize: FontSize.xs, color: Colors.textLight, fontWeight: '500' },
   missedClockInSentText: { fontSize: FontSize.sm, color: Colors.textLight, textAlign: 'center', paddingVertical: Spacing.sm },
 
