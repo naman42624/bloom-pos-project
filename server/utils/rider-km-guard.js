@@ -48,4 +48,25 @@ async function riderKmState(db, userId) {
   };
 }
 
-module.exports = { riderKmState, kmRequired };
+const KM_COPY = {
+  arriveIn: 'Add your bike meter reading first. Tap Clock In again to take the photo.',
+  arriveOut: 'Your Arriving bike meter reading is missing. Tap Add km reading at the top, or ask the counter to add it.',
+  leaveOut: 'Add your Going home bike meter reading first. Tap Clock Out again to take the photo.',
+};
+
+// What stops a rider clocking themself in or out: null, or { code, message }.
+async function riderKmBlock(db, userId, action) {
+  const s = await riderKmState(db, userId);
+  if (!s.required) return null;
+  if (action === 'clock_in') {
+    return s.hasArrive ? null : { code: 'KM_ARRIVE_NEEDED', message: KM_COPY.arriveIn };
+  }
+  if (action === 'clock_out') {
+    if (!s.hasArrive) return { code: 'KM_ARRIVE_NEEDED', message: KM_COPY.arriveOut };
+    if (!s.hasLeave) return { code: 'KM_LEAVE_NEEDED', message: KM_COPY.leaveOut };
+    return null;
+  }
+  return null;
+}
+
+module.exports = { riderKmState, kmRequired, riderKmBlock };

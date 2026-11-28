@@ -236,6 +236,118 @@ check('settings PUT rider_km_required takes only 0 or 1', async () => {
   eq((await api('GET', '/rider-km/mine/status', await freshRider())).body.data.required, true, 'status says required');
 });
 
+// ── Task 2: clock-in/out block ─────────────────────────────────
+const ARRIVE_IN = 'Add your bike meter reading first. Tap Clock In again to take the photo.';
+const ARRIVE_OUT = 'Your Arriving bike meter reading is missing. Tap Add km reading at the top, or ask the counter to add it.';
+const LEAVE_OUT = 'Add your Going home bike meter reading first. Tap Clock Out again to take the photo.';
+async function setRequired(v) {
+  const db = await getDb();
+  if (requiredBefore === undefined) {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'rider_km_required'").get();
+    requiredBefore = row ? row.value : null;
+  }
+  await db.prepare("UPDATE settings SET value = ? WHERE key = 'rider_km_required'").run(v);
+}
+const clockIn = (by, body) => api('POST', '/attendance/clock-in', by, { location_id: TEST_LOCATION_ID, ...(body || {}) });
+const clockOut = (by, body) => api('POST', '/attendance/clock-out', by, body || {});
+const blocked = (res, code, message, what) => {
+  eq(res.status, 409, `${what} status ${JSON.stringify(res.body)}`);
+  eq(res.body && res.body.success, false, `${what} success`);
+  eq(res.body.code, code, `${what} code`);
+  eq(res.body.message, message, `${what} copy`);
+};
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+check('required=0: clock-in and clock-out with no readings work', async () => {
+  await setRequired('0');
+  const r = await freshRider();
+  const i = await clockIn(r);
+  eq(i.status, 201, 'clock-in ' + JSON.stringify(i.body));
+  const o = await clockOut(r);
+  eq(o.status, 200, 'clock-out ' + JSON.stringify(o.body));
+});
+
+check('required=1: clock-in with no reading is 409 KM_ARRIVE_NEEDED and writes nothing', async () => {
+  await setRequired('1');
+  const r = await freshRider();
+  blocked(await clockIn(r), 'KM_ARRIVE_NEEDED', ARRIVE_IN, 'clock-in');
+  const db = await getDb();
+  eq((await db.prepare('SELECT COUNT(*)::int AS n FROM attendance WHERE user_id = ?').get(r)).n, 0, 'no attendance row');
+});
+
+check('required=1: arrive, clock-in 201; clock-out without leave 409; leave, clock-out 200', async () => {
+  await setRequired('1');
+  const r = await freshRider();
+  eq((await mine(r, 'arrive', 100)).status, 201, 'arrive');
+  eq((await clockIn(r)).status, 201, 'clock-in');
+  blocked(await clockOut(r), 'KM_LEAVE_NEEDED', LEAVE_OUT, 'clock-out');
+  const db = await getDb();
+  eq((await db.prepare('SELECT COUNT(*)::int AS n FROM attendance WHERE user_id = ? AND clock_out IS NULL').get(r)).n, 1, 'still open');
+  eq((await mine(r, 'leave', 120)).status, 201, 'leave');
+  const o = await clockOut(r);
+  eq(o.status, 200, 'clock-out ' + JSON.stringify(o.body));
+});
+
+check('required=1: split day: second clock-in needs a new arrive', async () => {
+  await setRequired('1');
+  const r = await freshRider();
+  eq((await mine(r, 'arrive', 200)).status, 201, 'arrive');
+  eq((await clockIn(r)).status, 201, 'clock-in 1');
+  eq((await mine(r, 'leave', 210)).status, 201, 'leave');
+  eq((await clockOut(r)).status, 200, 'clock-out 1');
+  blocked(await clockIn(r), 'KM_ARRIVE_NEEDED', ARRIVE_IN, 'clock-in 2');
+  await pause(1100); // a reading in the same second as the clock-out is not after it
+  eq((await mine(r, 'arrive', 230)).status, 201, 'arrive 2');
+  const i = await clockIn(r);
+  eq(i.status, 201, 'clock-in 2 after arrive ' + JSON.stringify(i.body));
+});
+
+check('required=1: counter adds arrive (no photo), rider clock-in 201', async () => {
+  await setRequired('1');
+  const c = await getCast();
+  const r = await freshRider();
+  const a = await api('POST', '/rider-km/readings', c.counter, { user_id: r, location_id: TEST_LOCATION_ID, kind: 'arrive', meter: 300 });
+  eq(a.status, 201, 'counter arrive ' + JSON.stringify(a.body));
+  const i = await clockIn(r);
+  eq(i.status, 201, 'clock-in ' + JSON.stringify(i.body));
+});
+
+check('required=1: counter clocks the rider in and out with user_id, not blocked', async () => {
+  await setRequired('1');
+  const c = await getCast();
+  const r = await freshRider();
+  const i = await clockIn(c.counter, { user_id: r });
+  eq(i.status, 201, 'clock-in ' + JSON.stringify(i.body));
+  eq(i.body.data.user_id, r, 'for the rider');
+  const o = await clockOut(c.counter, { user_id: r });
+  eq(o.status, 200, 'clock-out ' + JSON.stringify(o.body));
+});
+
+check('required=1: auto clock-in then rider clock-out with no arrive is 409 with the clock-out copy', async () => {
+  await setRequired('1');
+  const r = await freshRider();
+  const db = await getDb();
+  const { nowLocal } = require('../utils/time');
+  await db.prepare(`INSERT INTO attendance (user_id, location_id, date, clock_in, clock_in_method, late_arrival, status)
+    VALUES (?, ?, ?, ?, 'auto_geofence', 0, 'present')`).run(r, TEST_LOCATION_ID, todayStr(), nowLocal());
+  blocked(await clockOut(r), 'KM_ARRIVE_NEEDED', ARRIVE_OUT, 'clock-out');
+  eq((await db.prepare('SELECT COUNT(*)::int AS n FROM attendance WHERE user_id = ? AND clock_out IS NULL').get(r)).n, 1, 'still open');
+});
+
+check('required=1: GET /mine/status after a failed clock-out and a saved leave has has_leave true', async () => {
+  await setRequired('1');
+  const r = await freshRider();
+  eq((await mine(r, 'arrive', 400)).status, 201, 'arrive');
+  eq((await clockIn(r)).status, 201, 'clock-in');
+  blocked(await clockOut(r), 'KM_LEAVE_NEEDED', LEAVE_OUT, 'clock-out');
+  eq((await mine(r, 'leave', 420)).status, 201, 'leave');
+  const s = await api('GET', '/rider-km/mine/status', r);
+  eq(s.status, 200, 'status');
+  eq(s.body.data.clocked_in, true, 'clocked_in');
+  eq(s.body.data.has_leave, true, 'has_leave');
+  eq((await clockOut(r)).status, 200, 'clock-out after leave');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };

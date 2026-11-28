@@ -9,6 +9,7 @@ const { safeParseJSON } = require('../utils/json');
 const { hasOpenRegister } = require('../utils/register-guard');
 const { payAdvance } = require('../utils/advance-payout');
 const { payVisibleIds, canSeePay } = require('../utils/pay-access');
+const { riderKmBlock } = require('../utils/rider-km-guard');
 
 // All attendance routes require auth
 router.use(authenticate);
@@ -97,10 +98,16 @@ function isEarlyDeparture(clockOut, clockIn, operatingHours, userId, locationId)
   }
 }
 
+// Bike meter readings block only a rider clocking themself in or out.
+async function riderKmBlockFor(req, userId, action) {
+  if (req.user.role !== 'delivery_partner' || Number(userId) !== Number(req.user.id)) return null;
+  return riderKmBlock(await getAsyncDb(), req.user.id, action);
+}
+
 // ═══════════════════════════════════════════════════════════════
 // CLOCK IN
 // ═══════════════════════════════════════════════════════════════
-router.post('/clock-in', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), (req, res) => {
+router.post('/clock-in', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), async (req, res) => {
   try {
     const db = getDb();
     let userId = req.user.id;
@@ -138,6 +145,9 @@ router.post('/clock-in', authorize('owner', 'manager', 'employee', 'counter_staf
       return res.status(400).json({ success: false, message: 'Already clocked in. Please clock out first.' });
     }
 
+    const kmBlock = await riderKmBlockFor(req, userId, 'clock_in');
+    if (kmBlock) return res.status(409).json({ success: false, ...kmBlock });
+
     const now = nowLocal();
     const clockMethod = method || 'manual';
     const late = isLateArrival(now, location.operating_hours, userId, location_id) ? 1 : 0;
@@ -159,7 +169,7 @@ router.post('/clock-in', authorize('owner', 'manager', 'employee', 'counter_staf
 // ═══════════════════════════════════════════════════════════════
 // CLOCK OUT
 // ═══════════════════════════════════════════════════════════════
-router.post('/clock-out', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), (req, res) => {
+router.post('/clock-out', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), async (req, res) => {
   try {
     const db = getDb();
     let userId = req.user.id;
@@ -182,6 +192,9 @@ router.post('/clock-out', authorize('owner', 'manager', 'employee', 'counter_sta
     if (!record) {
       return res.status(400).json({ success: false, message: 'No active clock-in found. Please clock in first.' });
     }
+
+    const kmBlock = await riderKmBlockFor(req, userId, 'clock_out');
+    if (kmBlock) return res.status(409).json({ success: false, ...kmBlock });
 
     const now = nowLocal();
     const clockMethod = method || 'manual';
