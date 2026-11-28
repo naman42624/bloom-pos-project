@@ -1565,6 +1565,55 @@ class ApiService {
     return this.request('/staff-money/mine');
   }
 
+  // ─── Staff pay account (owner; getMyPay is the person's own payslip) ─────
+  // start is an optional cycle start 'YYYY-MM-DD'. Server messages are shown as they come.
+  getPayCard(userId) {
+    return this.request(`/pay/card/${userId}`);
+  }
+
+  setPayCard(userId, body) {
+    return this.request(`/pay/card/${userId}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+
+  getPayPeople() {
+    return this.request('/pay/people');
+  }
+
+  getPayCycle(userId, start) {
+    return this.request(`/pay/${userId}/cycle${start ? `?start=${encodeURIComponent(start)}` : ''}`);
+  }
+
+  // mark: 'present' | 'half' | 'leave' | 'absent', or null to clear the day.
+  setPayMark(userId, date, mark) {
+    return this.request(`/pay/${userId}/marks`, { method: 'PUT', body: JSON.stringify({ date, mark }) });
+  }
+
+  addPayLine(userId, body) {
+    return this.request(`/pay/${userId}/lines`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  removePayLine(id) {
+    return this.request(`/pay/lines/${id}`, { method: 'DELETE' });
+  }
+
+  // body: { cycle_start, amount, method, expected_due, take_shopping?, apply_km? }
+  payNow(userId, body) {
+    return this.request(`/pay/${userId}/pay`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  // body: { cycle_start, leave_choice }
+  lockPayCycle(userId, body) {
+    return this.request(`/pay/${userId}/lock`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  getMyPay(start) {
+    return this.request(`/pay/mine${start ? `?start=${encodeURIComponent(start)}` : ''}`);
+  }
+
+  getPayslip(userId, start) {
+    return this.request(`/pay/${userId}/payslip${start ? `?start=${encodeURIComponent(start)}` : ''}`);
+  }
+
   payBackOwes(id, data) {
     return this.request(`/staff-money/owes/${id}/pay-back`, { method: 'POST', body: JSON.stringify(data) });
   }

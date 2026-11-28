@@ -352,6 +352,17 @@ router.post('/salaries', authorize('owner'), (req, res) => {
 
     const existing = db.prepare('SELECT * FROM employee_salaries WHERE user_id = ?').get(user_id);
 
+    // Pay account (final review M7): the salary of a person on it changes
+    // only on the salary card (PUT /api/pay/card), which applies it from the
+    // next pay month.
+    if (existing && existing.pay_account_from) {
+      const samePay = Math.round(Number(monthly_salary) * 100) === Math.round(Number(existing.monthly_salary) * 100);
+      const sameType = (salary_type || 'monthly') === existing.salary_type;
+      if (!samePay || !sameType) {
+        return res.status(409).json({ success: false, message: 'This person is on the pay account. Change their salary on the salary card.' });
+      }
+    }
+
     if (existing) {
       // Record history
       db.prepare(`
@@ -724,6 +735,7 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
 });
 
 const STALE_TAKE_MESSAGE = 'Shopping money changed since you calculated — tap Calculate again.';
+const PAY_ACCOUNT_MESSAGE = (name) => `${name} is on the new pay account. Pay from Pay account → ${name}.`;
 const BAD_TAKE_MESSAGE = "The shopping money amount didn't come through right — tap Calculate again.";
 const TAKE_NET_MESSAGE = "The pay amount doesn't take off the shopping money — tap Calculate again.";
 const KM_RIDER_ONLY_MESSAGE = 'The km balance is only for riders. Untick it and pay again.';
@@ -736,13 +748,15 @@ const kmError = (status, message, code) => Object.assign(new Error(message), { s
 // takes from this same payment. No drawer move: the cash left the drawer at
 // hand-out. payment_method shopping_money (no drawer query counts it) and no
 // expense link (removing an expense can never cancel it).
-async function takeShoppingFromPay(db, { userId, lines, totalPaise, paymentId, ownerId }) {
+// date: the advance date (default today). The pay account dates it inside
+// the cycle being paid so the take counts in that cycle.
+async function takeShoppingFromPay(db, { userId, lines, totalPaise, paymentId, ownerId, date }) {
   const amount = totalPaise / 100;
   const adv = await db.prepare(`
     INSERT INTO salary_advances (user_id, amount, reason, status, approved_by, given_by, source,
       payment_method, location_id, expense_id, date)
     VALUES (?, ?, ?, 'approved', ?, ?, 'shopping_money', 'shopping_money', ?, NULL, CAST(? AS date))
-  `).run(userId, amount, 'Shopping money taken from pay', ownerId, ownerId, lines[0].location_id, todayStr());
+  `).run(userId, amount, 'Shopping money taken from pay', ownerId, ownerId, lines[0].location_id, date || todayStr());
   const advanceId = Number(adv.lastInsertRowid);
   const reason = `Taken from pay (salary payment #${paymentId})`;
   for (const line of lines) {
@@ -785,6 +799,16 @@ router.post('/payroll/disburse', authorize('owner'), async (req, res) => {
 
     if (!user_id || !period_start || !period_end || net_amount === undefined) {
       return res.status(400).json({ success: false, message: 'Missing required fields.' });
+    }
+
+    // Someone on the new pay account is paid from Pay account only (PR 4).
+    // Checked before any write.
+    const onAccount = await (await getAsyncDb()).prepare(`
+      SELECT u.name FROM employee_salaries s JOIN users u ON u.id = s.user_id
+      WHERE s.user_id = ? AND s.pay_account_from IS NOT NULL LIMIT 1
+    `).get(Number(user_id) || 0);
+    if (onAccount) {
+      return res.status(409).json({ success: false, message: PAY_ACCOUNT_MESSAGE(onAccount.name) });
     }
 
     // Take from pay (spec 5.6): the request carries the open shopping money
@@ -1083,3 +1107,8 @@ router.get('/payroll/history', authorize('owner', 'manager', 'employee', 'counte
 });
 
 module.exports = router;
+// Reused by the pay account (routes/pay.js).
+module.exports.takeShoppingFromPay = takeShoppingFromPay;
+module.exports.PAYROLL_MESSAGES = {
+  STALE_TAKE_MESSAGE, BAD_TAKE_MESSAGE, KM_RIDER_ONLY_MESSAGE, PAY_ACCOUNT_MESSAGE,
+};

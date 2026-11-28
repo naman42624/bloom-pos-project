@@ -1491,6 +1491,44 @@ const advanceTaken = (adv) => adv.status === 'repaid' || centsOf(adv.repaid_amou
 async function lockLinkedAdvance(tx, expenseId) {
   return (await tx.prepare('SELECT * FROM salary_advances WHERE expense_id = ? FOR UPDATE').get(expenseId)) || null;
 }
+// Pay account (PR 4, spec 13.6): an advance counted in a locked pay month
+// (its snapshot lists the advance) can no longer change through its expense.
+const PAY_LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next month's pay instead.";
+async function advanceInLockedPayCycle(tx, advance) {
+  if (!advance) return false;
+  const rows = await tx.prepare('SELECT snapshot FROM pay_cycles WHERE user_id = ? AND locked_at IS NOT NULL').all(advance.user_id);
+  return rows.some((r) => {
+    let snap = null;
+    try { snap = JSON.parse(r.snapshot || '{}'); } catch { return false; }
+    const listed = [].concat(snap && snap.counted_advance_ids || [], snap && snap.carry_advance_ids || []);
+    return listed.some((id) => Number(id) === Number(advance.id));
+  });
+}
+// Final review I2: an advance listed on any of its person's opening carry
+// lines is frozen there; changing it here would leave the carry wrong.
+const ON_PAY_ACCOUNT_ADVANCE_MESSAGE = (name) => `This advance is on ${name}'s pay account. Add a correction there instead.`;
+async function advanceOnPayCarry(tx, advance) {
+  if (!advance) return false;
+  const lines = await tx.prepare("SELECT advance_ids FROM pay_lines WHERE user_id = ? AND kind = 'carry'").all(advance.user_id);
+  return lines.some((l) => {
+    let list = [];
+    try { list = JSON.parse(l.advance_ids || '[]'); } catch { return false; }
+    return Array.isArray(list) && list.some((id) => Number(id) === Number(advance.id));
+  });
+}
+async function payAccountName(tx, userId) {
+  const u = await tx.prepare('SELECT name FROM users WHERE id = ?').get(userId);
+  return (u && u.name) || 'this person';
+}
+// Final review I6: the Salary expense a pay account Pay wrote belongs to that pay line.
+const PAY_SALARY_EXPENSE_MESSAGE = 'This is a salary payment on the pay account. Add a correction there instead.';
+async function isPayAccountSalary(tx, expenseId) {
+  return !!(await tx.prepare('SELECT 1 AS x FROM pay_lines WHERE expense_id = ? LIMIT 1').get(expenseId));
+}
+async function assertNotOnPayAccount(tx, expenseId, advance) {
+  if (await isPayAccountSalary(tx, expenseId)) throw httpError(409, PAY_SALARY_EXPENSE_MESSAGE);
+  if (await advanceOnPayCarry(tx, advance)) throw httpError(409, ON_PAY_ACCOUNT_ADVANCE_MESSAGE(await payAccountName(tx, advance.user_id)));
+}
 async function auditAdvance(tx, advanceId, userId, action, before, after) {
   await tx.prepare(`
     INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
@@ -1884,6 +1922,8 @@ router.put(
       const updated = await withMoneyTx(async (tx) => {
         const advance = await lockLinkedAdvance(tx, expenseId);
         assertOldAdvanceOwner(advance, req.user);
+        await assertNotOnPayAccount(tx, expenseId, advance);
+        if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
         const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
         const owes = await lockLinkedOwes(tx, expenseId);
         const { expense, openRegister, oldRegisterId } = await loadForChange(tx, expenseId, req.user);
@@ -2095,6 +2135,8 @@ router.delete('/:id', authenticate, authorize('owner', 'manager', 'employee', 'c
     await withMoneyTx(async (tx) => {
       const advance = await lockLinkedAdvance(tx, expenseId);
       assertOldAdvanceOwner(advance, req.user);
+      await assertNotOnPayAccount(tx, expenseId, advance);
+      if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
       const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
       const overspend = await lockOverspendOwes(tx, moneyOut);
       const owes = await lockLinkedOwes(tx, expenseId);

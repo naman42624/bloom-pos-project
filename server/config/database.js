@@ -1313,6 +1313,78 @@ function ensureCompatibilityColumns() {
     runPsql(`INSERT INTO settings (key, value, description) VALUES ('${k}', '${v}', '${d}') ON CONFLICT (key) DO NOTHING`);
   }
 
+  // ─── Staff pay account (PR 4, plan 2026-11-19-pay-account) ─
+  // All additive. Existing salary rows default to leaves 0 and cycle day 1
+  // and stay off the account (pay_account_from NULL) until the owner moves
+  // each person, so todays payroll is unchanged for everyone else.
+  ensureColumn('employee_salaries', 'paid_leaves_per_month', 'INTEGER DEFAULT 0');
+  ensureColumn('employee_salaries', 'cycle_start_day', 'INTEGER DEFAULT 1');
+  ensureColumn('employee_salaries', 'payday', 'INTEGER');
+  ensureColumn('employee_salaries', 'pay_start_date', 'DATE');
+  ensureColumn('employee_salaries', 'pay_end_date', 'DATE');
+  ensureColumn('employee_salaries', 'pay_account_from', 'DATE');
+  ensureColumn('employee_salaries', 'next_monthly_salary', 'NUMERIC(10,2)');
+  ensureColumn('employee_salaries', 'next_salary_from', 'DATE');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_lines (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      cycle_start DATE NOT NULL,
+      kind VARCHAR(20) NOT NULL,
+      amount NUMERIC(10,2) NOT NULL,
+      method VARCHAR(20),
+      expense_id INTEGER,
+      salary_payment_id INTEGER,
+      register_id INTEGER,
+      location_id INTEGER,
+      reason TEXT,
+      advance_ids TEXT,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_pay_lines_user_cycle ON pay_lines(user_id, cycle_start)');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_cycles (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      cycle_start DATE NOT NULL,
+      cycle_end DATE NOT NULL,
+      locked_at TIMESTAMP,
+      locked_by INTEGER,
+      leave_choice VARCHAR(10),
+      leave_carried NUMERIC(5,1) DEFAULT 0,
+      closing_balance NUMERIC(10,2),
+      snapshot TEXT,
+      UNIQUE(user_id, cycle_start)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_day_marks (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      date DATE NOT NULL,
+      mark VARCHAR(10) NOT NULL,
+      set_by INTEGER,
+      set_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, date)
+    )
+  `);
+  // Salary steps (final review C1): the salary from a pay month on. The
+  // salary for a month is the latest step on or before its start; with no
+  // step, the old monthly_salary and next_* columns still decide.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_salary_steps (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      from_date DATE NOT NULL,
+      monthly_salary NUMERIC(10,2) NOT NULL,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT NOW(),
+      UNIQUE(user_id, from_date)
+    )
+  `);
+
   ensureColumn('product_materials', 'notes', 'TEXT');
   ensureColumn('product_materials', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');
   ensureColumn('product_images', 'sort_order', 'INTEGER DEFAULT 0');

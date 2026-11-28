@@ -841,6 +841,17 @@ router.put('/salary-advance/:id/repay', authorize('owner', 'manager'), async (re
       return res.status(403).json({ success: false, message: "You can't see this person's pay. Ask the owner." });
     }
 
+    // Pay account (final review I2): its advances are settled on the pay
+    // account (given lines, the opening carry and Lock), never repaid here.
+    const adb = await getAsyncDb();
+    const onAccount = await adb.prepare(`
+      SELECT u.name FROM employee_salaries s JOIN users u ON u.id = s.user_id
+      WHERE s.user_id = ? AND s.pay_account_from IS NOT NULL LIMIT 1
+    `).get(advance.user_id);
+    if (onAccount) {
+      return res.status(409).json({ success: false, message: `This advance is on ${onAccount.name}'s pay account. Add a correction there instead.` });
+    }
+
     if (advance.status !== 'approved') {
       return res.status(400).json({ success: false, message: 'Only approved advances can be repaid.' });
     }

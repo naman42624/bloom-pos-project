@@ -6,6 +6,8 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { payNoteTarget } from '../utils/payAccount';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { parseServerDate, formatDate } from '../utils/datetime';
 
@@ -20,6 +22,7 @@ const TYPE_ICONS = {
 };
 
 export default function NotificationCenterScreen({ navigation }) {
+  const { user } = useAuth();
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -59,7 +62,11 @@ export default function NotificationCenterScreen({ navigation }) {
     // Navigate based on type/data
     try {
       const data = JSON.parse(notification.data || '{}');
-      if (data.screen === 'SaleDetail' && data.saleId) {
+      const pay = payNoteTarget(data, user && user.role);
+      if (pay) {
+        // Pay account lives in the owner's More tab.
+        navigation.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
+      } else if (data.screen === 'SaleDetail' && data.saleId) {
         navigation.navigate('SaleDetail', { saleId: data.saleId });
       } else if (data.screen === 'CustomerOrderDetail' && data.saleId) {
         navigation.navigate('CustomerOrderDetail', { saleId: data.saleId });
