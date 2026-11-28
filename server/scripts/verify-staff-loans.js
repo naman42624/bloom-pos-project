@@ -130,7 +130,7 @@ check('loanStateForCycle: explicit_cut for the asked month, and not-started or f
 check('compute: a normal instalment is cut from Due', async () => {
   const r = pa().computeCycleFromData(baseInput({ loans: [{ id: 1, instalment: 1000, left_before: 9000, explicit_cut: null }] }));
   eq([r.loan_cut_total, r.due, r.final_month], [1000, 4000, false], 'total, due, final');
-  eq(r.loan_cuts, [{ loan_id: 1, amount: 1000, left_before: 9000, left_after: 8000, edited: false }], 'cut');
+  eq(r.loan_cuts, [{ loan_id: 1, amount: 1000, instalment: 1000, left_before: 9000, left_after: 8000, edited: false }], 'cut');
 });
 
 check('compute: explicit 0 skips, a small balance caps the cut', async () => {
@@ -217,7 +217,7 @@ check('spec 10: an advance turned into a loan leaves this month, the instalment 
   const mPrev = await view(M.prev);
   eq([mPrev.given_total, mPrev.due, mPrev.loan_cuts], [0, before.due, []], 'last month excludes the advance and has no cut');
   const mCur = await view(M.cur);
-  eq(mCur.loan_cuts, [{ loan_id: Number(loan.id), amount: 1000, left_before: 10000, left_after: 9000, edited: false }], 'this month cut');
+  eq(mCur.loan_cuts, [{ loan_id: Number(loan.id), amount: 1000, instalment: 1000, left_before: 10000, left_after: 9000, edited: false }], 'this month cut');
 });
 
 

@@ -92,11 +92,15 @@ export const LOAN_INPUT_TEXT = 'Type the loan amount and a monthly cut no bigger
 const cutOverLeftText = (left) => `Only ${inr(left)} is left on this loan. Cut that or less.`;
 const cutOverDueText = (max) => `Cut at most ${inr(max)} this month — the rest of this month's pay is already paid.`;
 
-// One loan on one month: 'Instalment ₹1,000 · ₹9,000 left after this'.
+// One loan on one month: 'Cut this month ₹1,000 · ₹9,000 left after this'. When the usual
+// instalment was cut down because not enough pay is left, say so.
 export function loanCutLine(cut) {
   const c = cut || {};
   if (toPaise(c.amount) === 0) return `Skipped this month · ${inr(c.left_after)} left`;
-  return `Instalment ${inr(c.amount)} · ${inr(c.left_after)} left after this`;
+  const short = !c.edited && c.instalment != null && toPaise(c.amount) < toPaise(c.instalment)
+    && toPaise(c.left_after) > 0;
+  const why = short ? ` (usually ${inr(c.instalment)}, not enough pay left)` : '';
+  return `Cut this month ${inr(c.amount)}${why} · ${inr(c.left_after)} left after this`;
 }
 
 // Total still owed on the loans listed for a month (0 when there are none).

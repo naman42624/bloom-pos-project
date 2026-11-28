@@ -204,7 +204,7 @@ function computeCycleFromData(input) {
     else if (finalMonth) cutP = Math.min(leftP, Math.max(0, dueBeforeLoansP - cutsP));
     else cutP = Math.min(toPaise(ln.instalment), leftP, Math.max(0, dueBeforeLoansP - cutsP));
     cutsP += cutP;
-    loanCuts.push({ loan_id: Number(ln.id), amount: rupees(cutP), left_before: rupees(leftP), left_after: rupees(Math.max(0, leftP - cutP)), edited });
+    loanCuts.push({ loan_id: Number(ln.id), amount: rupees(cutP), instalment: ln.instalment != null ? rupees(toPaise(ln.instalment)) : null, left_before: rupees(leftP), left_after: rupees(Math.max(0, leftP - cutP)), edited });
   }
   const dueP = dueBeforeLoansP - cutsP;
 
