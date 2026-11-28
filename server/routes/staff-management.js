@@ -8,6 +8,7 @@ const { payVisibleIds, canSeePay } = require('../utils/pay-access');
 const { computeShiftWork, findPartialDays, normalizeSegments, matchSegmentForTime, lateMinutesFor, timestampToMinutes } = require('../utils/shift-work');
 const { hasOpenRegister, lockOpenRegister, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { createNotification } = require('./notifications');
+const AE = require('../utils/attendance-edit');
 const { payrollShopping, remainingPaise } = require('../utils/staff-money');
 const { payrollKm, lockCarryForPayroll, applyCarryAtPayroll, SETTLE_MSG: KM_MSG } = require('../utils/rider-km-data');
 
@@ -618,16 +619,19 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     }
     const uniqueAttendance = Array.from(uniqueByDate.values());
     const daysWorked = uniqueAttendance.filter(a => a.status === 'present' || a.status === 'half_day').length;
-    // NOTE: attendance.status is never actually written as 'half_day' by any
-    // clock-in path (every clock-in hardcodes status: 'present') — this
-    // filter has always silently evaluated to 0. Replaced below by
-    // confirmedHalfDaysCount, computed from real split-shift detection
-    // (findPartialDays) plus explicit caller confirmation, not this dead
-    // column read. Left here (unused) rather than deleted so the historical
-    // intent — and the fact this was always 0 — stays visible in a diff.
-    const halfDays = uniqueAttendance.filter(a => a.status === 'half_day').length; // eslint-disable-line no-unused-vars
-    const lateDays = uniqueAttendance.filter(a => a.late_arrival === 1).length;
-    const totalHours = attendance.reduce((sum, a) => sum + (a.effective_hours || 0), 0);
+    // NOTE: the clock-in paths always write status 'present'. Status
+    // 'half_day' is written only by the Payroll tab day edit
+    // (PUT /payroll/attendance-day); half days are counted below from
+    // confirmed partial days plus rows saved as half_day.
+    // Only rows saved as present or half day (or never given a status) count
+    // for hours, late days, shift work and partial-day detection. Leave and
+    // Absent rows changed from the Payroll tab keep their clock times but must
+    // not pay for them or carry a half-day cut.
+    const payableRows = attendance.filter((a) => a.status == null || a.status === 'present' || a.status === 'half_day');
+    const lateDays = uniqueAttendance
+      .filter((a) => (a.status == null || a.status === 'present' || a.status === 'half_day') && a.late_arrival === 1).length;
+    const totalHours = payableRows
+      .reduce((sum, a) => sum + (a.effective_hours || 0), 0);
     const shift = db.prepare(
       'SELECT shift_start, shift_end, shift_segments FROM employee_shifts WHERE user_id = ? AND is_active = 1 ORDER BY updated_at DESC, id DESC LIMIT 1'
     ).get(user_id);
@@ -636,12 +640,12 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     // recomputation, which is fine for a live display but wrong to bake
     // into a disbursement amount; only a session's real, final clock_out
     // should ever count toward payroll.
-    const shiftWork = computeShiftWork(attendance, shift || null, { includeInProgress: false });
+    const shiftWork = computeShiftWork(payableRows, shift || null, { includeInProgress: false });
     // Detection only — every candidate partial day, regardless of whether
     // the caller has confirmed any of them yet. Computed from the SAME
-    // `attendance` array already fetched above (has .date and .clock_in on
+    // payable rows (absent and leave days are never candidates) (has .date and .clock_in on
     // every row).
-    const partialDays = findPartialDays(attendance, shift || null);
+    const partialDays = findPartialDays(payableRows, shift || null);
     // A plain calculate call with no confirmed_half_day_dates must produce
     // EXACTLY today's output — nothing has been confirmed yet, so this
     // defaults to [] / 0 and every downstream formula behaves unchanged.
@@ -654,7 +658,14 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
         ? req.body.confirmed_half_day_dates.filter((d) => partialDays.some((p) => p.date === d))
         : []
     )];
-    const confirmedHalfDaysCount = confirmedHalfDayDates.length;
+    // A day counts as a half day once: either confirmed as a partial-day
+    // candidate, or saved with status half_day (Payroll tab edit). Deduped
+    // by date so a day that is both is not counted twice.
+    const halfDayDateSet = new Set(confirmedHalfDayDates);
+    for (const a of uniqueAttendance) {
+      if (a.status === 'half_day') halfDayDateSet.add(String(a.date).slice(0, 10));
+    }
+    const confirmedHalfDaysCount = halfDayDateSet.size;
     const leaveDays = uniqueAttendance.filter(a => a.status === 'on_leave').length;
     const absentDays = Math.max(0, daysInPeriod - daysWorked - leaveDays);
 
@@ -674,9 +685,9 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     let deductions = 0;
     if (salary.salary_type === 'monthly') {
       const perDayRate = salary.monthly_salary / 30;
-      if (absentDays > leaveDays) {
-        deductions += perDayRate * (absentDays - leaveDays);
-      }
+      // absentDays already excludes leave days (daysInPeriod - worked - leave),
+      // so a Leave day is paid and an Absent day costs one day of pay.
+      deductions += perDayRate * absentDays;
       deductions += perDayRate * 0.5 * confirmedHalfDaysCount;
     }
 
@@ -719,6 +730,11 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
         // confirmation state — what a future frontend renders as a
         // checklist for the caller to confirm/reject before disbursing.
         partial_days: partialDays,
+        days: AE.buildPayrollDays({ periodStart: period_start, periodEnd: period_end, attendance }),
+        default_times: {
+          clock_in: shift && /^\d{2}:\d{2}/.test(shift.shift_start || '') ? shift.shift_start.slice(0, 5) : '09:00',
+          clock_out: shift && /^\d{2}:\d{2}/.test(shift.shift_end || '') ? shift.shift_end.slice(0, 5) : '18:00',
+        },
         calculation: {
           base_pay: Math.round(basePay * 100) / 100,
           deductions: Math.round(deductions * 100) / 100,
@@ -731,6 +747,124 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
   } catch (error) {
     console.error('Calculate payroll error:', error);
     res.status(500).json({ success: false, message: 'Failed to calculate payroll.' });
+  }
+});
+
+// Change one attendance day while paying (Payroll tab). Writes the real
+// attendance record, audited. Owner only. See
+// docs/superpowers/plans/2026-11-28-payroll-attendance-edit.md.
+router.put('/payroll/attendance-day', authorize('owner'), async (req, res) => {
+  const bad = (code, message) => res.status(code).json({ success: false, message });
+  try {
+    const { user_id: rawUser, date, status } = req.body || {};
+    const userId = Number(rawUser);
+    if (!Number.isInteger(userId) || userId <= 0 || !AE.DAY_STATUSES.includes(status)
+      || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)
+      || Number.isNaN(new Date(date + 'T00:00:00Z').getTime())) {
+      return bad(400, AE.DAY_INPUT_MESSAGE);
+    }
+    if (date >= todayStr()) return bad(400, AE.DAY_TODAY_MESSAGE);
+
+    const wantsTimes = status === 'present' || status === 'half_day';
+    const given = (v) => v !== undefined && v !== null && v !== '';
+    const timesGiven = wantsTimes && (given(req.body.clock_in) || given(req.body.clock_out));
+    let inMin = null; let outMin = null;
+    if (timesGiven) {
+      inMin = AE.parseHHMM(req.body.clock_in);
+      outMin = AE.parseHHMM(req.body.clock_out);
+      if (inMin == null || outMin == null || outMin <= inMin) return bad(400, AE.DAY_TIMES_MESSAGE);
+    }
+
+    const result = await withTransaction(async (tx) => {
+      const person = await tx.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+      if (!person) return { code: 404, message: 'Person not found.' };
+      await tx.prepare('SELECT pg_advisory_xact_lock(?::int, ?::int) AS locked').get(7306, userId);
+      const rows = await tx.prepare(
+        'SELECT * FROM attendance WHERE user_id = ? AND date = ? ORDER BY id FOR UPDATE'
+      ).all(userId, date);
+
+      const paid = await tx.prepare(
+        'SELECT id FROM salary_payments WHERE user_id = ? AND status != ? AND period_start <= ? AND period_end >= ? ORDER BY id LIMIT 1'
+      ).get(userId, 'cancelled', date, date);
+      if (paid) return { code: 409, message: AE.DAY_PAID_MESSAGE(paid.id) };
+
+      if (rows.length >= 2 && timesGiven) return { code: 400, message: AE.DAY_SESSIONS_MESSAGE(rows.length) };
+
+      let firstId = null;
+      if (rows.length === 0) {
+        if (status === 'absent') return { code: 200, rows: [] };
+        const loc = await tx.prepare(
+          'SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC NULLS LAST, id LIMIT 1'
+        ).get(userId);
+        if (!loc) return { code: 400, message: AE.DAY_NO_SHOP_MESSAGE };
+        let clockIn = null; let clockOut = null; let hours = 0;
+        if (wantsTimes) {
+          if (!timesGiven) return { code: 400, message: AE.DAY_TIMES_MESSAGE };
+          clockIn = AE.localTimeToUtc(date, req.body.clock_in);
+          clockOut = AE.localTimeToUtc(date, req.body.clock_out);
+          hours = Math.round(((outMin - inMin) / 60) * 100) / 100;
+        }
+        const ins = await tx.prepare(`
+          INSERT INTO attendance (user_id, location_id, date, clock_in, clock_out, clock_in_method, clock_out_method,
+            total_hours, outdoor_hours, effective_hours, status, late_arrival, early_departure,
+            edited_by, edited_at, edit_note)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, CURRENT_TIMESTAMP, 'Changed in Payroll')
+        `).run(userId, loc.location_id, date, clockIn, clockOut,
+          clockIn ? 'manual' : null, clockOut ? 'manual' : null, hours, hours, status, req.user.id);
+        firstId = ins.lastInsertRowid;
+      } else {
+        firstId = rows[0].id;
+        for (const row of rows) {
+          if (timesGiven) {
+            const clockIn = AE.localTimeToUtc(date, req.body.clock_in);
+            const clockOut = AE.localTimeToUtc(date, req.body.clock_out);
+            const hours = Math.round(((outMin - inMin) / 60) * 100) / 100;
+            const outdoor = Number(row.outdoor_hours) || 0;
+            await tx.prepare(`
+              UPDATE attendance SET status = ?, clock_in = ?, clock_out = ?,
+                clock_in_method = COALESCE(clock_in_method, 'manual'), clock_out_method = COALESCE(clock_out_method, 'manual'),
+                total_hours = ?, effective_hours = ?,
+                edited_by = ?, edited_at = CURRENT_TIMESTAMP, edit_note = 'Changed in Payroll', updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(status, clockIn, clockOut, hours, Math.round((hours + outdoor) * 100) / 100, req.user.id, row.id);
+          } else {
+            if (wantsTimes && !row.clock_in) return { code: 400, message: AE.DAY_TIMES_MESSAGE };
+            await tx.prepare(`
+              UPDATE attendance SET status = ?,
+                edited_by = ?, edited_at = CURRENT_TIMESTAMP, edit_note = 'Changed in Payroll', updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(status, req.user.id, row.id);
+          }
+        }
+      }
+
+      const after = await tx.prepare('SELECT * FROM attendance WHERE user_id = ? AND date = ? ORDER BY id').all(userId, date);
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('attendance', ?, ?, 'attendance_day_edited', ?, ?, CURRENT_TIMESTAMP)
+      `).run(firstId, req.user.id,
+        JSON.stringify({ user_id: userId, date, rows }),
+        JSON.stringify({ user_id: userId, date, rows: after }));
+      return { code: 200, rows: after };
+    });
+
+    if (result.code !== 200) return bad(result.code, result.message);
+    res.json({
+      success: true,
+      data: {
+        date,
+        status,
+        rows: result.rows.map((r) => ({
+          id: r.id,
+          status: r.status,
+          clock_in: AE.utcToLocalTime(r.clock_in),
+          clock_out: AE.utcToLocalTime(r.clock_out),
+        })),
+      },
+    });
+  } catch (error) {
+    console.error('Edit payroll attendance day error:', error);
+    res.status(500).json({ success: false, message: 'Could not change this day. Please try again.' });
   }
 });
 

@@ -114,4 +114,4 @@ function shopDayRangeUtc(dateStr) {
   return { start: toSqlUtc(localMidnightUtc(day, tz)), end: toSqlUtc(localMidnightUtc(next, tz)) };
 }
 
-module.exports = { getTimezone, todayStr, nowUtc, nowLocal, nowTimeStr, clearTimezoneCache, parseServerDate, shopDayRangeUtc };
+module.exports = { localMidnightUtc, getTimezone, todayStr, nowUtc, nowLocal, nowTimeStr, clearTimezoneCache, parseServerDate, shopDayRangeUtc };

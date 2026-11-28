@@ -1215,7 +1215,7 @@ check('rider /mine has the km block', async () => {
 check('a non-rider payroll is unchanged', async () => {
   const u = await salaried('counter_staff');
   const d = await calcPay(u);
-  eq(Object.keys(d).sort().join(','), 'attendance_summary,calculation,partial_days,period,salary_config,user', 'data keys');
+  eq(Object.keys(d).sort().join(','), 'attendance_summary,calculation,days,default_times,partial_days,period,salary_config,user', 'data keys');
   eq(Object.keys(d.calculation).sort().join(','), 'base_pay,deductions,net_amount,open_shopping_money_total,pending_advances', 'calculation keys');
 });
 

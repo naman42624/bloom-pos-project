@@ -1648,6 +1648,10 @@ class ApiService {
     return this.request('/staff/payroll/calculate', { method: 'POST', body: JSON.stringify(data) });
   }
 
+  editPayrollDay(data) {
+    return this.request('/staff/payroll/attendance-day', { method: 'PUT', body: JSON.stringify(data) });
+  }
+
   disburseSalary(data) {
     return this.request('/staff/payroll/disburse', { method: 'POST', body: JSON.stringify(data) });
   }
