@@ -13,7 +13,7 @@
 const pc = require('./pay-cycle');
 const { findPartialDays } = require('./shift-work');
 const { todayStr } = require('./time');
-const { loanStateForCycle, loadLoans } = require('./staff-loans');
+const { loanStateForCycle, loanStateFromPrev, loadLoans } = require('./staff-loans');
 
 const toPaise = (n) => Math.round((Number(n) || 0) * 100);
 const rupees = (p) => Math.round(p) / 100;
@@ -378,13 +378,9 @@ async function buildInput(db, person, cycleStart, opts, depth) {
 
   // A loan the open previous month cut: this month starts from that month left_after
   // (the Due-capped figure), not from a re-walk at min(instalment, left).
-  let loanState = loanStateForCycle({ loans, cycleStart: cycle.start, startDay, isLocked, cutLines });
-  if (prevLoanCuts) {
-    const after = new Map(prevLoanCuts.map((c) => [Number(c.loan_id), toPaise(c.left_after)]));
-    loanState = loanState
-      .map((ln) => (after.has(ln.id) ? { ...ln, left_before: rupees(after.get(ln.id)) } : ln))
-      .filter((ln) => toPaise(ln.left_before) > 0);
-  }
+  const loanState = prevLoanCuts
+    ? loanStateFromPrev({ loans, cycleStart: cycle.start, cutLines, prevCuts: prevLoanCuts })
+    : loanStateForCycle({ loans, cycleStart: cycle.start, startDay, isLocked, cutLines });
 
   return {
     locked: isLocked(cycle.start),

@@ -14,7 +14,9 @@ const MAX_LOAN_MONTHS = 240;
 // loans: open loans [{ id, amount, instalment, start_cycle }].
 // cutLines: every loan_cut line of the person [{ loan_id, cycle_start, amount }].
 // A locked month, or a month with an explicit line, took the line sum; any
-// other earlier month is previewed at min(instalment, left).
+// other earlier month is previewed at min(instalment, left). That naive
+// preview ignores Due, so it is right only up to the first open month; the
+// month after an open month uses loanStateFromPrev instead.
 // Returns [{ id, instalment, left_before, explicit_cut }] for loans that
 // have started by cycleStart and still have something left.
 function loanStateForCycle({ loans, cycleStart, startDay, isLocked, cutLines }) {
@@ -54,6 +56,34 @@ function loanStateForCycle({ loans, cycleStart, startDay, isLocked, cutLines }) 
   return out;
 }
 
+// The month right after an open month: left_before is that month computed
+// left_after (Due-capped), not a naive re-walk. prevCuts is the previous
+// month result loan_cuts. A loan starting this month keeps its full amount;
+// one that started earlier and is absent from prevCuts had nothing left.
+function loanStateFromPrev({ loans, cycleStart, cutLines, prevCuts }) {
+  const target = dateStr(cycleStart);
+  const after = new Map((prevCuts || []).map((c) => [Number(c.loan_id), toPaise(c.left_after)]));
+  const explicit = new Map();
+  for (const l of (cutLines || [])) {
+    if (dateStr(l.cycle_start) !== target) continue;
+    const id = Number(l.loan_id);
+    explicit.set(id, (explicit.get(id) || 0) + toPaise(l.amount));
+  }
+  const out = [];
+  for (const loan of (loans || [])) {
+    const first = dateStr(loan.start_cycle);
+    if (!first || first > target) continue;
+    const id = Number(loan.id);
+    let leftP;
+    if (after.has(id)) leftP = after.get(id);
+    else if (first === target) leftP = toPaise(loan.amount);
+    else continue;
+    if (leftP <= 0) continue;
+    out.push({ id, instalment: rupees(toPaise(loan.instalment)), left_before: rupees(leftP), explicit_cut: explicit.has(id) ? rupees(explicit.get(id)) : null });
+  }
+  return out;
+}
+
 // Open loans of a person with every loan_cut line they have (dates as text).
 async function loadLoans(db, userId) {
   const loans = await db.prepare(`
@@ -85,4 +115,4 @@ async function loanLeft(db, loanId) {
   return Math.max(0, toPaise(loan.amount) - Number(cut.p));
 }
 
-module.exports = { loanStateForCycle, loadLoans, lockLoans, loanLeft };
+module.exports = { loanStateFromPrev, loanStateForCycle, loadLoans, lockLoans, loanLeft };

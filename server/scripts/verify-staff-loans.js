@@ -752,6 +752,29 @@ check('FF re-review: an open month that earns less than the instalment hands its
   eq(Number(second.due), Math.round((Number(second.earned) + Number(second.carried) - Number(second.loan_cut_total)) * 100) / 100, 'second Due adds up');
 });
 
+check('FF re-review 2: a small loan with a short first month is still listed in the 3rd open month, and an explicit cut there counts', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan Small' });
+  await db.prepare('UPDATE employee_salaries SET pay_account_from = CAST(? AS date) WHERE user_id = ?').run(M.prev2, e);
+  await db.prepare(`
+    INSERT INTO pay_day_marks (user_id, date, mark, set_by)
+    SELECT ?, d::date, 'present', ? FROM generate_series(CAST(? AS date), CAST(? AS date) + 2, interval '1 day') d
+  `).run(e, c.owner, M.prev2, M.prev2);
+  const g = await give(c, e, { amount: 2000, instalment: 1000, first_cycle_start: M.prev2 });
+  eq(g.status, 201, 'give ' + JSON.stringify(g.body));
+  const id = g.body.data.loan_id;
+  const first = (await cycleOf(c, e, M.prev2)).result;
+  const second = (await cycleOf(c, e, M.prev)).result;
+  assert(Number(first.loan_cuts[0].amount) < 1000, 'short first month');
+  const third = (await cycleOf(c, e, M.cur)).result;
+  eq(third.loan_cuts.length, 1, 'loan still listed in the 3rd month');
+  eq(third.loan_cuts[0].left_before, second.loan_cuts[0].left_after, '3rd left_before = 2nd left_after');
+  assert(Number(third.loan_cuts[0].left_before) > 0, 'money still owed');
+  await db.prepare("INSERT INTO pay_lines (user_id, cycle_start, kind, amount, reason, loan_id, created_by) VALUES (?, CAST(? AS date), 'loan_cut', 0, 'Loan instalment', ?, ?)").run(e, M.cur, id, c.owner);
+  const skipped = (await cycleOf(c, e, M.cur)).result;
+  eq([skipped.loan_cuts[0].amount, skipped.loan_cuts[0].edited], [0, true], 'explicit cut in the 3rd month honoured');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };
