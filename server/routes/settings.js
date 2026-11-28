@@ -181,6 +181,13 @@ router.put(
         }
       }
 
+      // Riders must add a km reading to clock in and out: only off or on.
+      if (Object.prototype.hasOwnProperty.call(settings, 'rider_km_required')) {
+        const v = String(settings.rider_km_required == null ? '' : settings.rider_km_required).trim();
+        if (v !== '0' && v !== '1') return res.status(400).json({ success: false, message: 'Pick on or off.' });
+        settings.rider_km_required = v;
+      }
+
       const billErr = normalizeBillSettings(settings);
       if (billErr) return res.status(400).json({ success: false, message: billErr });
       const limitErr = normalizeStaffMoneyLimits(settings);
