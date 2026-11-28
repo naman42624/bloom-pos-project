@@ -1399,6 +1399,8 @@ function ensureCompatibilityColumns() {
   runPsql('CREATE INDEX IF NOT EXISTS idx_staff_loans_user ON staff_loans(user_id)');
   ensureColumn('pay_lines', 'loan_id', 'INTEGER');
   ensureColumn('salary_advances', 'loan_id', 'INTEGER');
+  ensureColumn('staff_loans', 'client_ref', 'VARCHAR(64)');
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_loans_client_ref ON staff_loans(user_id, client_ref) WHERE client_ref IS NOT NULL');
 
   ensureColumn('product_materials', 'notes', 'TEXT');
   ensureColumn('product_materials', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');

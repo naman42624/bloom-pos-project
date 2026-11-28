@@ -1480,8 +1480,17 @@ const PAY_SALARY_EXPENSE_MESSAGE = 'This is a salary payment on the pay account.
 async function isPayAccountSalary(tx, expenseId) {
   return !!(await tx.prepare('SELECT 1 AS x FROM pay_lines WHERE expense_id = ? LIMIT 1').get(expenseId));
 }
+// Staff loans (staff pay PR 5): the loan money out, the money paid back, and
+// the expense of an advance that became a loan all belong to the pay account.
+const LOAN_EXPENSE_MESSAGE = 'This is a staff loan on the pay account. Change it there.';
+const LOAN_ADVANCE_MESSAGE = (name) => `This advance is now a loan on ${name}'s pay account.`;
+async function isLoanExpense(tx, expenseId) {
+  return !!(await tx.prepare('SELECT 1 AS x FROM staff_loans WHERE expense_id = ? OR close_expense_id = ? LIMIT 1').get(expenseId, expenseId));
+}
 async function assertNotOnPayAccount(tx, expenseId, advance) {
   if (await isPayAccountSalary(tx, expenseId)) throw httpError(409, PAY_SALARY_EXPENSE_MESSAGE);
+  if (await isLoanExpense(tx, expenseId)) throw httpError(409, LOAN_EXPENSE_MESSAGE);
+  if (advance && advance.loan_id) throw httpError(409, LOAN_ADVANCE_MESSAGE(await payAccountName(tx, advance.user_id)));
   if (await advanceOnPayCarry(tx, advance)) throw httpError(409, ON_PAY_ACCOUNT_ADVANCE_MESSAGE(await payAccountName(tx, advance.user_id)));
 }
 async function auditAdvance(tx, advanceId, userId, action, before, after) {
