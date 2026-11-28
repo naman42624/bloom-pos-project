@@ -311,6 +311,37 @@ test('kmRateProblem and usualHomeProblem match the server', () => {
   assert.ok(k.usualHomeProblem('8.55'));
 });
 
+// ─── rider km place: step helpers ───
+const ARR_BLOCK = 'Your Arriving bike meter reading is missing. Tap Add km reading at the top, or ask the counter to add it.';
+test('meterStepFor: null when not required or no status', () => {
+  assert.strictEqual(k.meterStepFor(null, 'clock_in'), null);
+  assert.strictEqual(k.meterStepFor({ required: false }, 'clock_in'), null);
+  assert.strictEqual(k.meterStepFor({ required: false }, 'clock_out'), null);
+});
+test('meterStepFor: clock_in asks for Arriving unless already added', () => {
+  assert.deepStrictEqual(k.meterStepFor({ required: true, has_arrive: false }, 'clock_in'), { kind: 'arrive' });
+  assert.strictEqual(k.meterStepFor({ required: true, has_arrive: true }, 'clock_in'), null);
+});
+test('meterStepFor: clock_out blocked without Arriving, else Going home', () => {
+  assert.deepStrictEqual(k.meterStepFor({ required: true, has_arrive: false, has_leave: false }, 'clock_out'), { blocked: ARR_BLOCK });
+  assert.deepStrictEqual(k.meterStepFor({ required: true, has_arrive: true, has_leave: false }, 'clock_out'), { kind: 'leave' });
+  assert.strictEqual(k.meterStepFor({ required: true, has_arrive: true, has_leave: true }, 'clock_out'), null);
+});
+test('showKmBanner', () => {
+  assert.strictEqual(k.showKmBanner({ required: true, clocked_in: true, has_arrive: false }), true);
+  assert.strictEqual(k.showKmBanner({ required: true, clocked_in: true, has_arrive: true }), false);
+  assert.strictEqual(k.showKmBanner({ required: false, clocked_in: true, has_arrive: false }), false);
+  assert.strictEqual(k.showKmBanner({ required: true, clocked_in: false, has_arrive: false }), false);
+  assert.strictEqual(k.showKmBanner(null), false);
+});
+test('riderTodayLine: none / arrived only / both', () => {
+  assert.strictEqual(k.riderTodayLine({}), 'Not arrived yet');
+  assert.strictEqual(k.riderTodayLine({ today_arrive: { meter: 12340, read_at: '2026-11-28 09:12:00' } }),
+    'Arrived 12,340 · 9:12 am · Going home: not yet');
+  assert.strictEqual(k.riderTodayLine({ today_arrive: { meter: 12340, read_at: '2026-11-28 09:12:00' }, today_leave: { meter: 12402, read_at: '2026-11-28 18:00:00' } }),
+    'Arrived 12,340 · 9:12 am · Going home 12,402');
+});
+
 let failed = 0;
 for (const t of tests) {
   try { t.fn(); console.log(`ok   ${t.name}`); } catch (e) { failed++; console.log(`FAIL ${t.name}: ${e.message}`); }
