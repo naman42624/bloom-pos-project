@@ -835,6 +835,14 @@ class ApiService {
     return this.request(`/expenses/${id}`, { method: 'DELETE' });
   }
 
+  // Owner only: an old Cash/UPI expense was really a salary advance.
+  // preview: true checks it and lists salary paid since, without saving.
+  markExpenseSalaryAdvance(id, { employee_id, preview } = {}) {
+    const body = { employee_id };
+    if (preview) body.preview = true;
+    return this.request(`/expenses/${id}/salary-advance`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
   getExpenseSummary(params = {}) {
     const query = new URLSearchParams(params).toString();
     return this.request(`/expenses/summary${query ? `?${query}` : ''}`);
@@ -1421,6 +1429,20 @@ class ApiService {
   }
 
   // ─── Salary Management ───────────────────────────────────
+  // Whose pay I may see: { all: true } for the owner, else { all: false, ids } (own id first).
+  getPayAccess() {
+    return this.request('/staff/pay-access');
+  }
+
+  // Owner only: the people whose pay a manager may see.
+  getPayViewers(managerId) {
+    return this.request(`/staff/pay-viewers/${managerId}`);
+  }
+
+  setPayViewers(managerId, employeeIds) {
+    return this.request(`/staff/pay-viewers/${managerId}`, { method: 'PUT', body: JSON.stringify({ employee_ids: employeeIds }) });
+  }
+
   getSalaries(params = {}) {
     const q = new URLSearchParams(params).toString();
     return this.request(`/staff/salaries${q ? `?${q}` : ''}`);
@@ -1430,13 +1452,20 @@ class ApiService {
     return this.request('/staff/salaries', { method: 'POST', body: JSON.stringify(data) });
   }
 
+  // Owner only. advanceLimit: number, or null to use the shop limit.
+  setAdvanceLimit(userId, advanceLimit) {
+    return this.request(`/staff/salaries/${userId}/advance-limit`, { method: 'PUT', body: JSON.stringify({ advance_limit: advanceLimit }) });
+  }
+
   getSalaryHistory(userId) {
     return this.request(`/staff/salaries/${userId}/history`);
   }
 
   // ─── Staff money (salary advance, shopping money, shop owes) ─────
   // A 409 from giveAdvance/giveShoppingMoney carries needs_pin in the thrown
-  // error's body: err.body.needs_pin ('over_day' | 'over_month' | 'self').
+  // error's body: err.body.needs_pin ('over_day' | 'over_month' | 'self'; newer apps also
+  // accept 'over_limit'). Advances over a limit answer 'over_day' with generic copy that names no
+  // amount; shopping money answers 'over_day' with its daily copy.
   getStaffMoneyPeople(params = {}) {
     return this.request(`/staff-money/people?${new URLSearchParams(params).toString()}`);
   }
@@ -1534,6 +1563,72 @@ class ApiService {
 
   getMyStaffMoney() {
     return this.request('/staff-money/mine');
+  }
+
+  // ─── Staff pay account (owner; getMyPay is the person's own payslip) ─────
+  // start is an optional cycle start 'YYYY-MM-DD'. Server messages are shown as they come.
+  getPayCard(userId) {
+    return this.request(`/pay/card/${userId}`);
+  }
+
+  setPayCard(userId, body) {
+    return this.request(`/pay/card/${userId}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+
+  getPayPeople() {
+    return this.request('/pay/people');
+  }
+
+  getPayCycle(userId, start) {
+    return this.request(`/pay/${userId}/cycle${start ? `?start=${encodeURIComponent(start)}` : ''}`);
+  }
+
+  // mark: 'present' | 'half' | 'leave' | 'absent', or null to clear the day.
+  setPayMark(userId, date, mark) {
+    return this.request(`/pay/${userId}/marks`, { method: 'PUT', body: JSON.stringify({ date, mark }) });
+  }
+
+  addPayLine(userId, body) {
+    return this.request(`/pay/${userId}/lines`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  removePayLine(id) {
+    return this.request(`/pay/lines/${id}`, { method: 'DELETE' });
+  }
+
+  // body: { cycle_start, amount, method, expected_due, take_shopping?, apply_km? }
+  payNow(userId, body) {
+    return this.request(`/pay/${userId}/pay`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  // body: { cycle_start, leave_choice }
+  lockPayCycle(userId, body) {
+    return this.request(`/pay/${userId}/lock`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  // Staff loans (owner). Server messages are shown as they come.
+  giveLoan(userId, body) {
+    return this.request(`/pay/${userId}/loans`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  loanFromAdvance(userId, body) {
+    return this.request(`/pay/${userId}/loans/from-advance`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  setLoanCut(loanId, body) {
+    return this.request(`/pay/loans/${loanId}/cut`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+
+  closeLoan(loanId, body) {
+    return this.request(`/pay/loans/${loanId}/close`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  getMyPay(start) {
+    return this.request(`/pay/mine${start ? `?start=${encodeURIComponent(start)}` : ''}`);
+  }
+
+  getPayslip(userId, start) {
+    return this.request(`/pay/${userId}/payslip${start ? `?start=${encodeURIComponent(start)}` : ''}`);
   }
 
   payBackOwes(id, data) {

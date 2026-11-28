@@ -168,10 +168,9 @@ check('checkApprover rules', async () => {
 });
 
 check('needsPinMessage copy', async () => {
-  const m = sm.needsPinMessage('over_day', { limits, kind: 'advance' });
-  assert(m.includes('₹500 daily advance limit') && m.includes('PIN'), m);
-  const m2 = sm.needsPinMessage('over_month', { name: 'Ramesh', limits });
-  assert(m2.startsWith('That would take Ramesh over the ₹2,000 monthly advance limit'), m2);
+  const m = sm.needsPinMessage('over_day', { limits, kind: 'shopping' });
+  assert(m.includes('₹1,000 daily shopping money limit') && m.includes('PIN'), m);
+  eq(sm.needsPinMessage('over_limit', { limits, kind: 'advance' }), sm.OVER_LIMIT_MESSAGE, 'advance over limit');
   eq(sm.needsPinMessage('self', {}), 'A manager or owner needs to confirm money for yourself.', 'self');
 });
 
@@ -346,7 +345,7 @@ check('B2: over the day limit needs a PIN (409, spec copy); wrong PIN refused; m
   const r = await give(c.counter, { user_id: c.r1, amount: amt });
   eq(r.status, 409, 'status ' + JSON.stringify(r.body));
   eq(r.body.needs_pin, 'over_day', 'reason');
-  eq(r.body.message, `That's more than the ₹${c.limits.advanceDay.toLocaleString('en-IN')} daily advance limit. A manager or owner can confirm with their PIN.`, 'copy');
+  eq(r.body.message, sm.OVER_LIMIT_MESSAGE, 'copy');
   const bad = await give(c.counter, { user_id: c.r1, amount: amt, approver_id: c.mgr, approver_pin: '0000' });
   eq(bad.status, 401, 'wrong pin');
   assert(/^That PIN didn't match\. \d+ tries left\.$/.test(bad.body.message), 'wrong pin copy ' + bad.body.message);
@@ -384,8 +383,8 @@ check('B2: over the month limit needs a PIN with the spec copy', async () => {
   createdAdvanceIds.push(seeded.id);
   const r = await give(c.counter, { user_id: c.r3, amount: 2, payment_method: 'upi' });
   eq(r.status, 409, 'status ' + JSON.stringify(r.body));
-  eq(r.body.needs_pin, 'over_month', 'reason');
-  eq(r.body.message, `That would take VerifySM over the ₹${c.limits.advanceMonth.toLocaleString('en-IN')} monthly advance limit. A manager or owner can confirm with their PIN.`, 'copy');
+  eq(r.body.needs_pin, 'over_day', 'reason');
+  eq(r.body.message, sm.OVER_LIMIT_MESSAGE, 'copy');
 });
 
 check('B2: counter staff money for themselves needs a PIN', async () => {
@@ -1417,7 +1416,7 @@ const lockedCount = async (id) => {
   return r.close_count_locked == null ? null : Number(r.close_count_locked);
 };
 
-check('Fix I1: unpaid_after only for owner, manager or the person themself', async () => {
+check('Fix I1: unpaid_after only for owner, a manager allowed to see that pay, or the person themself', async () => {
   const c = await getCast();
   const u = await freshPerson();
   const byCounter = await give(c.counter, { user_id: u, amount: 10, payment_method: 'upi' });
@@ -1426,9 +1425,19 @@ check('Fix I1: unpaid_after only for owner, manager or the person themself', asy
   const byOwner = await give(c.owner, { user_id: u, amount: 10, payment_method: 'upi' });
   eq(byOwner.status, 201, 'owner gives');
   eq(byOwner.body.data.unpaid_after, 20, 'owner sees unpaid_after');
-  const byMgr = await give(c.mgr, { user_id: u, amount: 10, payment_method: 'upi' });
-  eq(byMgr.status, 201, 'manager gives');
-  eq(byMgr.body.data.unpaid_after, 30, 'manager sees unpaid_after');
+  // Pay visibility (2026-11-19): a manager sees it only for people the owner switched on.
+  const hidden = await give(c.mgr, { user_id: u, amount: 10, payment_method: 'upi' });
+  eq(hidden.status, 201, 'manager gives');
+  eq('unpaid_after' in hidden.body.data, false, 'manager without pay access sees no unpaid_after');
+  const db = await getDb();
+  await db.prepare('INSERT INTO pay_viewers (manager_id, employee_id, created_by) VALUES (?, ?, ?)').run(c.mgr, u, c.owner);
+  try {
+    const byMgr = await give(c.mgr, { user_id: u, amount: 10, payment_method: 'upi' });
+    eq(byMgr.status, 201, 'manager gives');
+    eq(byMgr.body.data.unpaid_after, 40, 'manager allowed to see pay sees unpaid_after');
+  } finally {
+    await db.prepare('DELETE FROM pay_viewers WHERE manager_id = ? AND employee_id = ?').run(c.mgr, u);
+  }
   const self = await give(c.mgr, { user_id: c.mgr, amount: 10, payment_method: 'upi' });
   eq(self.status, 201, 'manager self ' + JSON.stringify(self.body));
   assert(typeof self.body.data.unpaid_after === 'number', 'the person themself sees unpaid_after');

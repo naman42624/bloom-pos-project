@@ -12,6 +12,8 @@ const {
 } = require('../utils/expense-items');
 
 const { previousRange, changePct, round2, lastMonths, SIGNED_AMOUNT, EXPENSE_ROW_SELECT, normalizeExpenseRow } = require('../utils/expense-book');
+const { ADVANCE_METHODS } = require('../utils/advance-payout');
+const { payVisibleIds, salarySqlFilter } = require('../utils/pay-access');
 
 const router = express.Router();
 
@@ -65,6 +67,7 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     const { location_id, category, start_date, end_date, employee_id, item_id, created_by, given_to_user_id } = req.query;
     const q = String(req.query.q || '').trim().slice(0, 80);
     const isBoss = isBossRole(req.user.role);
+    const visible = await payVisibleIds(db, req.user);
 
     // register_opened_at/register_closed_at let the client show which
     // session an expense belongs to (multiple sessions a day are normal).
@@ -96,9 +99,10 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     if (item_id) { sql += ' AND e.item_id = ?'; params.push(Number(item_id)); }
     if (created_by) { sql += ' AND e.created_by = ?'; params.push(Number(created_by)); }
     if (given_to_user_id) { sql += ' AND e.given_to_user_id = ?'; params.push(Number(given_to_user_id)); }
-    if (!isBoss && (q || employee_id || given_to_user_id)) {
+    if (q || employee_id || given_to_user_id) {
       // A search or filter must not reveal what a hidden salary row says.
-      sql += " AND (e.category <> 'salary' OR e.employee_id = ?)"; params.push(req.user.id);
+      const f = salarySqlFilter(visible);
+      sql += f.sql; params.push(...f.params);
     }
     if (q) {
       const like = `%${q.toLowerCase().replace(/[\\%_]/g, (c) => '\\' + c)}%`;
@@ -114,7 +118,7 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     let truncated = false;
     if (isBoss && expenses.length > CAP) { truncated = true; expenses = expenses.slice(0, CAP); }
 
-    const normalizedExpenses = expenses.map(normalizeExpenseRow).map((r) => (isBoss ? r : hideSalaryNames(r, req.user.id)));
+    const normalizedExpenses = expenses.map(normalizeExpenseRow).map((r) => hideSalaryNames(r, visible, req.user));
 
     // Calculate totals using numeric amounts so the client always receives numbers.
     const total = normalizedExpenses.reduce((sum, expense) => sum + (expense.is_return ? -expense.amount : expense.amount), 0);
@@ -145,12 +149,35 @@ const BAD_PHOTO_MESSAGE = 'That photo could not be used. Take the photo again.';
 const isBossRole = (role) => role === 'owner' || role === 'manager';
 // Counter staff never log a Salary expense; they use Salary advance instead.
 const SALARY_ADVANCE_MESSAGE = 'Use Salary advance for money given to staff.';
-// Other people's salary rows, as counter staff see them: no names at all.
-function hideSalaryNames(row, viewerId) {
-  if (row.category !== 'salary' || Number(row.employee_id) === Number(viewerId)) return row;
+const SALARY_HIDDEN_PERSON_MESSAGE = "You can't pay this person's salary. Ask the owner.";
+const EXPENSE_NOT_FOUND_MESSAGE = 'This expense was not found. It may have been removed already — pull down to refresh.';
+// A manager changing a salary row they may not see: treated as not there.
+// Only managers: counter staff are limited to their own rows by other rules
+// (their own advance to a coworker must stay removable), and a row the
+// manager created themself (an advance they gave) stays theirs to fix.
+async function salaryRowHidden(db, user, row) {
+  if (!row || row.category !== 'salary' || user.role !== 'manager') return false;
+  if (Number(row.created_by) === Number(user.id)) return false;
+  const visible = await payVisibleIds(db, user);
+  return visible !== 'all' && !(row.employee_id != null && visible.includes(Number(row.employee_id)));
+}
+// A manager pointing a salary row at a person whose pay they may not see.
+async function salaryTargetHidden(db, user, employeeId) {
+  if (user.role !== 'manager' || employeeId == null || employeeId === '') return false;
+  const visible = await payVisibleIds(db, user);
+  return visible !== 'all' && !visible.includes(Number(employeeId));
+}
+// Salary rows of people whose pay the viewer may not see (and salary rows
+// with no person): amount kept, no names at all. visible from payVisibleIds.
+// A manager still sees a row they created (same carve-out as salaryRowHidden:
+// they gave it, so they already know, and can fix it).
+function hideSalaryNames(row, visible, viewer) {
+  if (visible === 'all' || row.category !== 'salary') return row;
+  if (row.employee_id != null && visible.includes(Number(row.employee_id))) return row;
+  if (viewer && viewer.role === 'manager' && Number(row.created_by) === Number(viewer.id)) return row;
   return {
     ...row,
-    description: 'Salary advance',
+    description: 'Staff pay',
     note: null,
     item_id: null,
     item_name: null,
@@ -194,7 +221,9 @@ function readGivenTo(b) {
 async function loadExpenseRow(db, id) {
   const row = await db.prepare(`
     SELECT e.*, l.name as location_name, u.name as created_by_name,
-           ei.name as item_name, gu.name as given_to_user_name, pb.name as paid_by_user_name
+           ei.name as item_name, gu.name as given_to_user_name, pb.name as paid_by_user_name,
+             CASE WHEN EXISTS (SELECT 1 FROM salary_advances sa WHERE sa.expense_id = e.id AND sa.source = 'old_expense'
+                               AND sa.status = 'approved' AND COALESCE(sa.repaid_amount, 0) = 0) THEN 1 ELSE 0 END AS old_expense_advance
     FROM expenses e
     JOIN locations l ON e.location_id = l.id
     JOIN users u ON e.created_by = u.id
@@ -213,6 +242,7 @@ async function loadExpenseRow(db, id) {
     register_id: row.register_id == null ? null : Number(row.register_id),
     paid_by_user_id: row.paid_by_user_id == null ? null : Number(row.paid_by_user_id),
     given_to_display: given_to_user_name || row.given_to_name || null,
+    old_expense_advance: Number(row.old_expense_advance) === 1,
   };
 }
 
@@ -285,10 +315,12 @@ async function rememberAfterSave(itemId, saved) {
 const BOSS_ONLY = [authenticate, authorize('owner', 'manager')];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-async function sumByItem(db, from, to, locationId) {
+async function sumByItem(db, from, to, locationId, visible) {
   const params = [from, to];
   let loc = '';
   if (locationId) { loc = ' AND e.location_id = ?'; params.push(locationId); }
+  const pay = salarySqlFilter(visible);
+  loc += pay.sql; params.push(...pay.params);
   // Rows of a merged item count under the item it was merged into.
   const rows = await db.prepare(`
     SELECT e.category, COALESCE(ei.merged_into, e.item_id) AS item_id,
@@ -323,7 +355,8 @@ router.get('/summary-by-item', ...BOSS_ONLY, async (req, res, next) => {
       prev = previousRange(from, to);
     }
     const db = await getAsyncDb();
-    const [cur, before] = await Promise.all([sumByItem(db, from, to, locationId), sumByItem(db, prev.from, prev.to, locationId)]);
+    const visible = await payVisibleIds(db, req.user);
+    const [cur, before] = await Promise.all([sumByItem(db, from, to, locationId, visible), sumByItem(db, prev.from, prev.to, locationId, visible)]);
 
     // One row per category and item over both periods, so an item that
     // stopped being bought still shows (amount 0, previous_amount X).
@@ -411,8 +444,11 @@ router.get('/items/:id/history', ...BOSS_ONLY, async (req, res, next) => {
       const p = [id, id, a, b];
       if (location_id) { w += ' AND e.location_id = ?'; p.push(Number(location_id)); }
       if (given_to_user_id) { w += ' AND e.given_to_user_id = ?'; p.push(Number(given_to_user_id)); }
+      w += pay.sql; p.push(...pay.params);
       return { w, p };
     };
+    const visible = await payVisibleIds(db, req.user);
+    const pay = salarySqlFilter(visible);
     const strip = whereFor(windowStart, today);
     const list = whereFor(start, end);
 
@@ -1220,6 +1256,12 @@ router.post(
       if (category === 'salary' && !employee_id) {
         return res.status(400).json({ success: false, message: 'Select which employee this salary payment is for.' });
       }
+      if (category === 'salary') {
+        const visible = await payVisibleIds(adb, req.user);
+        if (visible !== 'all' && !visible.includes(Number(employee_id))) {
+          return res.status(403).json({ success: false, message: SALARY_HIDDEN_PERSON_MESSAGE });
+        }
+      }
 
       if (category === 'salary' && employee_id) {
         // Same overlap-safety principle as POST /staff/payroll/disburse's
@@ -1392,7 +1434,7 @@ async function moveDrawer(tx, registerId, delta, { shiftLock = false } = {}) {
 // Locks the expense and the shop's open register, then checks who may touch it.
 async function loadForChange(tx, expenseId, user) {
   const expense = await tx.prepare('SELECT * FROM expenses WHERE id = ? FOR UPDATE').get(expenseId);
-  if (!expense) throw httpError(404, 'This expense was not found. It may have been removed already — pull down to refresh.');
+  if (!expense || await salaryRowHidden(tx, user, expense)) throw httpError(404, EXPENSE_NOT_FOUND_MESSAGE);
   const openRegister = await lockOpenRegister(tx, expense.location_id);
   const isBoss = user.role === 'owner' || user.role === 'manager';
   if (!isBoss) {
@@ -1439,12 +1481,62 @@ const pickAudit = (e) => ({
 // changing its amount moves the advance, anything that would break the link
 // is refused, and nothing changes once payroll took any of it.
 const ADVANCE_LINK_MESSAGE = 'Remove it and give the advance again.';
+// A marked old expense: the person is changed with its own button, and
+// giving the advance again would take the money out twice.
+const OLD_ADVANCE_LINK_MESSAGE = 'To give this advance to someone else, tap Change who this advance is for.';
 const ADVANCE_TAKEN_MESSAGE = "This advance was already taken from pay, so it can't be changed or removed.";
 const centsOf = (n) => Math.round((Number(n) || 0) * 100);
 const advanceTaken = (adv) => adv.status === 'repaid' || centsOf(adv.repaid_amount) > 0;
 // Locked before the expense and the register (money row first).
 async function lockLinkedAdvance(tx, expenseId) {
   return (await tx.prepare('SELECT * FROM salary_advances WHERE expense_id = ? FOR UPDATE').get(expenseId)) || null;
+}
+// Pay account (PR 4, spec 13.6): an advance counted in a locked pay month
+// (its snapshot lists the advance) can no longer change through its expense.
+const PAY_LOCKED_MESSAGE = "This month's pay is closed. Add a correction on next month's pay instead.";
+async function advanceInLockedPayCycle(tx, advance) {
+  if (!advance) return false;
+  const rows = await tx.prepare('SELECT snapshot FROM pay_cycles WHERE user_id = ? AND locked_at IS NOT NULL').all(advance.user_id);
+  return rows.some((r) => {
+    let snap = null;
+    try { snap = JSON.parse(r.snapshot || '{}'); } catch { return false; }
+    const listed = [].concat(snap && snap.counted_advance_ids || [], snap && snap.carry_advance_ids || []);
+    return listed.some((id) => Number(id) === Number(advance.id));
+  });
+}
+// Final review I2: an advance listed on any of its person's opening carry
+// lines is frozen there; changing it here would leave the carry wrong.
+const ON_PAY_ACCOUNT_ADVANCE_MESSAGE = (name) => `This advance is on ${name}'s pay account. Add a correction there instead.`;
+async function advanceOnPayCarry(tx, advance) {
+  if (!advance) return false;
+  const lines = await tx.prepare("SELECT advance_ids FROM pay_lines WHERE user_id = ? AND kind = 'carry'").all(advance.user_id);
+  return lines.some((l) => {
+    let list = [];
+    try { list = JSON.parse(l.advance_ids || '[]'); } catch { return false; }
+    return Array.isArray(list) && list.some((id) => Number(id) === Number(advance.id));
+  });
+}
+async function payAccountName(tx, userId) {
+  const u = await tx.prepare('SELECT name FROM users WHERE id = ?').get(userId);
+  return (u && u.name) || 'this person';
+}
+// Final review I6: the Salary expense a pay account Pay wrote belongs to that pay line.
+const PAY_SALARY_EXPENSE_MESSAGE = 'This is a salary payment on the pay account. Add a correction there instead.';
+async function isPayAccountSalary(tx, expenseId) {
+  return !!(await tx.prepare('SELECT 1 AS x FROM pay_lines WHERE expense_id = ? LIMIT 1').get(expenseId));
+}
+// Staff loans (staff pay PR 5): the loan money out, the money paid back, and
+// the expense of an advance that became a loan all belong to the pay account.
+const LOAN_EXPENSE_MESSAGE = 'This is a staff loan on the pay account. Change it there.';
+const LOAN_ADVANCE_MESSAGE = (name) => `This advance is now a loan on ${name}'s pay account.`;
+async function isLoanExpense(tx, expenseId) {
+  return !!(await tx.prepare('SELECT 1 AS x FROM staff_loans WHERE expense_id = ? OR close_expense_id = ? LIMIT 1').get(expenseId, expenseId));
+}
+async function assertNotOnPayAccount(tx, expenseId, advance) {
+  if (await isPayAccountSalary(tx, expenseId)) throw httpError(409, PAY_SALARY_EXPENSE_MESSAGE);
+  if (await isLoanExpense(tx, expenseId)) throw httpError(409, LOAN_EXPENSE_MESSAGE);
+  if (advance && advance.loan_id) throw httpError(409, LOAN_ADVANCE_MESSAGE(await payAccountName(tx, advance.user_id)));
+  if (await advanceOnPayCarry(tx, advance)) throw httpError(409, ON_PAY_ACCOUNT_ADVANCE_MESSAGE(await payAccountName(tx, advance.user_id)));
 }
 async function auditAdvance(tx, advanceId, userId, action, before, after) {
   await tx.prepare(`
@@ -1531,6 +1623,186 @@ async function unsettleBill(tx, mo, owes, expense, userId) {
     JSON.stringify({ status, settled_amount: newSettledP / 100, expense_id: Number(expense.id), amount: amtP / 100, owes: owesChange }));
 }
 
+// ─── POST /api/expenses/:id/salary-advance ───────────────────
+// Owner only (PR 2). An old plain Cash/UPI expense was really money given to
+// an employee: it becomes the same salary expense payAdvance writes, plus an
+// approved advance (source old_expense) that Payroll cuts. No drawer move:
+// the cash left the drawer when the expense was first saved.
+// The same route changes who an untaken old_expense advance is for.
+const OLD_ADV_TOO_OLD_MESSAGE = 'Only expenses from the last 60 days can be marked as a salary advance.';
+const OLD_ADV_METHOD_MESSAGE = 'Only a Cash or UPI expense can be marked as a salary advance.';
+const OLD_ADV_NOT_PLAIN_MESSAGE = "This expense is linked to shopping money, a km account or money the shop owes, so it can't be marked as a salary advance.";
+const OLD_ADV_RETURN_MESSAGE = "A return can't be marked as a salary advance.";
+const OLD_ADV_ALREADY_MESSAGE = 'This is already a salary entry. Pull down to refresh.';
+const OLD_ADV_PERSON_MESSAGE = 'Pick the employee this money was given to.';
+const OLD_ADV_OWNER_ONLY_MESSAGE = 'Only the owner can change or remove this salary advance.';
+const oldAdvSamePersonMessage = (name) => `This advance is already for ${name}.`;
+const OLD_ADV_REASON = 'Old expense marked as salary advance';
+const OLD_ADV_MAX_DAYS = 60;
+const PAYROLL_ROLES = ['manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'];
+const SALARY_ADVANCE_PREFIX = 'Salary advance — ';
+
+// PUT and DELETE: an advance the owner made from an old expense is changed
+// or removed by the owner only (whoever logged the expense can not undo it).
+function assertOldAdvanceOwner(advance, user) {
+  if (advance && advance.source === 'old_expense' && user.role !== 'owner') {
+    throw httpError(403, OLD_ADV_OWNER_ONLY_MESSAGE);
+  }
+}
+
+// "Salary advance — <name> (was: <old>)" plus the note, composed the same
+// way every other row is, so a later note edit replaces the note cleanly.
+function oldAdvanceDescription(name, wasBase, note) {
+  const was = String(wasBase || '').trim();
+  return composeDescription(`${SALARY_ADVANCE_PREFIX}${name}${was ? ` (was: ${was})` : ''}`, note);
+}
+
+async function checkPerson(db, rawEmployeeId) {
+  const employeeId = Number(rawEmployeeId);
+  if (!Number.isInteger(employeeId) || employeeId <= 0) throw httpError(400, OLD_ADV_PERSON_MESSAGE);
+  const employee = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ?').get(employeeId);
+  if (!employee || !Number(employee.is_active) || !PAYROLL_ROLES.includes(employee.role)) {
+    throw httpError(400, OLD_ADV_PERSON_MESSAGE);
+  }
+  return { id: Number(employee.id), name: employee.name };
+}
+
+// Every rule, in one place. With lock: money rows first (advance, then shop
+// owes), then the expense, as everywhere in this file. Returns
+// { mode: 'mark' | 'repoint', expense, employee, advance } or throws.
+async function checkOldAdvance(db, expenseId, rawEmployeeId, { lock }) {
+  const forUpdate = lock ? ' FOR UPDATE' : '';
+  const lockedAdvance = lock ? await lockLinkedAdvance(db, expenseId) : null;
+  const owes = lock
+    ? await lockLinkedOwes(db, expenseId)
+    : ((await db.prepare("SELECT id FROM shop_owes WHERE expense_id = ? AND source = 'own_pocket' LIMIT 1").get(expenseId)) || null);
+  // Shop-local day (todayStr), never the DB CURRENT_DATE.
+  const expense = await db.prepare(`
+    SELECT e.*, TO_CHAR(e.expense_date, 'YYYY-MM-DD') AS day_str,
+           CASE WHEN e.expense_date >= CAST(? AS date) - ${OLD_ADV_MAX_DAYS} THEN 1 ELSE 0 END AS recent
+      FROM expenses e WHERE e.id = ?${forUpdate}
+  `).get(localToday(), expenseId);
+  if (!expense) throw httpError(404, EXPENSE_NOT_FOUND_MESSAGE);
+  // Read again under the expense lock: a call that won the race has committed by now.
+  const seen = (await db.prepare('SELECT * FROM salary_advances WHERE expense_id = ? ORDER BY id LIMIT 1').get(expenseId)) || null;
+  // Only an advance held locked from the start may be re-pointed (never one that appeared mid-call).
+  const advance = lock ? lockedAdvance : seen;
+
+  if (expense.category === 'salary' && advance && advance.source === 'old_expense') {
+    if (advanceTaken(advance)) throw httpError(400, ADVANCE_TAKEN_MESSAGE);
+    if (advance.status !== 'approved') throw httpError(409, OLD_ADV_ALREADY_MESSAGE);
+    const employee = await checkPerson(db, rawEmployeeId);
+    if (employee.id === Number(advance.user_id)) throw httpError(400, oldAdvSamePersonMessage(employee.name));
+    return { mode: 'repoint', expense, employee, advance };
+  }
+  if (seen || lockedAdvance || expense.category === 'salary') throw httpError(409, OLD_ADV_ALREADY_MESSAGE);
+  if (Number(expense.recent) !== 1) throw httpError(400, OLD_ADV_TOO_OLD_MESSAGE);
+  if (expense.is_return) throw httpError(400, OLD_ADV_RETURN_MESSAGE);
+  if (!ADVANCE_METHODS.includes(expense.payment_method)) throw httpError(400, OLD_ADV_METHOD_MESSAGE);
+  if (expense.money_out_id != null || expense.km_settlement_id != null || owes) throw httpError(400, OLD_ADV_NOT_PLAIN_MESSAGE);
+  const employee = await checkPerson(db, rawEmployeeId);
+  return { mode: 'mark', expense, employee, advance: null };
+}
+
+// The "(was: ...)" part of a converted row, without its note.
+async function wasPartOf(db, expense, advance) {
+  const head = stripNote(expense.description || '', expense.note);
+  const old = await db.prepare('SELECT name FROM users WHERE id = ?').get(advance.user_id);
+  const oldHead = `${SALARY_ADVANCE_PREFIX}${old ? old.name : ''}`;
+  const m = head.startsWith(oldHead) ? /^ \(was: ([\s\S]*)\)$/.exec(head.slice(oldHead.length)) : null;
+  if (m) return m[1];
+  const i = head.indexOf(' (was: ');
+  return i >= 0 && head.endsWith(')') ? head.slice(i + 7, -1) : '';
+}
+
+// The day a salary payment was made, in shop-local days. paid_at is a
+// timestamp (read as UTC) on most databases and a plain date on some.
+function paidOnDay(p) {
+  const v = p.paid_at || p.created_at;
+  if (!v) return null;
+  if (v instanceof Date) return localToday(v);
+  return String(v).slice(0, 10);
+}
+
+router.post('/:id/salary-advance', authenticate, authorize('owner'), async (req, res, next) => {
+  try {
+    const expenseId = Number(req.params.id);
+    if (!Number.isInteger(expenseId) || expenseId <= 0) throw httpError(404, EXPENSE_NOT_FOUND_MESSAGE);
+    const employeeIdIn = req.body ? req.body.employee_id : undefined;
+    const adb = await getAsyncDb();
+
+    if (req.body && req.body.preview === true) {
+      const { expense, employee } = await checkOldAdvance(adb, expenseId, employeeIdIn, { lock: false });
+      const pays = await adb.prepare(`
+        SELECT id, paid_at, created_at, net_amount FROM salary_payments
+         WHERE user_id = ? AND COALESCE(status, 'paid') <> 'cancelled'
+      `).all(employee.id);
+      const after = pays
+        .map((p) => ({ id: Number(p.id), paid_on: paidOnDay(p), net_amount: Number(p.net_amount) || 0 }))
+        .filter((p) => p.paid_on && p.paid_on >= expense.day_str)
+        .sort((a, b) => (a.paid_on === b.paid_on ? b.id - a.id : (a.paid_on < b.paid_on ? 1 : -1)));
+      return res.json({
+        success: true,
+        data: {
+          expense_id: expenseId, amount: Number(expense.amount), expense_date: expense.day_str,
+          employee, salary_paid_after: after,
+        },
+      });
+    }
+
+    const advanceId = await withMoneyTx(async (tx) => {
+      const { mode, expense, employee, advance } = await checkOldAdvance(tx, expenseId, employeeIdIn, { lock: true });
+
+      if (mode === 'repoint') {
+        const description = oldAdvanceDescription(employee.name, await wasPartOf(tx, expense, advance), expense.note);
+        await tx.prepare('UPDATE expenses SET employee_id = ?, given_to_user_id = ?, given_to_name = NULL, description = ? WHERE id = ?')
+          .run(employee.id, employee.id, description, expenseId);
+        const after = { ...expense, employee_id: employee.id, given_to_user_id: employee.id, given_to_name: null, description };
+        await auditExpense(tx, expenseId, req.user.id, 'expense_edit', pickAudit(expense), pickAudit(after));
+        await tx.prepare('UPDATE salary_advances SET user_id = ? WHERE id = ?').run(employee.id, advance.id);
+        await auditAdvance(tx, advance.id, req.user.id, 'salary_advance_person_changed',
+          pickAdvance(advance), pickAdvance({ ...advance, user_id: employee.id }));
+        return Number(advance.id);
+      }
+
+      const description = oldAdvanceDescription(employee.name, stripNote(expense.description || '', expense.note), expense.note);
+      // Only the salary shape changes; amount, method, day, register, note,
+      // photo and who added it stay as they were. No cash_registers write.
+      await tx.prepare(`
+        UPDATE expenses SET category = 'salary', employee_id = ?, given_to_user_id = ?, given_to_name = NULL,
+          item_id = NULL, description = ?
+        WHERE id = ?
+      `).run(employee.id, employee.id, description, expenseId);
+      const after = { ...expense, category: 'salary', employee_id: employee.id, given_to_user_id: employee.id, given_to_name: null, item_id: null, description };
+      await auditExpense(tx, expenseId, req.user.id, 'expense_marked_salary_advance', pickAudit(expense), pickAudit(after));
+
+      const amount = Number(expense.amount);
+      const row = await tx.prepare(`
+        INSERT INTO salary_advances (user_id, amount, repaid_amount, reason, status, approved_by, given_by, source,
+          payment_method, location_id, expense_id, date)
+        VALUES (?, ?, 0, ?, 'approved', ?, ?, 'old_expense', ?, ?, ?, CAST(? AS date))
+      `).run(employee.id, amount, OLD_ADV_REASON, req.user.id, expense.created_by,
+        expense.payment_method, expense.location_id, expenseId, expense.day_str);
+      const id = Number(row.lastInsertRowid);
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('salary_advance', ?, ?, 'salary_advance_given', NULL, ?, CURRENT_TIMESTAMP)
+      `).run(id, req.user.id, JSON.stringify({
+        user_id: employee.id, amount, payment_method: expense.payment_method, location_id: Number(expense.location_id),
+        given_by: Number(expense.created_by), approved_by: Number(req.user.id), source: 'old_expense',
+        expense_id: expenseId, register_id: null, date: expense.day_str,
+      }));
+      return id;
+    });
+
+    const expense = await loadExpenseRow(adb, expenseId);
+    res.json({ success: true, data: { expense, advance_id: advanceId } });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, message: err.message });
+    next(err);
+  }
+});
+
 // ─── PUT /api/expenses/:id ───────────────────────────────────
 router.put(
   '/:id',
@@ -1562,7 +1834,19 @@ router.put(
       // Checks before the item is resolved, so a refused change never
       // creates an item. The transaction below checks again under locks.
       const current = await adb.prepare('SELECT id, location_id, created_by, expense_date, item_id, note, description, category, employee_id, payment_method, paid_by_user_id, given_to_user_id, given_to_name FROM expenses WHERE id = ?').get(expenseId);
-      if (!current) return res.status(404).json({ success: false, message: 'This expense was not found. It may have been removed already — pull down to refresh.' });
+      if (!current) return res.status(404).json({ success: false, message: EXPENSE_NOT_FOUND_MESSAGE });
+      if (await salaryRowHidden(adb, req.user, current)) {
+        return res.status(404).json({ success: false, message: EXPENSE_NOT_FOUND_MESSAGE });
+      }
+      const repointsSalary = (row) => (row.category === 'salary' || req.body.category === 'salary')
+        && has('employee_id') && Number(req.body.employee_id || 0) !== Number(row.employee_id || 0);
+      if (repointsSalary(current) && await salaryTargetHidden(adb, req.user, req.body.employee_id)) {
+        return res.status(403).json({ success: false, message: SALARY_HIDDEN_PERSON_MESSAGE });
+      }
+      if (req.user.role !== 'owner' && current.category === 'salary') {
+        // Checked again under the lock (assertOldAdvanceOwner).
+        assertOldAdvanceOwner(await adb.prepare('SELECT source FROM salary_advances WHERE expense_id = ? LIMIT 1').get(expenseId), req.user);
+      }
       if (!isBoss && Number(current.created_by) !== Number(req.user.id)) {
         return res.status(403).json({ success: false, message: NOT_YOURS_MESSAGE });
       }
@@ -1646,9 +1930,15 @@ router.put(
 
       const updated = await withMoneyTx(async (tx) => {
         const advance = await lockLinkedAdvance(tx, expenseId);
+        assertOldAdvanceOwner(advance, req.user);
+        await assertNotOnPayAccount(tx, expenseId, advance);
+        if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
         const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
         const owes = await lockLinkedOwes(tx, expenseId);
         const { expense, openRegister, oldRegisterId } = await loadForChange(tx, expenseId, req.user);
+        if (repointsSalary(expense) && await salaryTargetHidden(tx, req.user, req.body.employee_id)) {
+          throw httpError(403, SALARY_HIDDEN_PERSON_MESSAGE);
+        }
         const nv = {
           category: has('category') ? req.body.category : (wantsItem ? item.category : expense.category),
           amount: has('amount') ? Math.round(Number(req.body.amount) * 100) / 100 : Number(expense.amount),
@@ -1689,7 +1979,7 @@ router.put(
             || Number(nv.given_to_user_id) !== Number(advance.user_id)
             || nv.is_return
             || !['cash', 'upi'].includes(nv.payment_method);
-          if (breaksLink) throw httpError(400, ADVANCE_LINK_MESSAGE);
+          if (breaksLink) throw httpError(400, advance.source === 'old_expense' ? OLD_ADVANCE_LINK_MESSAGE : ADVANCE_LINK_MESSAGE);
           const moneyMoved = centsOf(nv.amount) !== centsOf(expense.amount) || nv.payment_method !== expense.payment_method;
           if (moneyMoved && advanceTaken(advance)) throw httpError(400, ADVANCE_TAKEN_MESSAGE);
         }
@@ -1754,7 +2044,8 @@ router.put(
               if (!newRegisterId) throw registerClosedError();
             }
           }
-          const lockOpt = { shiftLock: !!advance };
+          // An old expense marked as an advance never moved a locked count, so its edits do not either.
+          const lockOpt = { shiftLock: !!advance && advance.source !== 'old_expense' };
           if (oldRegisterId && oldRegisterId === newRegisterId) {
             await moveDrawer(tx, oldRegisterId, newEffect - oldEffect, lockOpt);
           } else {
@@ -1852,6 +2143,9 @@ router.delete('/:id', authenticate, authorize('owner', 'manager', 'employee', 'c
     const expenseId = Number(req.params.id);
     await withMoneyTx(async (tx) => {
       const advance = await lockLinkedAdvance(tx, expenseId);
+      assertOldAdvanceOwner(advance, req.user);
+      await assertNotOnPayAccount(tx, expenseId, advance);
+      if (await advanceInLockedPayCycle(tx, advance)) throw httpError(409, PAY_LOCKED_MESSAGE);
       const moneyOut = await lockLinkedMoneyOut(tx, expenseId);
       const overspend = await lockOverspendOwes(tx, moneyOut);
       const owes = await lockLinkedOwes(tx, expenseId);
@@ -1867,7 +2161,7 @@ router.delete('/:id', authenticate, authorize('owner', 'manager', 'employee', 'c
       // A shopping money bill: its amount is still with that person again.
       if (moneyOut) await unsettleBill(tx, moneyOut, overspend, expense, req.user.id);
       // Put the cash back on the session it came out of.
-      await moveDrawer(tx, oldRegisterId, -drawerEffect(expense), { shiftLock: !!advance });
+      await moveDrawer(tx, oldRegisterId, -drawerEffect(expense), { shiftLock: !!advance && advance.source !== 'old_expense' });
       if (advance && advance.status === 'approved') {
         // Removing the advance expense cancels the advance (spec 5.3).
         await tx.prepare("UPDATE salary_advances SET status = 'cancelled' WHERE id = ?").run(advance.id);
@@ -1890,14 +2184,21 @@ router.get('/summary', authenticate, authorize('owner', 'manager', 'employee', '
     const db = await getAsyncDb();
     const { location_id, start_date, end_date } = req.query;
 
-    let sql = 'SELECT category, SUM(CASE WHEN is_return = 1 THEN -amount ELSE amount END) as total, COUNT(*) as count FROM expenses WHERE 1=1';
+    let sql = 'SELECT e.category, SUM(CASE WHEN e.is_return = 1 THEN -e.amount ELSE e.amount END) as total, COUNT(*) as count FROM expenses e WHERE 1=1';
     const params = [];
 
-    if (location_id) { sql += ' AND location_id = ?'; params.push(location_id); }
-    if (start_date) { sql += ' AND expense_date >= ?'; params.push(start_date); }
-    if (end_date) { sql += ' AND expense_date <= ?'; params.push(end_date); }
+    if (location_id) { sql += ' AND e.location_id = ?'; params.push(location_id); }
+    if (start_date) { sql += ' AND e.expense_date >= ?'; params.push(start_date); }
+    if (end_date) { sql += ' AND e.expense_date <= ?'; params.push(end_date); }
+    // Owner: all salary. Manager: allowed people only. Others: no salary.
+    if (req.user.role === 'manager') {
+      const pay = salarySqlFilter(await payVisibleIds(db, req.user));
+      sql += pay.sql; params.push(...pay.params);
+    } else if (req.user.role !== 'owner') {
+      sql += " AND e.category <> 'salary'";
+    }
 
-    sql += ' GROUP BY category ORDER BY total DESC';
+    sql += ' GROUP BY e.category ORDER BY total DESC';
 
     const summary = await db.prepare(sql).all(...params);
     const normalizedSummary = summary.map((row) => ({

@@ -629,6 +629,17 @@ function ensureCoreTables() {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  // Pay visibility (additive): which employees a manager may see pay for.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_viewers (
+      id SERIAL PRIMARY KEY,
+      manager_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      employee_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_by INT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(manager_id, employee_id)
+    )
+  `);
   ensureColumn('sales', 'client_ref', 'VARCHAR(64)');
   runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_created_by_client_ref ON sales(created_by, client_ref) WHERE client_ref IS NOT NULL');
   runPsql(`INSERT INTO settings (key, value, description) SELECT 'discount_helper_threshold', COALESCE((SELECT value FROM settings WHERE key = 'discount_manager_threshold'), '20'), 'Largest discount percent a helper can give without a PIN override' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'discount_helper_threshold')`);
@@ -1119,6 +1130,8 @@ function ensureCompatibilityColumns() {
   ensureColumn('salary_advances', 'source', 'VARCHAR(30)');
   ensureColumn('salary_advances', 'payment_method', 'VARCHAR(30)');
   ensureColumn('salary_advances', 'location_id', 'INTEGER REFERENCES locations(id) ON DELETE SET NULL');
+  // Per-person monthly advance limit (owner sets it). NULL = use the shop limit.
+  ensureColumn('employee_salaries', 'advance_limit', 'NUMERIC(10,2)');
   ensureColumn('salary_advances', 'expense_id', 'INTEGER REFERENCES expenses(id) ON DELETE SET NULL');
   // Expense change and remove look up the linked advance by expense_id.
   runPsql('CREATE INDEX IF NOT EXISTS idx_salary_advances_expense ON salary_advances(expense_id)');
@@ -1299,6 +1312,108 @@ function ensureCompatibilityColumns() {
   ]) {
     runPsql(`INSERT INTO settings (key, value, description) VALUES ('${k}', '${v}', '${d}') ON CONFLICT (key) DO NOTHING`);
   }
+
+  // ─── Staff pay account (PR 4, plan 2026-11-19-pay-account) ─
+  // All additive. Existing salary rows default to leaves 0 and cycle day 1
+  // and stay off the account (pay_account_from NULL) until the owner moves
+  // each person, so todays payroll is unchanged for everyone else.
+  ensureColumn('employee_salaries', 'paid_leaves_per_month', 'INTEGER DEFAULT 0');
+  ensureColumn('employee_salaries', 'cycle_start_day', 'INTEGER DEFAULT 1');
+  ensureColumn('employee_salaries', 'payday', 'INTEGER');
+  ensureColumn('employee_salaries', 'pay_start_date', 'DATE');
+  ensureColumn('employee_salaries', 'pay_end_date', 'DATE');
+  ensureColumn('employee_salaries', 'pay_account_from', 'DATE');
+  ensureColumn('employee_salaries', 'next_monthly_salary', 'NUMERIC(10,2)');
+  ensureColumn('employee_salaries', 'next_salary_from', 'DATE');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_lines (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      cycle_start DATE NOT NULL,
+      kind VARCHAR(20) NOT NULL,
+      amount NUMERIC(10,2) NOT NULL,
+      method VARCHAR(20),
+      expense_id INTEGER,
+      salary_payment_id INTEGER,
+      register_id INTEGER,
+      location_id INTEGER,
+      reason TEXT,
+      advance_ids TEXT,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_pay_lines_user_cycle ON pay_lines(user_id, cycle_start)');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_cycles (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      cycle_start DATE NOT NULL,
+      cycle_end DATE NOT NULL,
+      locked_at TIMESTAMP,
+      locked_by INTEGER,
+      leave_choice VARCHAR(10),
+      leave_carried NUMERIC(5,1) DEFAULT 0,
+      closing_balance NUMERIC(10,2),
+      snapshot TEXT,
+      UNIQUE(user_id, cycle_start)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_day_marks (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      date DATE NOT NULL,
+      mark VARCHAR(10) NOT NULL,
+      set_by INTEGER,
+      set_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, date)
+    )
+  `);
+  // Salary steps (final review C1): the salary from a pay month on. The
+  // salary for a month is the latest step on or before its start; with no
+  // step, the old monthly_salary and next_* columns still decide.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS pay_salary_steps (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      from_date DATE NOT NULL,
+      monthly_salary NUMERIC(10,2) NOT NULL,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT NOW(),
+      UNIQUE(user_id, from_date)
+    )
+  `);
+  // Staff loans (staff pay PR 5): money lent to staff, taken back by monthly
+  // loan_cut lines in the pay month. status: open, repaid, written_off.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS staff_loans (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      amount NUMERIC(10,2) NOT NULL,
+      instalment NUMERIC(10,2) NOT NULL,
+      start_cycle DATE NOT NULL,
+      status VARCHAR(12) NOT NULL DEFAULT 'open',
+      from_advance_id INTEGER,
+      method VARCHAR(20),
+      expense_id INTEGER,
+      register_id INTEGER,
+      location_id INTEGER,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      closed_at TIMESTAMP,
+      closed_by INTEGER,
+      close_how VARCHAR(12),
+      close_amount NUMERIC(10,2),
+      close_expense_id INTEGER,
+      close_reason TEXT
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_staff_loans_user ON staff_loans(user_id)');
+  ensureColumn('pay_lines', 'loan_id', 'INTEGER');
+  ensureColumn('salary_advances', 'loan_id', 'INTEGER');
+  ensureColumn('staff_loans', 'client_ref', 'VARCHAR(64)');
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_loans_client_ref ON staff_loans(user_id, client_ref) WHERE client_ref IS NOT NULL');
 
   ensureColumn('product_materials', 'notes', 'TEXT');
   ensureColumn('product_materials', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');

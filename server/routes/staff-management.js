@@ -4,6 +4,7 @@ const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withMoneyTx, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { nowLocal, todayStr } = require('../utils/time');
+const { payVisibleIds, canSeePay } = require('../utils/pay-access');
 const { computeShiftWork, findPartialDays, normalizeSegments, matchSegmentForTime, lateMinutesFor, timestampToMinutes } = require('../utils/shift-work');
 const { hasOpenRegister, lockOpenRegister, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { createNotification } = require('./notifications');
@@ -12,6 +13,96 @@ const { payrollShopping, remainingPaise } = require('../utils/staff-money');
 const { payrollKm, lockCarryForPayroll, applyCarryAtPayroll, SETTLE_MSG: KM_MSG } = require('../utils/rider-km-data');
 
 router.use(authenticate);
+
+// ═══════════════════════════════════════════════════════════════
+// PAY VIEWERS (owner picks whose pay a manager may see)
+// ═══════════════════════════════════════════════════════════════
+const PAY_PICKABLE_ROLES = ['manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner', 'helper'];
+
+router.get('/pay-viewers/:managerId', authorize('owner'), async (req, res) => {
+  try {
+    const db = await getAsyncDb();
+    const managerId = Number(req.params.managerId);
+    const mgr = Number.isInteger(managerId)
+      ? await db.prepare("SELECT id FROM users WHERE id = ? AND role = 'manager' AND is_active = 1").get(managerId)
+      : null;
+    if (!mgr) return res.status(400).json({ success: false, message: 'Pick a manager.' });
+    const rows = await db.prepare(`
+      SELECT pv.employee_id, u.name, u.role, u.is_active
+        FROM pay_viewers pv LEFT JOIN users u ON u.id = pv.employee_id
+       WHERE pv.manager_id = ? ORDER BY pv.employee_id
+    `).all(managerId);
+    // people: names for the saved ids, so the owner can switch off someone
+    // who left the shop or stopped working (pickable false).
+    res.json({
+      success: true,
+      data: {
+        employee_ids: rows.map((r) => Number(r.employee_id)),
+        people: rows.map((r) => ({
+          id: Number(r.employee_id), name: r.name || null, role: r.role || null,
+          pickable: !!r.is_active && PAY_PICKABLE_ROLES.includes(r.role),
+        })),
+      },
+    });
+  } catch (error) {
+    console.error('Get pay viewers error:', error);
+    res.status(500).json({ success: false, message: 'Could not load this list. Try again.' });
+  }
+});
+
+router.put('/pay-viewers/:managerId', authorize('owner'), async (req, res) => {
+  try {
+    const managerId = Number(req.params.managerId);
+    const raw = req.body && req.body.employee_ids;
+    if (!Array.isArray(raw)) return res.status(400).json({ success: false, message: 'One of those people can\'t be picked. Refresh and try again.' });
+    let ids = [...new Set(raw.map(Number))];
+    const result = await withTransaction(async (tx) => {
+      const mgr = Number.isInteger(managerId)
+        ? await tx.prepare("SELECT id FROM users WHERE id = ? AND role = 'manager' AND is_active = 1").get(managerId)
+        : null;
+      if (!mgr) return { error: 'Pick a manager.' };
+      if (ids.some((i) => !Number.isInteger(i) || i <= 0)) return { error: 'One of those people can\'t be picked. Refresh and try again.' };
+      const before = (await tx.prepare('SELECT employee_id FROM pay_viewers WHERE manager_id = ? ORDER BY employee_id').all(managerId)).map((r) => Number(r.employee_id));
+      if (ids.length) {
+        const ok = new Set((await tx.prepare(
+          `SELECT id FROM users WHERE is_active = 1 AND role IN (${PAY_PICKABLE_ROLES.map(() => '?').join(',')}) AND id IN (${ids.map(() => '?').join(',')})`
+        ).all(...PAY_PICKABLE_ROLES, ...ids)).map((r) => Number(r.id)));
+        // A new id must be pickable. An id already saved that has since left
+        // or changed role is dropped quietly, so the owner is never locked out.
+        if (ids.some((i) => !ok.has(i) && !before.includes(i))) return { error: 'One of those people can\'t be picked. Refresh and try again.' };
+        ids = ids.filter((i) => ok.has(i));
+      }
+      await tx.prepare('DELETE FROM pay_viewers WHERE manager_id = ?').run(managerId);
+      for (const id of ids) {
+        await tx.prepare('INSERT INTO pay_viewers (manager_id, employee_id, created_by) VALUES (?, ?, ?)').run(managerId, id, req.user.id);
+      }
+      const after = [...ids].sort((a, b) => a - b);
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('pay_viewers', ?, ?, 'pay_viewers_set', ?, ?, CURRENT_TIMESTAMP)
+      `).run(managerId, req.user.id, JSON.stringify({ employee_ids: before }), JSON.stringify({ employee_ids: after }));
+      return { employee_ids: after };
+    });
+    if (result.error) return res.status(400).json({ success: false, message: result.error });
+    res.json({ success: true, data: { employee_ids: result.employee_ids } });
+  } catch (error) {
+    console.error('Set pay viewers error:', error);
+    res.status(500).json({ success: false, message: 'Could not save this list. Try again.' });
+  }
+});
+
+// Whose pay the caller may see: { all: true } for the owner, else the ids
+// (their own first). The app uses it to decide what to show.
+router.get('/pay-access', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), async (req, res) => {
+  try {
+    const db = await getAsyncDb();
+    const visible = await payVisibleIds(db, req.user);
+    res.json({ success: true, data: visible === 'all' ? { all: true, ids: [] } : { all: false, ids: visible } });
+  } catch (error) {
+    console.error('Get pay access error:', error);
+    res.status(500).json({ success: false, message: 'Could not load this. Try again.' });
+  }
+});
 
 // ═══════════════════════════════════════════════════════════════
 // EMPLOYEE SHIFTS / SCHEDULES
@@ -169,6 +260,14 @@ router.delete('/shifts/:id', authorize('owner', 'manager'), (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 
 // Get salaries — owner sees all, staff sees own
+// The advance limit is for the owner only. Every non-owner return in the
+// GET /salaries route must go through withoutOwnerOnly.
+function withoutOwnerOnly(row) {
+  if (!row) return row;
+  const { advance_limit, ...rest } = row;
+  return rest;
+}
+
 router.get('/salaries', authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), async (req, res) => {
   try {
     const db = await getAsyncDb();
@@ -209,7 +308,28 @@ router.get('/salaries', authorize('owner', 'manager', 'employee', 'counter_staff
       WHERE es.user_id = ?
     `).get(req.user.id);
 
-    res.json({ success: true, data: { salary: salary || null } });
+    if (req.user.role === 'manager') {
+      // Managers also see the people the owner switched on for them (never the
+      // owner-only advance limit)
+      const allowed = (await payVisibleIds(db, req.user)).filter(id => id !== Number(req.user.id));
+      const salaries = allowed.length ? await db.prepare(`
+        SELECT es.*, u.name as user_name, u.phone as user_phone, u.role as user_role,
+               up.name as updater_name,
+               COALESCE((
+                 SELECT SUM(sa.amount - sa.repaid_amount) FROM salary_advances sa
+                 WHERE sa.user_id = es.user_id AND sa.status = 'approved' AND sa.repaid_amount < sa.amount
+               ), 0) as pending_advance_amount
+        FROM employee_salaries es
+        JOIN users u ON es.user_id = u.id
+        LEFT JOIN users up ON es.updated_by = up.id
+        WHERE u.role IN ('manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner') AND u.is_active = 1
+          AND es.user_id IN (${allowed.map(() => '?').join(',')})
+        ORDER BY u.name
+      `).all(...allowed) : [];
+      return res.json({ success: true, data: { salary: salary ? withoutOwnerOnly(salary) : null, salaries: salaries.map(withoutOwnerOnly) } });
+    }
+
+    res.json({ success: true, data: { salary: salary ? withoutOwnerOnly(salary) : null } });
   } catch (error) {
     console.error('Get salaries error:', error);
     res.status(500).json({ success: false, message: 'Failed to get salaries.' });
@@ -232,6 +352,17 @@ router.post('/salaries', authorize('owner'), (req, res) => {
     }
 
     const existing = db.prepare('SELECT * FROM employee_salaries WHERE user_id = ?').get(user_id);
+
+    // Pay account (final review M7): the salary of a person on it changes
+    // only on the salary card (PUT /api/pay/card), which applies it from the
+    // next pay month.
+    if (existing && existing.pay_account_from) {
+      const samePay = Math.round(Number(monthly_salary) * 100) === Math.round(Number(existing.monthly_salary) * 100);
+      const sameType = (salary_type || 'monthly') === existing.salary_type;
+      if (!samePay || !sameType) {
+        return res.status(409).json({ success: false, message: 'This person is on the pay account. Change their salary on the salary card.' });
+      }
+    }
 
     if (existing) {
       // Record history
@@ -270,6 +401,58 @@ router.post('/salaries', authorize('owner'), (req, res) => {
   } catch (error) {
     console.error('Set salary error:', error);
     res.status(500).json({ success: false, message: 'Failed to set salary.' });
+  }
+});
+
+// Set a person's monthly advance limit — Owner only. Empty clears it (shop limit applies).
+const LIMIT_INPUT_MESSAGE = 'Type the monthly advance limit in rupees, or leave it empty to use the shop limit.';
+const LIMIT_NO_SALARY_MESSAGE = 'Set a salary for this person first, then their advance limit.';
+const LIMIT_CLEAR = Symbol('clear');
+const LIMIT_BAD = Symbol('bad');
+function parseAdvanceLimit(v) {
+  if (v === undefined || v === null) return LIMIT_CLEAR;
+  let n;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (t === '') return LIMIT_CLEAR;
+    if (!/^\d+(\.\d{1,2})?$/.test(t)) return LIMIT_BAD;
+    n = Number(t);
+  } else if (typeof v === 'number') {
+    n = v;
+  } else {
+    return LIMIT_BAD;
+  }
+  if (!Number.isFinite(n) || n < 0 || n > 10000000) return LIMIT_BAD;
+  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) return LIMIT_BAD;
+  return Math.round(n * 100) / 100;
+}
+
+router.put('/salaries/:userId/advance-limit', authorize('owner'), async (req, res) => {
+  try {
+    const limit = parseAdvanceLimit(req.body ? req.body.advance_limit : undefined);
+    if (limit === LIMIT_BAD) return res.status(400).json({ success: false, message: LIMIT_INPUT_MESSAGE });
+    if (!/^[1-9]\d*$/.test(String(req.params.userId))) {
+      return res.status(400).json({ success: false, message: LIMIT_NO_SALARY_MESSAGE });
+    }
+    const userId = Number(req.params.userId);
+    const value = limit === LIMIT_CLEAR ? null : limit;
+    const out = await withMoneyTx(async (tx) => {
+      const row = await tx.prepare('SELECT advance_limit FROM employee_salaries WHERE user_id = ? FOR UPDATE').get(userId);
+      if (!row) return null;
+      const before = row.advance_limit === null || row.advance_limit === undefined ? null : Number(row.advance_limit);
+      await tx.prepare('UPDATE employee_salaries SET advance_limit = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?')
+        .run(value, req.user.id, userId);
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('employee_salary', ?, ?, 'advance_limit_set', ?, ?, CURRENT_TIMESTAMP)
+      `).run(userId, req.user.id, JSON.stringify({ advance_limit: before }), JSON.stringify({ advance_limit: value }));
+      return true;
+    });
+    if (!out) return res.status(400).json({ success: false, message: LIMIT_NO_SALARY_MESSAGE });
+    res.json({ success: true, data: { user_id: userId, advance_limit: value } });
+  } catch (error) {
+    console.error('Set advance limit error:', error);
+    res.status(500).json({ success: false, message: 'Could not save the advance limit. Please try again.' });
   }
 });
 
@@ -686,6 +869,7 @@ router.put('/payroll/attendance-day', authorize('owner'), async (req, res) => {
 });
 
 const STALE_TAKE_MESSAGE = 'Shopping money changed since you calculated — tap Calculate again.';
+const PAY_ACCOUNT_MESSAGE = (name) => `${name} is on the new pay account. Pay from Pay account → ${name}.`;
 const BAD_TAKE_MESSAGE = "The shopping money amount didn't come through right — tap Calculate again.";
 const TAKE_NET_MESSAGE = "The pay amount doesn't take off the shopping money — tap Calculate again.";
 const KM_RIDER_ONLY_MESSAGE = 'The km balance is only for riders. Untick it and pay again.';
@@ -698,13 +882,15 @@ const kmError = (status, message, code) => Object.assign(new Error(message), { s
 // takes from this same payment. No drawer move: the cash left the drawer at
 // hand-out. payment_method shopping_money (no drawer query counts it) and no
 // expense link (removing an expense can never cancel it).
-async function takeShoppingFromPay(db, { userId, lines, totalPaise, paymentId, ownerId }) {
+// date: the advance date (default today). The pay account dates it inside
+// the cycle being paid so the take counts in that cycle.
+async function takeShoppingFromPay(db, { userId, lines, totalPaise, paymentId, ownerId, date }) {
   const amount = totalPaise / 100;
   const adv = await db.prepare(`
     INSERT INTO salary_advances (user_id, amount, reason, status, approved_by, given_by, source,
       payment_method, location_id, expense_id, date)
     VALUES (?, ?, ?, 'approved', ?, ?, 'shopping_money', 'shopping_money', ?, NULL, CAST(? AS date))
-  `).run(userId, amount, 'Shopping money taken from pay', ownerId, ownerId, lines[0].location_id, todayStr());
+  `).run(userId, amount, 'Shopping money taken from pay', ownerId, ownerId, lines[0].location_id, date || todayStr());
   const advanceId = Number(adv.lastInsertRowid);
   const reason = `Taken from pay (salary payment #${paymentId})`;
   for (const line of lines) {
@@ -747,6 +933,16 @@ router.post('/payroll/disburse', authorize('owner'), async (req, res) => {
 
     if (!user_id || !period_start || !period_end || net_amount === undefined) {
       return res.status(400).json({ success: false, message: 'Missing required fields.' });
+    }
+
+    // Someone on the new pay account is paid from Pay account only (PR 4).
+    // Checked before any write.
+    const onAccount = await (await getAsyncDb()).prepare(`
+      SELECT u.name FROM employee_salaries s JOIN users u ON u.id = s.user_id
+      WHERE s.user_id = ? AND s.pay_account_from IS NOT NULL LIMIT 1
+    `).get(Number(user_id) || 0);
+    if (onAccount) {
+      return res.status(409).json({ success: false, message: PAY_ACCOUNT_MESSAGE(onAccount.name) });
     }
 
     // Take from pay (spec 5.6): the request carries the open shopping money
@@ -1009,7 +1205,13 @@ router.get('/payroll/history', authorize('owner', 'manager', 'employee', 'counte
     let where = [];
     const params = [];
 
-    if (req.user.role !== 'owner') {
+    if (req.user.role === 'manager' && user_id && Number(user_id) !== Number(req.user.id)) {
+      if (!(await canSeePay(db, req.user, user_id))) {
+        return res.status(403).json({ success: false, message: "You can't see this person's pay. Ask the owner." });
+      }
+      where.push('sp.user_id = ?');
+      params.push(Number(user_id));
+    } else if (req.user.role !== 'owner') {
       where.push('sp.user_id = ?');
       params.push(req.user.id);
     } else if (user_id) {
@@ -1039,3 +1241,8 @@ router.get('/payroll/history', authorize('owner', 'manager', 'employee', 'counte
 });
 
 module.exports = router;
+// Reused by the pay account (routes/pay.js).
+module.exports.takeShoppingFromPay = takeShoppingFromPay;
+module.exports.PAYROLL_MESSAGES = {
+  STALE_TAKE_MESSAGE, BAD_TAKE_MESSAGE, KM_RIDER_ONLY_MESSAGE, PAY_ACCOUNT_MESSAGE,
+};
