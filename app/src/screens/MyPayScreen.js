@@ -16,7 +16,7 @@ import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../constants/t
 import { extractShopDateKey } from '../utils/datetime';
 import {
   shortDay, cycleLabel, dueLine, breakdownRows, daysToShow, dayRowLabel, dayName,
-  payslipNeighbours, rowSignText, serverWords,
+  payslipNeighbours, rowSignText, serverWords, loanLeftTotal,
 } from '../utils/payAccount';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -26,6 +26,7 @@ const CAPTIONS = {
   Given: 'Money you already took',
   Corrections: 'Changes the owner made',
   'Rider km': 'Your km money',
+  'Loan cut': 'Paid back from your pay',
   'Leave pay': 'Pay for leave you did not take',
 };
 const TONE_COLOR = { due: Colors.primaryDark, zero: Colors.secondaryDark, over: Colors.info };
@@ -136,6 +137,9 @@ export default function MyPayScreen() {
         ))}
         {Number(r.days_cut) > 0 && (
           <Text style={styles.hint}>{r.days_cut} {Number(r.days_cut) === 1 ? 'day' : 'days'} cut</Text>
+        )}
+        {(r.loan_cuts || []).length > 0 && (
+          <Text style={styles.hint}>Loan left {inr(loanLeftTotal(r))}</Text>
         )}
         {leaveUsed > 0 && (
           <Text style={styles.hint}>{leaveUsed} paid leave {leaveUsed === 1 ? 'day' : 'days'} used</Text>

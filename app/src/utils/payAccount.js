@@ -78,11 +78,94 @@ export function breakdownRows(result) {
   signed('Carried', r.carried);
   signed('Rider km', r.km_carry);
   add('Given', r.given_total, '-');
+  add('Loan cut', r.loan_cut_total, '-');
   add('Paid', r.paid_total, '-');
   const due = toPaise(r.due);
   rows.push({ label: 'Due', amount: Math.abs(due) / 100, sign: '=' });
   return rows;
 }
+
+// ─── Loans (staff pay PR 5) ──────────────────────────────────
+// The server's own words for a cut that is refused (server/routes/pay.js).
+export const CUT_INPUT_TEXT = 'Type how much to cut this month.';
+export const LOAN_INPUT_TEXT = 'Type the loan amount and a monthly cut no bigger than the loan.';
+const cutOverLeftText = (left) => `Only ${inr(left)} is left on this loan. Cut that or less.`;
+const cutOverDueText = (max) => `Cut at most ${inr(max)} this month — the rest of this month's pay is already paid.`;
+
+// One loan on one month: 'Cut this month ₹1,000 · ₹9,000 left after this'. When the usual
+// instalment was cut down because not enough pay is left, say so.
+export function loanCutLine(cut) {
+  const c = cut || {};
+  if (toPaise(c.amount) === 0) {
+    return c.edited === false
+      ? `Nothing cut this month, no pay left · ${inr(c.left_after)} left`
+      : `Skipped this month · ${inr(c.left_after)} left`;
+  }
+  const short = !c.edited && c.instalment != null && toPaise(c.amount) < toPaise(c.instalment)
+    && toPaise(c.left_after) > 0;
+  const why = short ? ` (usually ${inr(c.instalment)}, not enough pay left)` : '';
+  return `Cut this month ${inr(c.amount)}${why} · ${inr(c.left_after)} left after this`;
+}
+
+// Total still owed on the loans listed for a month (0 when there are none).
+export function loanLeftTotal(result) {
+  const cuts = (result && result.loan_cuts) || [];
+  return cuts.reduce((s, c) => s + toPaise(c.left_after), 0) / 100;
+}
+
+// Typed cut for one loan this month. 0 skips the month. The limits are the
+// server's: at most what is left, and at most this cut plus what is still due.
+export function checkCutAmount(text, cut, due) {
+  const s = String(text == null ? '' : text).trim();
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(s)) return { ok: false, paise: null, message: CUT_INPUT_TEXT };
+  const paise = toPaise(s);
+  const c = cut || {};
+  const leftP = toPaise(c.left_before);
+  if (paise > leftP) return { ok: false, paise, message: cutOverLeftText(leftP / 100) };
+  const maxP = toPaise(c.amount) + Math.max(0, toPaise(due));
+  if (paise > maxP) return { ok: false, paise, message: cutOverDueText(maxP / 100) };
+  return { ok: true, paise, message: '' };
+}
+
+// POST /pay/:userId/loans body from the Give a loan sheet: { body } or { error }.
+export function buildLoanBody({ amountText, instalmentText, method, locationId, firstStart, clientRef }) {
+  const a = String(amountText == null ? '' : amountText).trim();
+  const i = String(instalmentText == null ? '' : instalmentText).trim();
+  const ap = AMOUNT_RE.test(a) ? toPaise(a) : 0;
+  const ip = AMOUNT_RE.test(i) ? toPaise(i) : 0;
+  if (ap <= 0 || ip <= 0 || ip > ap) return { error: LOAN_INPUT_TEXT };
+  if (!locationId) return { error: 'Pick a shop for this loan.' };
+  return {
+    body: {
+      amount: fixed2(ap), instalment: fixed2(ip), method, location_id: locationId, first_cycle_start: firstStart, client_ref: clientRef,
+    },
+  };
+}
+
+// POST /pay/:userId/loans/from-advance body: { body } or { error }.
+export function buildFromAdvanceBody({ advanceId, instalmentText, firstStart, owedAmount }) {
+  const i = String(instalmentText == null ? '' : instalmentText).trim();
+  const ip = AMOUNT_RE.test(i) ? toPaise(i) : 0;
+  if (ip <= 0 || (owedAmount != null && ip > toPaise(owedAmount))) return { error: LOAN_INPUT_TEXT };
+  return { body: { advance_id: advanceId, instalment: fixed2(ip), first_cycle_start: firstStart } };
+}
+
+// PUT /pay/loans/:id/cut body. due is the Due the screen showed.
+export function buildCutBody({ cycleStart, paise, due }) {
+  return { cycle_start: cycleStart, amount: fixed2(paise), expected_due: fixed2(toPaise(due)) };
+}
+
+// First month of a loan: the month on screen (the earliest open one) or the next.
+export function firstMonthChoices(view) {
+  const start = view && view.cycle && view.cycle.start;
+  if (!start) return [];
+  return [{ label: 'This month', start }, { label: 'Next month', start: nextCycleStart(start) }];
+}
+
+const METHOD_NAMES = { cash: 'Cash', upi: 'UPI', bank: 'Bank' };
+export const closeLoanConfirm = (left, name, method) => `${inr(left)} back from ${name} by ${METHOD_NAMES[method] || method}`;
+export const giveLoanConfirm = (amount, name, instalment, firstStart) =>
+  `Give ${inr(amount)} loan to ${name}? ${inr(instalment)} is cut each month from ${shortDay(firstStart)}.`;
 
 // ─── Salary card (owner Set Salary form) ──────────────────────
 
@@ -385,4 +468,41 @@ export function rowSignText(row, due) {
   if (!row) return '';
   if (row.sign === '=') return toPaise(due) < 0 ? '−' : '';
   return row.sign === '-' ? '−' : '+';
+}
+
+// ─── Loans: final review fixes ───────────────────────────────
+// Has the person left? Marked left, or the last pay day is before the day given.
+export function personHasLeft(view, day) {
+  if (view && view.person && view.person.left) return true;
+  const end = view && view.pay_end_date;
+  return !!(end && day && String(end) < String(day));
+}
+// "Still owed" box: money left on the loan once the person has left (before this
+// month starts), or this is the locked final month.
+export function loanStillOwed(view, result, loan) {
+  if (!(Number(loan && loan.left) > 0)) return false;
+  if (view && view.locked && result && result.final_month) return true;
+  const start = view && view.cycle && view.cycle.start;
+  return personHasLeft(view, start);
+}
+// Only an advance taken from pay can become a loan; shopping money cannot.
+export const canMakeLoan = (given) => !!given && given.source !== 'shopping_money';
+// Make-it-a-loan confirm. When the first cut is the month on screen, say so.
+export function makeLoanConfirm(amount, instalment, firstStart, cycleStart) {
+  if (firstStart && firstStart === cycleStart) {
+    return `This ${inr(amount)} advance becomes a loan. ${inr(instalment)} of it is cut from this month's pay.`;
+  }
+  return `This ${inr(amount)} advance becomes a loan. It is no longer cut from this month's pay.`;
+}
+// Paid back now confirm; adds the pay rise when this month already cuts this loan.
+export function closeLoanConfirmFull(left, name, method, cutThisMonth) {
+  const base = closeLoanConfirm(left, name, method);
+  return Number(cutThisMonth) > 0 ? `${base}. This month's pay goes up by ${inr(cutThisMonth)}.` : base;
+}
+
+// Today as YYYY-MM-DD on the device (shop day for a shop-side device).
+export function todayIso() {
+  const d = new Date();
+  const z = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
 }

@@ -292,4 +292,104 @@ t('rowSignText', () => {
   assert.strictEqual(h.rowSignText({ sign: '=' }, -5), '−');
   assert.strictEqual(h.rowSignText({ sign: '=' }, 5), '');
 });
+// ─── Loans (staff pay PR 5, Task 4) ───
+t('loanCutLine: instalment and what is left', () => {
+  assert.strictEqual(h.loanCutLine({ amount: 1000, left_after: 9000 }), 'Cut this month ₹1,000 · ₹9,000 left after this');
+  assert.strictEqual(h.loanCutLine({ amount: 126.67, instalment: 500, left_after: 873.33, edited: false }), 'Cut this month ₹126.67 (usually ₹500, not enough pay left) · ₹873.33 left after this');
+  assert.strictEqual(h.loanCutLine({ amount: 200, instalment: 500, left_after: 800, edited: true }), 'Cut this month ₹200 · ₹800 left after this');
+  assert.strictEqual(h.loanCutLine({ amount: 300, instalment: 500, left_after: 0, edited: false }), 'Cut this month ₹300 · ₹0 left after this');
+  assert.strictEqual(h.loanCutLine({ amount: 0, instalment: 100, left_after: 200, edited: false }), 'Nothing cut this month, no pay left · ₹200 left');
+  assert.strictEqual(h.loanCutLine({ amount: 0, instalment: 100, left_after: 200, edited: true }), 'Skipped this month · ₹200 left');
+});
+t('loanCutLine: a skipped month', () => {
+  assert.strictEqual(h.loanCutLine({ amount: 0, left_after: 9000 }), 'Skipped this month · ₹9,000 left');
+});
+t('checkCutAmount: over what is left uses the server words', () => {
+  const r = h.checkCutAmount('9000.01', { amount: 1000, left_before: 9000 }, 5000);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.message, 'Only ₹9,000 is left on this loan. Cut that or less.');
+});
+t('checkCutAmount: 0 skips', () => {
+  assert.deepStrictEqual(h.checkCutAmount('0', { amount: 1000, left_before: 9000 }, 5000), { ok: true, paise: 0, message: '' });
+});
+t('checkCutAmount: over what this month can take', () => {
+  // current cut 1000 + due 500 = at most 1500
+  assert.strictEqual(h.checkCutAmount('1500', { amount: 1000, left_before: 9000 }, 500).ok, true);
+  const r = h.checkCutAmount('1500.50', { amount: 1000, left_before: 9000 }, 500);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.message, "Cut at most ₹1,500 this month — the rest of this month's pay is already paid.");
+  // a negative due adds nothing: max is the current cut
+  assert.strictEqual(h.checkCutAmount('1000.01', { amount: 1000, left_before: 9000 }, -200).ok, false);
+});
+t('checkCutAmount: blank, words and 3 decimals are refused', () => {
+  for (const v of ['', 'abc', '-5', '10.123']) {
+    const r = h.checkCutAmount(v, { amount: 1000, left_before: 9000 }, 5000);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.message, 'Type how much to cut this month.');
+  }
+});
+t('breakdownRows: Loan cut sits after Given, before Paid', () => {
+  const rows = h.breakdownRows({ earned: 5000, given_total: 500, loan_cut_total: 1000, paid_total: 2000, due: 1500 });
+  assert.deepStrictEqual(rows.map((r) => r.label + r.sign + r.amount), ['Earned+5000', 'Given-500', 'Loan cut-1000', 'Paid-2000', 'Due=1500']);
+  assert.ok(!h.breakdownRows({ earned: 5000, due: 5000 }).some((r) => r.label === 'Loan cut'));
+});
+t('buildLoanBody: amounts as strings, client_ref carried', () => {
+  const r = h.buildLoanBody({ amountText: '10000', instalmentText: '1000', method: 'upi', locationId: 3, firstStart: '2026-11-01', clientRef: 'abc' });
+  assert.deepStrictEqual(r.body, { amount: '10000.00', instalment: '1000.00', method: 'upi', location_id: 3, first_cycle_start: '2026-11-01', client_ref: 'abc' });
+});
+t('buildLoanBody: refuses bad input in plain words', () => {
+  const base = { amountText: '10000', instalmentText: '1000', method: 'upi', locationId: 3, firstStart: '2026-11-01', clientRef: 'abc' };
+  assert.ok(h.buildLoanBody({ ...base, amountText: '' }).error);
+  assert.ok(h.buildLoanBody({ ...base, instalmentText: '0' }).error);
+  assert.strictEqual(h.buildLoanBody({ ...base, instalmentText: '10000.01' }).error, 'Type the loan amount and a monthly cut no bigger than the loan.');
+  assert.ok(h.buildLoanBody({ ...base, locationId: null }).error);
+});
+t('buildFromAdvanceBody', () => {
+  assert.deepStrictEqual(h.buildFromAdvanceBody({ advanceId: 7, instalmentText: '500', firstStart: '2026-11-01', owedAmount: 3000 }).body,
+    { advance_id: 7, instalment: '500.00', first_cycle_start: '2026-11-01' });
+  assert.ok(h.buildFromAdvanceBody({ advanceId: 7, instalmentText: '3000.01', firstStart: 'x', owedAmount: 3000 }).error);
+});
+t('buildCutBody', () => {
+  assert.deepStrictEqual(h.buildCutBody({ cycleStart: '2026-11-01', paise: 50000, due: 1500 }), { cycle_start: '2026-11-01', amount: '500.00', expected_due: '1500.00' });
+});
+t('firstMonthChoices: this month then next', () => {
+  assert.deepStrictEqual(h.firstMonthChoices({ cycle: { start: '2026-11-01' } }), [
+    { label: 'This month', start: '2026-11-01' }, { label: 'Next month', start: '2026-12-01' }]);
+});
+t('loanLeftTotal sums left_after; missing loan_cuts is none', () => {
+  assert.strictEqual(h.loanLeftTotal({ loan_cuts: [{ left_after: 9000 }, { left_after: 500.5 }] }), 9500.5);
+  assert.strictEqual(h.loanLeftTotal({}), 0);
+});
+t('closeLoanConfirm', () => {
+  assert.strictEqual(h.closeLoanConfirm(6000, 'Asha', 'cash'), '₹6,000 back from Asha by Cash');
+});
+t('personHasLeft: left flag, or last pay day before the day given', () => {
+  assert.strictEqual(h.personHasLeft({ person: { left: true } }, '2026-11-01'), true);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: '2026-10-31' }, '2026-11-01'), true);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: '2026-11-01' }, '2026-11-01'), false);
+  assert.strictEqual(h.personHasLeft({ person: {}, pay_end_date: null }, '2026-11-01'), false);
+});
+t('loanStillOwed: leaver on any view, or the locked final month; never with nothing left', () => {
+  const cycle = { start: '2026-11-01' };
+  const loan = { left: 6000 };
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, pay_end_date: '2026-09-20' }, {}, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: { left: true }, cycle }, {}, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, locked: true }, { final_month: true }, loan), true);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, locked: false }, { final_month: true }, loan), false);
+  assert.strictEqual(h.loanStillOwed({ person: {}, cycle, pay_end_date: '2026-09-20' }, {}, { left: 0 }), false);
+});
+t('canMakeLoan: not shopping money', () => {
+  assert.strictEqual(h.canMakeLoan({ source: 'shopping_money' }), false);
+  assert.strictEqual(h.canMakeLoan({ source: null }), true);
+  assert.strictEqual(h.canMakeLoan({ source: 'cash' }), true);
+});
+t('makeLoanConfirm: first cut this month says so', () => {
+  assert.strictEqual(h.makeLoanConfirm(3000, 500, '2026-11-01', '2026-11-01'), "This ₹3,000 advance becomes a loan. ₹500 of it is cut from this month's pay.");
+  assert.strictEqual(h.makeLoanConfirm(3000, 500, '2026-12-01', '2026-11-01'), "This ₹3,000 advance becomes a loan. It is no longer cut from this month's pay.");
+});
+t('closeLoanConfirmFull: adds the pay rise only when this month cuts the loan', () => {
+  assert.strictEqual(h.closeLoanConfirmFull(6000, 'Asha', 'cash', 0), '₹6,000 back from Asha by Cash');
+  assert.strictEqual(h.closeLoanConfirmFull(6000, 'Asha', 'cash', 1000), "₹6,000 back from Asha by Cash. This month's pay goes up by ₹1,000.");
+});
+t('todayIso is YYYY-MM-DD', () => { assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(h.todayIso())); });
 console.log(`${n}/${n} passed`);

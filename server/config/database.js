@@ -1384,6 +1384,36 @@ function ensureCompatibilityColumns() {
       UNIQUE(user_id, from_date)
     )
   `);
+  // Staff loans (staff pay PR 5): money lent to staff, taken back by monthly
+  // loan_cut lines in the pay month. status: open, repaid, written_off.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS staff_loans (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      amount NUMERIC(10,2) NOT NULL,
+      instalment NUMERIC(10,2) NOT NULL,
+      start_cycle DATE NOT NULL,
+      status VARCHAR(12) NOT NULL DEFAULT 'open',
+      from_advance_id INTEGER,
+      method VARCHAR(20),
+      expense_id INTEGER,
+      register_id INTEGER,
+      location_id INTEGER,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      closed_at TIMESTAMP,
+      closed_by INTEGER,
+      close_how VARCHAR(12),
+      close_amount NUMERIC(10,2),
+      close_expense_id INTEGER,
+      close_reason TEXT
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_staff_loans_user ON staff_loans(user_id)');
+  ensureColumn('pay_lines', 'loan_id', 'INTEGER');
+  ensureColumn('salary_advances', 'loan_id', 'INTEGER');
+  ensureColumn('staff_loans', 'client_ref', 'VARCHAR(64)');
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_loans_client_ref ON staff_loans(user_id, client_ref) WHERE client_ref IS NOT NULL');
 
   ensureColumn('product_materials', 'notes', 'TEXT');
   ensureColumn('product_materials', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');
