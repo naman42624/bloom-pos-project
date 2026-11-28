@@ -1322,6 +1322,23 @@ export default function DashboardScreen({ navigation }) {
     </View>
   );
 
+  // Riders' bike meter readings (2026-11-28, rider km place): the list of
+  // riders at this shop with today's Arriving / Going home readings. Moved
+  // here from the Shopping money card, which is about money. Counter and
+  // employee only; owner/manager reach it from the Attendance hub.
+  const renderRiderKmRow = () => (
+    <TouchableOpacity
+      style={styles.codBannerCompact}
+      onPress={() => navigation.navigate('RiderKmList', activeLocation?.id ? { locationId: activeLocation.id } : undefined)}
+      accessibilityRole="button"
+      accessibilityLabel="Rider km: today's bike meter readings"
+    >
+      <Ionicons name="bicycle-outline" size={20} color="#92400E" />
+      <Text style={styles.codBannerCompactText}>Rider km</Text>
+      <Ionicons name="chevron-forward" size={16} color="#92400E" />
+    </TouchableOpacity>
+  );
+
   // Owner/manager: the register and "Add an expense" were only inside the
   // + menu (and the owner-only Registers list further down), so a manager
   // had no visible way in (2026-11-14). Same two shortcuts counter staff
@@ -1643,6 +1660,7 @@ export default function DashboardScreen({ navigation }) {
               <Ionicons name="chevron-forward" size={16} color="#92400E" />
             </TouchableOpacity>
             {renderCustomerRows()}
+            {renderRiderKmRow()}
 
             {/* Added 2026-09-13 (staff-ux fix): evening prep planning needs
                 "what's due tomorrow morning," and this used to mean checking
@@ -1832,6 +1850,7 @@ export default function DashboardScreen({ navigation }) {
               </TouchableOpacity>
             )}
             {role === 'employee' && renderCustomerRows()}
+            {role === 'employee' && renderRiderKmRow()}
 
             {/* Both employee and florist_staff (not role-gated like Register/
                 Expense above — production tasks are a florist_staff thing

@@ -9,12 +9,9 @@
  *   Shop owes
  *     Owner      ₹850                     [Pay back]
  *
- *   Riders
- *     L · 142 km · L owes ₹414                      ›   (rider km, spec 2026-11-15 §9)
- *
  * A shopping line opens "Ramesh is back" (ShoppingMoneyBack); Pay back opens
- * PayBackSheet; a rider line opens RiderKm (settle km there). Riders show
- * only when they have km readings. The card is quiet (no filled button): the screen it sits on
+ * PayBackSheet. Rider km lines moved off this card to the Rider km list
+ * (dashboard and Attendance hub, 2026-11-28). The card is quiet (no filled button): the screen it sits on
  * keeps its own primary action.
  *
  * Props: locationId, refreshKey? (bump to reload), onChanged?() (money moved)
@@ -26,21 +23,17 @@ import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { cardHasLines, daysText, rupeesText } from '../../utils/staffMoney';
-import { cardRiders, riderCardLine } from '../../utils/riderKm';
 import PayBackSheet from './PayBackSheet';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
 export const IS_BACK_SCREEN = 'ShoppingMoneyBack';
 export const HISTORY_SCREEN = 'ShoppingMoneyHistory';
-export const RIDER_KM_SCREEN = 'RiderKm';
-const KM_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
 const NOTE_MS = 6000;
 
 export default function ShoppingMoneyCard({ locationId, refreshKey = 0, onChanged }) {
   const navigation = useNavigation();
   const { user, locked } = useAuth();
   const [data, setData] = useState(null);
-  const [riders, setRiders] = useState([]);
   const [payFor, setPayFor] = useState(null);
   const [note, setNote] = useState('');
   const noteTimer = useRef(null);
@@ -55,17 +48,10 @@ export default function ShoppingMoneyCard({ locationId, refreshKey = 0, onChange
     } catch {
       // Extra information only: keep what was shown, try again on the next visit.
     }
-    if (!KM_ROLES.includes(user?.role)) return;
-    try {
-      const res = await api.getKmRiders(locationId);
-      if (alive.current) setRiders(cardRiders(res && res.data));
-    } catch {
-      // Same: keep what was shown.
-    }
-  }, [locationId, user?.role]);
+  }, [locationId]);
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; clearTimeout(noteTimer.current); }; }, []);
-  useEffect(() => { setData(null); setRiders([]); }, [locationId]);
+  useEffect(() => { setData(null); }, [locationId]);
   useEffect(() => { load(); }, [refreshKey]);
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
@@ -99,7 +85,7 @@ export default function ShoppingMoneyCard({ locationId, refreshKey = 0, onChange
     </View>
   ) : null;
 
-  if (!cardHasLines(data) && riders.length === 0) {
+  if (!cardHasLines(data)) {
     return note ? <View>{noteView}{sheet}</View> : sheet;
   }
   const shopping = (data && data.shopping) || [];
@@ -109,9 +95,6 @@ export default function ShoppingMoneyCard({ locationId, refreshKey = 0, onChange
   })();
   const historyExists = (() => {
     try { return (navigation.getState()?.routeNames || []).includes(HISTORY_SCREEN); } catch { return false; }
-  })();
-  const riderRouteExists = (() => {
-    try { return (navigation.getState()?.routeNames || []).includes(RIDER_KM_SCREEN); } catch { return false; }
   })();
   const meId = Number(user?.id);
 
@@ -185,29 +168,6 @@ export default function ShoppingMoneyCard({ locationId, refreshKey = 0, onChange
           ))}
         </>
       )}
-      {riders.length > 0 && (
-        <>
-          <View style={[styles.headRow, (shopping.length > 0 || owes.length > 0) && styles.subHead]}>
-            <Text style={shopping.length > 0 || owes.length > 0 ? styles.subTitle : styles.title}>Riders</Text>
-          </View>
-          {riders.map((r) => (
-            <TouchableOpacity
-              key={`k${r.id}`}
-              style={styles.row}
-              disabled={!riderRouteExists}
-              onPress={() => navigation.navigate(RIDER_KM_SCREEN, { userId: r.id, name: r.name, locationId })}
-              accessibilityRole="button"
-              accessibilityLabel={`${riderCardLine(r)}. Tap to see the km and settle.`}
-            >
-              <View style={{ flex: 1 }}>
-                <Text style={styles.riderLine}>{riderCardLine(r)}</Text>
-                {r.is_active === false && <Text style={styles.leftText}>Has left · settle the last time</Text>}
-              </View>
-              {riderRouteExists && <Ionicons name="chevron-forward" size={20} color={Colors.textLight} />}
-            </TouchableOpacity>
-          ))}
-        </>
-      )}
       {noteView}
       {sheet}
     </View>
@@ -233,8 +193,6 @@ const styles = StyleSheet.create({
   amount: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, fontVariant: ['tabular-nums'] },
   age: { minWidth: 64, textAlign: 'right', fontSize: FontSize.md, color: Colors.textSecondary },
   late: { color: Colors.error, fontWeight: '700' },
-  riderLine: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, paddingVertical: Spacing.xs },
-  leftText: { fontSize: FontSize.md, color: Colors.textSecondary },
   payBtn: {
     minHeight: 44, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary,
     alignItems: 'center', justifyContent: 'center',

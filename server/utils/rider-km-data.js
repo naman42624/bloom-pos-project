@@ -31,7 +31,7 @@ async function accountStart(db, userId) {
 async function loadReadings(db, userId) {
   return db.prepare(`
     SELECT id, user_id, location_id, kind, meter, typed_km, ${READ_AT_TEXT} AS read_at, note,
-           created_by, settlement_id
+           created_by, settlement_id, photo_url
     FROM rider_km_readings WHERE user_id = ? AND removed_at IS NULL
     ORDER BY rider_km_readings.read_at ASC, id ASC
   `).all(userId);

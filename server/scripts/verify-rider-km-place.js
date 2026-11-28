@@ -112,6 +112,11 @@ check('rider arrive with a photo saves now, by the rider, with the photo', async
   assert(fs.existsSync(path.join(UPLOAD_DIR, path.basename(rd.photo_url))), 'file on disk');
   const served = await fetch(API_BASE.replace(/\/api$/, '') + rd.photo_url);
   eq(served.status, 200, 'photo served');
+  // The rider's km account (RiderKmScreen) carries the photo too.
+  const acct = await api('GET', `/rider-km/${r}`, (await getCast()).counter);
+  eq(acct.status, 200, 'account status');
+  const row = (acct.body.data.readings || []).find((x) => Number(x.id) === Number(rd.id));
+  eq(row && row.photo_url, rd.photo_url, 'account reading photo_url');
 });
 
 check('a client read_at is ignored for a rider', async () => {
