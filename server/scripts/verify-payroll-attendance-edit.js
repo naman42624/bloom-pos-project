@@ -176,7 +176,9 @@ check('Leave on an empty day; Absent on an empty day saves nothing', async () =>
   let r = await edit(ctx.staffId, ctx.d(6), 'on_leave');
   eq(r.status, 200, 'leave'); const rows = await rowsOn(ctx.staffId, ctx.d(6));
   eq(rows.length, 1, 'row'); eq(rows[0].status, 'on_leave', 'status'); eq(rows[0].clock_in, null, 'no clock in');
-  eq((await calc(ctx.staffId)).attendance_summary.leave_days, b.attendance_summary.leave_days + 1, 'leave_days');
+  const afterLeave = await calc(ctx.staffId);
+  eq(afterLeave.attendance_summary.leave_days, b.attendance_summary.leave_days + 1, 'leave_days');
+  near(b.calculation.deductions - afterLeave.calculation.deductions, 200, 'Leave lowers the deduction by exactly 200');
   r = await edit(ctx.staffId, ctx.d(7), 'absent');
   eq(r.status, 200, 'absent empty'); eq((await rowsOn(ctx.staffId, ctx.d(7))).length, 0, 'no row');
 });
@@ -231,6 +233,13 @@ check('RF5: daily pay and hourly hours drop when a worked day is marked Absent',
   r = await edit(ctx.hourlyId, ctx.d(3), 'absent'); eq(r.status, 200, 'hourly edit');
   const h1 = await calc(ctx.hourlyId);
   near(h0.attendance_summary.total_hours - h1.attendance_summary.total_hours, 7, 'hours fall by 7');
+});
+
+check('Absent on a worked day raises the deduction by exactly 200', async () => {
+  const b = await calc(ctx.staffId);
+  const r = await edit(ctx.staffId, ctx.d(2), 'absent'); eq(r.status, 200, 'absent');
+  const a = await calc(ctx.staffId);
+  near(a.calculation.deductions - b.calculation.deductions, 200, 'deduction up by 200');
 });
 
 async function cleanup() {

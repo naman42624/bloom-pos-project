@@ -504,9 +504,9 @@ router.post('/payroll/calculate', authorize('owner'), async (req, res) => {
     let deductions = 0;
     if (salary.salary_type === 'monthly') {
       const perDayRate = salary.monthly_salary / 30;
-      if (absentDays > leaveDays) {
-        deductions += perDayRate * (absentDays - leaveDays);
-      }
+      // absentDays already excludes leave days (daysInPeriod - worked - leave),
+      // so a Leave day is paid and an Absent day costs one day of pay.
+      deductions += perDayRate * absentDays;
       deductions += perDayRate * 0.5 * confirmedHalfDaysCount;
     }
 
