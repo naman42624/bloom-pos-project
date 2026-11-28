@@ -938,7 +938,8 @@ router.post('/:userId/lock', authorize('owner'), async (req, res, next) => {
       const result = await pa.computeCycle(tx, userId, cycle.start, { leaveChoice: choice });
       const { locked: _ignored, ...figures } = result;
       // Loans: the cuts shown are written as lines (the ones the owner did not
-      // already set), so the frozen month and its lines agree.
+      // already set), so the frozen month and its lines agree. The snapshot keeps
+      // edited:false for default cuts written as lines here (deliberate; nothing reads it).
       await lockLoans(tx, userId);
       for (const cut of (figures.loan_cuts || [])) {
         if (cut.edited || !(toPaise(cut.amount) > 0)) continue;
@@ -1041,8 +1042,10 @@ function parseCutPaise(v) {
 
 // The person for a new loan: on the account, monthly, not left. Inside the
 // transaction, after the salary row lock. Returns the locked salary row.
-async function loanPerson(tx, userId, name, today) {
+async function loanPerson(tx, userId, name, today, afterLock) {
   const row = await lockSalaryRow(tx, userId);
+  // A retried request is answered before any later check can refuse it.
+  if (afterLock) { const early = await afterLock(); if (early) return { early }; }
   if (!row || !row.pay_account_from) throw httpError(400, NOT_ON_ACCOUNT_MESSAGE);
   if (row.salary_type !== 'monthly') throw httpError(400, MONTHLY_ONLY_MESSAGE);
   const end = dateOrNull(row.pay_end_date);
@@ -1081,7 +1084,6 @@ router.post('/:userId/loans', authorize('owner'), async (req, res, next) => {
     const db = await getDb();
     const user = userId ? await loadStaff(db, userId, { allowLeft: true }) : null;
     if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
-    if (user.left) throw httpError(400, LOAN_LEFT_MESSAGE(user.name));
 
     let locationId = null;
     if (b.location_id !== undefined && b.location_id !== null && b.location_id !== '') {
@@ -1097,11 +1099,13 @@ router.post('/:userId/loans', authorize('owner'), async (req, res, next) => {
     const ownerId = req.user.id;
     const today = todayStr();
     const out = await withMoneyTx(async (tx) => {
-      const row = await loanPerson(tx, userId, user.name, today);
-      if (clientRef) {
+      const row = await loanPerson(tx, userId, user.name, today, async () => {
+        if (!clientRef) return null;
         const first = await tx.prepare('SELECT id, expense_id, register_id FROM staff_loans WHERE user_id = ? AND client_ref = ?').get(userId, clientRef);
-        if (first) return { loan_id: Number(first.id), expense_id: first.expense_id ? Number(first.expense_id) : null, register_id: first.register_id ? Number(first.register_id) : null, repeat: true };
-      }
+        return first ? { loan_id: Number(first.id), expense_id: first.expense_id ? Number(first.expense_id) : null, register_id: first.register_id ? Number(first.register_id) : null, repeat: true } : null;
+      });
+      if (row.early) return row.early;
+      if (user.left) throw httpError(400, LOAN_LEFT_MESSAGE(user.name));
       await checkFirstMonth(tx, userId, row, b.first_cycle_start);
       await lockOwedAdvances(tx, userId);
       await lockLoans(tx, userId);
@@ -1154,8 +1158,8 @@ router.post('/:userId/loans/from-advance', authorize('owner'), async (req, res, 
       const row = await loanPerson(tx, userId, user.name, today);
       await checkFirstMonth(tx, userId, row, b.first_cycle_start);
       await lockOwedAdvances(tx, userId);
-      await lockLoans(tx, userId);
       const adv = await tx.prepare('SELECT id, amount, repaid_amount, status, loan_id FROM salary_advances WHERE id = ? AND user_id = ? FOR UPDATE').get(advanceId, userId);
+      await lockLoans(tx, userId);
       if (!adv || adv.loan_id) throw httpError(409, ADVANCE_LOAN_MESSAGE);
       // Listed in a locked month or an opening carry line: frozen there.
       const cycles = await tx.prepare('SELECT snapshot FROM pay_cycles WHERE user_id = ? AND locked_at IS NOT NULL').all(userId);
@@ -1226,7 +1230,8 @@ router.put('/loans/:loanId/cut', authorize('owner'), async (req, res, next) => {
       const entry = (result.loan_cuts || []).find((x) => Number(x.loan_id) === loanId);
       if (!entry) throw httpError(409, LOAN_NO_CUT_MESSAGE);
       const leftP = toPaise(entry.left_before);
-      if (cutP < 0 || cutP > leftP) throw httpError(400, CUT_OVER_LEFT_MESSAGE(leftP / 100));
+      if (cutP < 0) throw httpError(400, CUT_INPUT_MESSAGE);
+      if (cutP > leftP) throw httpError(400, CUT_OVER_LEFT_MESSAGE(leftP / 100));
       const dueP = toPaise(result.due);
       if (dueP !== toPaise(expected)) throw httpError(409, DUE_CHANGED_MESSAGE);
       const oldP = toPaise(entry.amount);
@@ -1248,6 +1253,94 @@ router.put('/loans/:loanId/cut', authorize('owner'), async (req, res, next) => {
   } catch (err) { sendError(res, next, err); }
 });
 
+// ─── POST /api/pay/loans/:loanId/close ───────────────────────
+// Closes an open loan for everything left after the locked months, in one go:
+// Collected (money back in, a Salary expense with is_return = 1, the register
+// if cash) or Written off (a reason, no money moves). Locked months and their
+// loan_cut lines never change; the loan own cut lines in open months go.
+const LOAN_CLOSED_MESSAGE = 'This loan is already closed. Refresh to see it.';
+const LOAN_CHANGED_MESSAGE = 'The loan changed since you opened it. Check what is left and try again.';
+const WRITE_OFF_REASON_MESSAGE = 'Type why this loan is written off.';
+const LOAN_CLOSE_HOW_MESSAGE = 'Pick Collected or Written off.';
+router.post('/loans/:loanId/close', authorize('owner'), async (req, res, next) => {
+  try {
+    const loanId = parseId(req.params.loanId);
+    const b = req.body || {};
+    const db = await getDb();
+    const first = loanId ? await db.prepare('SELECT user_id FROM staff_loans WHERE id = ?').get(loanId) : null;
+    if (!first) return res.status(404).json({ success: false, message: LOAN_CLOSED_MESSAGE });
+    const userId = Number(first.user_id);
+    const user = await loadStaff(db, userId, { allowLeft: true });
+    if (!user) return res.status(404).json({ success: false, message: PERSON_MESSAGE });
+    const ownerId = req.user.id;
+    const expectedP = (() => { const n = parseLineAmount(b.expected_left); return n === null || n < 0 ? null : toPaise(n); })();
+
+    const out = await withMoneyTx(async (tx) => {
+      await lockSalaryRow(tx, userId);
+      await tx.prepare('SELECT id FROM staff_loans WHERE id = ? FOR UPDATE').get(loanId);
+      const loan = await tx.prepare('SELECT id, user_id, status, location_id FROM staff_loans WHERE id = ?').get(loanId);
+      if (!loan || loan.status !== 'open') throw httpError(409, LOAN_CLOSED_MESSAGE);
+      if (b.how !== 'collected' && b.how !== 'written_off') throw httpError(400, LOAN_CLOSE_HOW_MESSAGE);
+      const leftP = await loanLeft(tx, loanId);
+      if (expectedP === null || expectedP !== leftP) throw httpError(409, LOAN_CHANGED_MESSAGE);
+
+      let reason = null;
+      let method = null;
+      let locationId = null;
+      if (b.how === 'written_off') {
+        reason = typeof b.reason === 'string' ? b.reason.trim() : '';
+        if (!reason || reason.length > 200) throw httpError(400, WRITE_OFF_REASON_MESSAGE);
+      } else {
+        if (!PAY_METHODS.includes(b.method)) throw httpError(400, PAY_METHOD_MESSAGE);
+        method = b.method;
+        if (b.location_id !== undefined && b.location_id !== null && b.location_id !== '') {
+          locationId = parseId(b.location_id);
+          const loc = locationId ? await tx.prepare('SELECT id FROM locations WHERE id = ?').get(locationId) : null;
+          if (!loc) throw httpError(400, NO_SHOP_MESSAGE);
+        } else {
+          const ul = await tx.prepare('SELECT location_id FROM user_locations WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1').get(userId);
+          locationId = ul ? Number(ul.location_id) : null;
+        }
+        if (!locationId) throw httpError(400, NO_SHOP_MESSAGE);
+      }
+      const register = method === 'cash' ? await lockOpenRegister(tx, locationId) : null;
+      if (method === 'cash' && !register) throw httpError(400, REGISTER_CLOSED_MESSAGE);
+      const registerId = register ? Number(register.id) : null;
+      const left = leftP / 100;
+
+      // This loan own cut lines in open months go; locked months keep theirs.
+      await tx.prepare(`
+        DELETE FROM pay_lines WHERE user_id = ? AND loan_id = ? AND kind = 'loan_cut'
+          AND NOT EXISTS (SELECT 1 FROM pay_cycles c WHERE c.user_id = pay_lines.user_id AND c.cycle_start = pay_lines.cycle_start AND c.locked_at IS NOT NULL)
+      `).run(userId, loanId);
+
+      let expenseId = null;
+      if (b.how === 'collected') {
+        const ex = await tx.prepare(`
+          INSERT INTO expenses (location_id, category, amount, description, payment_method, expense_date, created_by, employee_id, register_id, is_return)
+          VALUES (?, 'salary', ?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(locationId, left, `Loan paid back — ${user.name}`, method, todayStr(), ownerId, userId, registerId);
+        expenseId = Number(ex.lastInsertRowid);
+        if (register) await moveSessionCash(tx, registerId, left);
+        await tx.prepare(`
+          UPDATE staff_loans SET status = 'repaid', close_how = 'collected', close_amount = ?, close_expense_id = ?, closed_at = CURRENT_TIMESTAMP, closed_by = ?
+          WHERE id = ?
+        `).run(left, expenseId, ownerId, loanId);
+      } else {
+        await tx.prepare(`
+          UPDATE staff_loans SET status = 'written_off', close_how = 'written_off', close_amount = ?, close_reason = ?, closed_at = CURRENT_TIMESTAMP, closed_by = ?
+          WHERE id = ?
+        `).run(left, reason, ownerId, loanId);
+      }
+      await auditLoan(tx, loanId, ownerId, b.how === 'collected' ? 'staff_loan_collected' : 'staff_loan_written_off', { status: 'open', left }, {
+        status: b.how === 'collected' ? 'repaid' : 'written_off', amount: left, method, location_id: locationId, register_id: registerId, expense_id: expenseId, reason,
+      });
+      return { loan_id: loanId, how: b.how, amount: left, expense_id: expenseId };
+    });
+    res.json({ success: true, data: out });
+  } catch (err) { sendError(res, next, err); }
+});
+
 module.exports = router;
 module.exports.MESSAGES = {
   CARD_INPUT_MESSAGE, MONTHLY_ONLY_MESSAGE, START_FROM_MESSAGE, ALREADY_ON_MESSAGE,
@@ -1256,5 +1349,5 @@ module.exports.MESSAGES = {
   DUE_CHANGED_MESSAGE, PAY_AMOUNT_MESSAGE, LOCK_EARLY_MESSAGE, LOCK_ORDER_MESSAGE, PICK_MONTH_PAY_MESSAGE,
   PICK_MONTH_LOCK_MESSAGE, PAY_METHOD_MESSAGE, LEAVE_CHOICE_MESSAGE, NO_SHOP_MESSAGE, KM_PART_MESSAGE, PAY_EARLIEST_MESSAGE,
   LOAN_INPUT_MESSAGE, LOAN_FIRST_MONTH_MESSAGE, LOAN_LEFT_MESSAGE, ADVANCE_LOAN_MESSAGE, CUT_OVER_LEFT_MESSAGE, CUT_OVER_DUE_MESSAGE,
-  CUT_INPUT_MESSAGE, LOAN_NO_CUT_MESSAGE,
+  CUT_INPUT_MESSAGE, LOAN_NO_CUT_MESSAGE, LOAN_CLOSED_MESSAGE, LOAN_CHANGED_MESSAGE, WRITE_OFF_REASON_MESSAGE,
 };

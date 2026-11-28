@@ -4,6 +4,7 @@
  * docs/superpowers/plans/2026-11-28-staff-loans.md).
  *   Task 1: schema and loan cuts in the calculation.
  *   Task 2: give a loan, advance to loan, cut, Lock.
+ *   Task 3: close a loan as collected or written off.
  * Later tasks add their own sections below; register anything they create in
  * the created* lists so cleanup() removes it.
  * Uses throwaway VerifyLoan users only, created and removed by this run.
@@ -392,7 +393,7 @@ check('RF3: cut edits at the edges', async () => {
   const over = await putCut(c, id, { cycle_start: M.prev, amount: 3000.01, expected_due: 2000 });
   eq([over.status, over.body.message], [400, `Only ${inr(3000)} is left on this loan. Cut that or less.`], 'left + 0.01');
   const neg = await putCut(c, id, { cycle_start: M.prev, amount: -1, expected_due: 2000 });
-  eq([neg.status, neg.body.message], [400, `Only ${inr(3000)} is left on this loan. Cut that or less.`], 'below 0');
+  eq([neg.status, neg.body.message], [400, 'Type how much to cut this month.'], 'below 0');
   const stale = await putCut(c, id, { cycle_start: M.prev, amount: 100, expected_due: 1234 });
   eq([stale.status, stale.body.message], [409, DUE_CHANGED], 'stale expected_due');
   const notEarliest = await putCut(c, id, { cycle_start: M.cur, amount: 100, expected_due: 2000 });
@@ -512,6 +513,151 @@ check('only the owner can use the loan routes', async () => {
   const b = await api('PUT', '/pay/loans/1/cut', other, { cycle_start: M.prev, amount: 0, expected_due: 0 });
   const d = await api('POST', `/pay/${e}/loans/from-advance`, other, { advance_id: 1, instalment: 10, first_cycle_start: M.prev });
   eq([a.status, b.status, d.status], [403, 403, 403], 'staff refused');
+});
+
+// ══ Task 3: close a loan, Collected or Written off ══
+const LOAN_CLOSED = 'This loan is already closed. Refresh to see it.';
+const LOAN_CHANGED = 'The loan changed since you opened it. Check what is left and try again.';
+const WRITE_OFF_REASON = 'Type why this loan is written off.';
+const NO_SHOP = 'Pick a shop for this payment.';
+const closeIt = (c, loanId, body) => api('POST', `/pay/loans/${loanId}/close`, c.owner, body);
+const expOf = async (reg) => Number((await rowsOf('SELECT expected_cash FROM cash_registers WHERE id = ?', reg))[0].expected_cash);
+
+check('Task 3 RF4: leaver, final month cut then Collected by cash needs an open register, second close refused (RF2)', async () => {
+  const db = await getDb();
+  const M = months();
+  const { c, e } = await makeLoanEmp(db, { name: 'VerifyLoan Leaver4', salary: 6000 });
+  const liveOpen = await testLocRegister();
+  if (liveOpen && !createdRegisterIds.includes(Number(liveOpen.id))) { const x = new Error(`Test Loc register #${liveOpen.id} is open and is not this run's; skipped.`); x.skip = true; throw x; }
+  if (liveOpen) {
+    const cl = await api('PUT', '/sales/register/close', c.owner, { location_id: TEST_LOCATION_ID, actual_cash: Number(liveOpen.expected_cash) });
+    assert(cl.status === 200, `close earlier test register ${cl.status} ${JSON.stringify(cl.body)}`);
+  }
+  const g = await give(c, e, { amount: 9000, instalment: 1000, first_cycle_start: M.prev });
+  eq(g.status, 201, 'give ' + JSON.stringify(g.body));
+  await db.prepare('UPDATE employee_salaries SET pay_end_date = CAST(? AS date) WHERE user_id = ?').run(pc().addDays(M.prev, 14), e);
+  const id = g.body.data.loan_id;
+  const v = (await cycleOf(c, e, M.prev)).result;
+  eq([v.loan_cuts[0].amount, v.due, v.final_month], [3000, 0, true], 'final month cut 3000, due 0');
+  const lk = await lockIt(c, e, M.prev);
+  eq(lk.status, 200, 'lock ' + JSON.stringify(lk.body));
+  eq(await sl().loanLeft(db, id), 600000, 'left 6000 after lock');
+  const exBefore = (await rowsOf("SELECT 1 FROM expenses WHERE employee_id = ? AND category = 'salary'", e)).length;
+  const shut = await closeIt(c, id, { how: 'collected', expected_left: 6000, method: 'cash', location_id: TEST_LOCATION_ID });
+  eq([shut.status, shut.body.message], [400, REGISTER_CLOSED], 'no open register');
+  eq([(await loanRow(id)).status, (await rowsOf("SELECT 1 FROM expenses WHERE employee_id = ? AND category = 'salary'", e)).length], ['open', exBefore], 'nothing written');
+  const op = await api('POST', '/sales/register/open', c.owner, { location_id: TEST_LOCATION_ID, opening_balance: 5000 });
+  assert(op.status === 201, `open ${op.status} ${JSON.stringify(op.body)}`);
+  const reg = Number(op.body.data.id);
+  createdRegisterIds.push(reg);
+  const was = await expOf(reg);
+  const r = await closeIt(c, id, { how: 'collected', expected_left: 6000, method: 'cash', location_id: TEST_LOCATION_ID });
+  eq(r.status, 200, 'collected ' + JSON.stringify(r.body));
+  eq([r.body.data.loan_id, r.body.data.how, r.body.data.amount, typeof r.body.data.expense_id], [id, 'collected', 6000, 'number'], 'response');
+  eq(await expOf(reg), was + 6000, 'expected_cash up by 6000');
+  const ex = (await rowsOf('SELECT * FROM expenses WHERE id = ?', r.body.data.expense_id))[0];
+  eq([ex.category, Number(ex.is_return), Number(ex.amount), ex.description, Number(ex.employee_id), Number(ex.register_id), ex.payment_method, Number(ex.location_id)],
+    ['salary', 1, 6000, 'Loan paid back — VerifyLoan Leaver4', e, reg, 'cash', TEST_LOCATION_ID], 'money-back expense');
+  const l = await loanRow(id);
+  eq([l.status, l.close_how, Number(l.close_amount), Number(l.close_expense_id), Number(l.closed_by), !!l.closed_at], ['repaid', 'collected', 6000, r.body.data.expense_id, c.owner, true], 'loan row');
+  eq((await rowsOf("SELECT 1 FROM audit_logs WHERE action = 'staff_loan_collected' AND entity_id = ?", id)).length, 1, 'audited');
+  const pv = await api('PUT', '/sales/register/close', c.owner, { location_id: TEST_LOCATION_ID, actual_cash: await expOf(reg), preview: true });
+  eq(pv.status, 200, 'preview ' + JSON.stringify(pv.body));
+  eq(Number(pv.body.data.expected_cash), await expOf(reg), 'preview expected equals running expected_cash (counts the 6000)');
+  eq(Number(pv.body.data.expected_cash), was + 6000, 'and it is the 6000 more');
+  const again = await closeIt(c, id, { how: 'collected', expected_left: 6000, method: 'cash', location_id: TEST_LOCATION_ID });
+  eq([again.status, again.body.message], [409, LOAN_CLOSED], 'second close');
+  eq(await expOf(reg), was + 6000, 'drawer moved once');
+  eq((await rowsOf('SELECT 1 FROM expenses WHERE is_return = 1 AND employee_id = ?', e)).length, 1, 'one money-back expense');
+  const put = await api('PUT', `/expenses/${r.body.data.expense_id}`, c.owner, { description: 'changed' });
+  eq([put.status, put.body.message], [409, LOAN_EXPENSE], 'close_expense_id PUT refused');
+  const del = await api('DELETE', `/expenses/${r.body.data.expense_id}`, c.owner);
+  eq([del.status, del.body.message], [409, LOAN_EXPENSE], 'close_expense_id DELETE refused');
+});
+
+check('Task 3: written off needs a reason of 1 to 200 characters, moves no money', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan WO' });
+  const g = await give(c, e, { amount: 3000, instalment: 1000, first_cycle_start: M.cur });
+  const id = g.body.data.loan_id;
+  const exN = async () => (await rowsOf("SELECT 1 FROM expenses WHERE employee_id = ?", e)).length;
+  const n0 = await exN();
+  for (const reason of [undefined, '', '   ', 'x'.repeat(201)]) {
+    const r = await closeIt(c, id, { how: 'written_off', expected_left: 3000, reason });
+    eq([r.status, r.body.message], [400, WRITE_OFF_REASON], 'reason ' + String(reason).length);
+  }
+  eq((await loanRow(id)).status, 'open', 'still open');
+  const ok = await closeIt(c, id, { how: 'written_off', expected_left: 3000, reason: 'Left the city, agreed to forgive' });
+  eq(ok.status, 200, 'written off ' + JSON.stringify(ok.body));
+  eq([ok.body.data.how, ok.body.data.amount, ok.body.data.expense_id], ['written_off', 3000, null], 'response');
+  const l = await loanRow(id);
+  eq([l.status, l.close_how, Number(l.close_amount), l.close_reason, l.close_expense_id], ['written_off', 'written_off', 3000, 'Left the city, agreed to forgive', null], 'loan row');
+  eq(await exN(), n0, 'no expense written');
+  eq((await rowsOf("SELECT 1 FROM audit_logs WHERE action = 'staff_loan_written_off' AND entity_id = ?", id)).length, 1, 'audited');
+  const bad = await closeIt(c, id, { how: 'nonsense', expected_left: 3000 });
+  eq(bad.status, 409, 'closed loan answers closed first');
+});
+
+check('Task 3 RF5: locked month is untouched; open month cut line goes and Due no longer subtracts it', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan RF5' });
+  const g = await give(c, e, { amount: 9000, instalment: 1000, first_cycle_start: M.prev });
+  const id = g.body.data.loan_id;
+  eq((await lockIt(c, e, M.prev)).status, 200, 'lock prev');
+  const cur0 = await cycleOf(c, e, M.cur);
+  const set = await putCut(c, id, { cycle_start: M.cur, amount: 700, expected_due: cur0.result.due });
+  eq(set.status, 200, 'cut cur ' + JSON.stringify(set.body));
+  const dueWith = (await cycleOf(c, e, M.cur)).result;
+  eq(dueWith.loan_cut_total, 700, 'cut in cur');
+  const snapOf = async () => (await rowsOf('SELECT snapshot, locked_at FROM pay_cycles WHERE user_id = ? AND cycle_start = CAST(? AS date)', e, M.prev))[0];
+  const linesOf = async (start) => (await rowsOf("SELECT id, amount, reason, loan_id, cycle_start::text AS cs FROM pay_lines WHERE user_id = ? AND kind = 'loan_cut' AND cycle_start = CAST(? AS date) ORDER BY id", e, start));
+  const snapBefore = JSON.stringify(await snapOf());
+  const prevLinesBefore = JSON.stringify(await linesOf(M.prev));
+  const stale = await closeIt(c, id, { how: 'written_off', expected_left: 8000.5, reason: 'x' });
+  eq([stale.status, stale.body.message], [409, LOAN_CHANGED], 'stale expected_left');
+  const noNum = await closeIt(c, id, { how: 'written_off', expected_left: 'abc', reason: 'x' });
+  eq([noNum.status, noNum.body.message], [409, LOAN_CHANGED], 'no number');
+  eq((await loanRow(id)).status, 'open', 'stale close wrote nothing');
+  eq((await linesOf(M.cur)).length, 1, 'cur line kept after a refusal');
+  const r = await closeIt(c, id, { how: 'written_off', expected_left: 8000, reason: 'Forgiven' });
+  eq(r.status, 200, 'close ' + JSON.stringify(r.body));
+  eq(JSON.stringify(await snapOf()), snapBefore, 'locked snapshot byte-identical');
+  eq(JSON.stringify(await linesOf(M.prev)), prevLinesBefore, 'locked loan_cut lines byte-identical');
+  eq((await linesOf(M.cur)).length, 0, 'open month cut line gone');
+  const after = (await cycleOf(c, e, M.cur)).result;
+  eq([after.loan_cut_total, after.due], [0, dueWith.due + 700], 'Due no longer subtracts the cut');
+});
+
+check('Task 3: UPI collected needs no register, writes a UPI money-back expense; needs a shop; bad method refused', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan Upi' });
+  const g = await give(c, e, { amount: 1500, instalment: 500, first_cycle_start: M.cur });
+  const id = g.body.data.loan_id;
+  const badM = await closeIt(c, id, { how: 'collected', expected_left: 1500, method: 'card', location_id: TEST_LOCATION_ID });
+  eq([badM.status, badM.body.message], [400, 'Pick Cash, UPI or Bank.'], 'bad method');
+  const noM = await closeIt(c, id, { how: 'collected', expected_left: 1500 });
+  eq(noM.status, 400, 'no method');
+  const badHow = await closeIt(c, id, { how: 'nonsense', expected_left: 1500 });
+  eq(badHow.status, 400, 'bad how');
+  await db.prepare('DELETE FROM user_locations WHERE user_id = ?').run(e);
+  const noShop = await closeIt(c, id, { how: 'collected', expected_left: 1500, method: 'upi' });
+  eq([noShop.status, noShop.body.message], [400, NO_SHOP], 'no shop anywhere');
+  await db.prepare('INSERT INTO user_locations (user_id, location_id, is_primary) VALUES (?, ?, 1)').run(e, TEST_LOCATION_ID);
+  const [a, b] = await Promise.all([
+    closeIt(c, id, { how: 'collected', expected_left: 1500, method: 'upi' }),
+    closeIt(c, id, { how: 'collected', expected_left: 1500, method: 'upi' }),
+  ]);
+  eq([a.status, b.status].sort(), [200, 409], 'double tap: one closes, one refused');
+  const ex = await rowsOf('SELECT register_id, payment_method, location_id FROM expenses WHERE is_return = 1 AND employee_id = ?', e);
+  eq(ex.length, 1, 'one money-back expense');
+  eq([ex[0].register_id, ex[0].payment_method, Number(ex[0].location_id)], [null, 'upi', TEST_LOCATION_ID], 'UPI, primary shop, no register');
+});
+
+check('Task 3: only the owner can close a loan', async () => {
+  const db = await getDb();
+  const other = await makeUser(db, { role: 'counter_staff', name: 'VerifyLoan Other3' });
+  const r = await api('POST', '/pay/loans/1/close', other, { how: 'written_off', expected_left: 1, reason: 'x' });
+  eq(r.status, 403, 'staff refused');
 });
 
 async function cleanup() {
