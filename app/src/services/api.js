@@ -835,6 +835,14 @@ class ApiService {
     return this.request(`/expenses/${id}`, { method: 'DELETE' });
   }
 
+  // Owner only: an old Cash/UPI expense was really a salary advance.
+  // preview: true checks it and lists salary paid since, without saving.
+  markExpenseSalaryAdvance(id, { employee_id, preview } = {}) {
+    const body = { employee_id };
+    if (preview) body.preview = true;
+    return this.request(`/expenses/${id}/salary-advance`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
   getExpenseSummary(params = {}) {
     const query = new URLSearchParams(params).toString();
     return this.request(`/expenses/summary${query ? `?${query}` : ''}`);
@@ -1421,6 +1429,20 @@ class ApiService {
   }
 
   // ─── Salary Management ───────────────────────────────────
+  // Whose pay I may see: { all: true } for the owner, else { all: false, ids } (own id first).
+  getPayAccess() {
+    return this.request('/staff/pay-access');
+  }
+
+  // Owner only: the people whose pay a manager may see.
+  getPayViewers(managerId) {
+    return this.request(`/staff/pay-viewers/${managerId}`);
+  }
+
+  setPayViewers(managerId, employeeIds) {
+    return this.request(`/staff/pay-viewers/${managerId}`, { method: 'PUT', body: JSON.stringify({ employee_ids: employeeIds }) });
+  }
+
   getSalaries(params = {}) {
     const q = new URLSearchParams(params).toString();
     return this.request(`/staff/salaries${q ? `?${q}` : ''}`);
@@ -1430,13 +1452,20 @@ class ApiService {
     return this.request('/staff/salaries', { method: 'POST', body: JSON.stringify(data) });
   }
 
+  // Owner only. advanceLimit: number, or null to use the shop limit.
+  setAdvanceLimit(userId, advanceLimit) {
+    return this.request(`/staff/salaries/${userId}/advance-limit`, { method: 'PUT', body: JSON.stringify({ advance_limit: advanceLimit }) });
+  }
+
   getSalaryHistory(userId) {
     return this.request(`/staff/salaries/${userId}/history`);
   }
 
   // ─── Staff money (salary advance, shopping money, shop owes) ─────
   // A 409 from giveAdvance/giveShoppingMoney carries needs_pin in the thrown
-  // error's body: err.body.needs_pin ('over_day' | 'over_month' | 'self').
+  // error's body: err.body.needs_pin ('over_day' | 'over_month' | 'self'; newer apps also
+  // accept 'over_limit'). Advances over a limit answer 'over_day' with generic copy that names no
+  // amount; shopping money answers 'over_day' with its daily copy.
   getStaffMoneyPeople(params = {}) {
     return this.request(`/staff-money/people?${new URLSearchParams(params).toString()}`);
   }

@@ -16,6 +16,7 @@
  *   Date               Today                    ›   owner / manager only
  *   Note / bill photo  —                        ›
  *   ↗ Salary advance      ↗ Shopping money      ↗ Km reading   (in place)
+ *   [ This was a salary advance ]   change mode, owner only (OldExpenseAdvanceSheet)
  *   [              Save ₹50              ]
  *   Money coming back? Record a return
  *
@@ -56,6 +57,8 @@ import OptionList from './OptionList';
 import MethodSwitch from './MethodSwitch';
 import MoneyToStaffForm from './MoneyToStaffForm';
 import KmReadingForm from './KmReadingForm';
+import OldExpenseAdvanceSheet from './OldExpenseAdvanceSheet';
+import { canMarkSalaryAdvance, canChangeAdvancePerson } from '../../utils/oldExpenseAdvance';
 import { moneyLinksFor, heldBy, isBackHint } from '../../utils/staffMoney';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
@@ -566,6 +569,20 @@ function SheetBody({
     ]);
   };
 
+  // ── "This was a salary advance" (owner only, PR 2) ──
+  // Hidden when the server would refuse it (canMarkSalaryAdvance); the
+  // server stays the guard. Shop-local day, as the server's todayStr.
+  const canMarkAdvance = editing && user?.role === 'owner' && canMarkSalaryAdvance(expense, today);
+  // Owner: an untaken advance made from an old expense can go to the right person.
+  const canChangeAdvance = editing && user?.role === 'owner' && canChangeAdvancePerson(expense);
+  const [showOldAdvance, setShowOldAdvance] = useState(false);
+  const openOldAdvance = () => {
+    if (saving || removing) return;
+    if (!dirty) { setShowOldAdvance(true); return; }
+    showConfirm('Leave without saving?', 'What you changed here will be lost.', () => setShowOldAdvance(true),
+      { confirmLabel: 'Leave', cancelLabel: 'Keep typing', destructive: true });
+  };
+
   // ── Date (owner / manager) ──
   const days = useMemo(() => lastSevenDays(today), [today]);
   const dateLabel = (days.find((d) => d.date === expenseDate) || {}).label || expenseDate;
@@ -925,6 +942,18 @@ function SheetBody({
             </Text>
           </TouchableOpacity>
         )}
+        {(canMarkAdvance || canChangeAdvance) && (
+          <TouchableOpacity
+            style={styles.advanceBtn}
+            onPress={openOldAdvance}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel={canChangeAdvance ? 'Change who this advance is for' : 'This was a salary advance'}
+          >
+            <Ionicons name="people-outline" size={20} color={Colors.primary} />
+            <Text style={styles.advanceText}>{canChangeAdvance ? 'Change who this advance is for' : 'This was a salary advance'}</Text>
+          </TouchableOpacity>
+        )}
         {editing && (
           <TouchableOpacity style={styles.removeBtn} onPress={handleRemove} disabled={busy} accessibilityRole="button">
             <Ionicons name="trash-outline" size={20} color={Colors.error} />
@@ -945,6 +974,16 @@ function SheetBody({
           ? <ActivityIndicator color={Colors.white} />
           : <Text style={styles.saveText}>{saveText}</Text>}
       </TouchableOpacity>
+
+      {(canMarkAdvance || canChangeAdvance) && (
+        <OldExpenseAdvanceSheet
+          visible={showOldAdvance}
+          expense={expense}
+          mode={canChangeAdvance ? 'change' : 'mark'}
+          onClose={() => setShowOldAdvance(false)}
+          onDone={(result) => { setShowOldAdvance(false); onSaved && onSaved(result); }}
+        />
+      )}
 
       <OptionList
         visible={showKinds}
@@ -1000,6 +1039,16 @@ function SalaryEmployeePicker({ locationId, value, onChange, error }) {
   const [loaded, setLoaded] = useState(false);
   const [recentPayroll, setRecentPayroll] = useState(null);
   const [recentSalary, setRecentSalary] = useState(null);
+  // Whose pay I may see (owner: all; manager: own + the owner's picks; others: own).
+  const [payAccess, setPayAccess] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.getPayAccess()
+      .then((res) => { if (!cancelled) setPayAccess(res.data || null); })
+      // Not loaded: fall back to own pay only, so the list never waits forever.
+      .catch(() => { if (!cancelled) setPayAccess({ all: false, ids: [Number(user?.id)] }); });
+    return () => { cancelled = true; };
+  }, []);
 
   // GET /users is owner/manager only. Counter staff use assignable-staff;
   // 'employee' is refused there too, so it falls back to staff-roster.
@@ -1022,12 +1071,13 @@ function SalaryEmployeePicker({ locationId, value, onChange, error }) {
   }, [locationId]);
 
   // Awareness only, never blocking: the server refuses a real overlap.
-  // Payroll history is only trustworthy for the owner, or for yourself
-  // (the server filters everyone else to the caller's own records).
+  // Payroll history only for people whose pay I may see (the server refuses
+  // or filters everyone else).
   useEffect(() => {
     if (!value) { setRecentPayroll(null); setRecentSalary(null); return undefined; }
     let cancelled = false;
-    const canRead = user?.role === 'owner' || value.id === user?.id;
+    const canRead = Number(value.id) === Number(user?.id)
+      || (!!payAccess && (payAccess.all || (payAccess.ids || []).map(Number).includes(Number(value.id))));
     Promise.all([
       canRead
         ? api.getPayrollHistory({ user_id: value.id, limit: 3 }).catch(() => ({ data: { payments: [] } }))
@@ -1043,13 +1093,21 @@ function SalaryEmployeePicker({ locationId, value, onChange, error }) {
       setRecentSalary(rows[0] || null);
     });
     return () => { cancelled = true; };
-  }, [value?.id]);
+  }, [value?.id, payAccess]);
+
+  // A manager is offered only the people whose pay they may see (spec 6.3);
+  // the owner sees everyone.
+  const isManager = user?.role === 'manager';
+  const shown = isManager
+    ? (payAccess ? staff.filter((u) => (payAccess.ids || []).map(Number).includes(Number(u.id))) : [])
+    : staff;
+  const listReady = loaded && (!isManager || !!payAccess);
 
   return (
     <View>
       <Text style={styles.label}>Which employee is this for?</Text>
       <View style={styles.chipWrap}>
-        {staff.map((u) => {
+        {shown.map((u) => {
           const active = value && Number(value.id) === Number(u.id);
           return (
             <TouchableOpacity
@@ -1064,9 +1122,11 @@ function SalaryEmployeePicker({ locationId, value, onChange, error }) {
           );
         })}
       </View>
-      {!loaded && <ActivityIndicator color={Colors.primary} style={{ marginTop: Spacing.sm }} />}
-      {loaded && staff.length === 0 && (
-        <Text style={styles.hint}>No staff found here — log this from Salary Management instead, or check Staff under More.</Text>
+      {!listReady && <ActivityIndicator color={Colors.primary} style={{ marginTop: Spacing.sm }} />}
+      {listReady && shown.length === 0 && (
+        <Text style={styles.hint}>{isManager
+          ? "There is nobody here whose salary you can log. Ask the owner to switch them on for you."
+          : 'No staff found here — log this from Salary Management instead, or check Staff under More.'}</Text>
       )}
       {!!error && <Text style={styles.error}>{error}</Text>}
       {(recentPayroll || recentSalary) && (
@@ -1195,6 +1255,12 @@ const styles = StyleSheet.create({
     minHeight: 48, marginBottom: Spacing.sm,
   },
   removeText: { color: Colors.error, fontWeight: '600', fontSize: FontSize.md },
+  advanceBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.xs,
+    minHeight: 48, marginTop: Spacing.md, marginBottom: Spacing.sm,
+    borderWidth: 1, borderColor: Colors.primary, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md,
+  },
+  advanceText: { color: Colors.primary, fontWeight: '700', fontSize: FontSize.md },
 
   salaryNote: {
     flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.xs,

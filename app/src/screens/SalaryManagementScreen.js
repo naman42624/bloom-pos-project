@@ -8,10 +8,9 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { formatDate } from '../utils/datetime';
 import DateTimePickerModal from '../components/DateTimePickerModal';
 import { appAlert, showAlert, showConfirm } from '../utils/alert';
-import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTakenNow } from '../utils/staffMoney';
+import { buildDisburseBody, takeFromPayLabel, calculateAgainMessage, advanceTakenNow, parseLimitInput, sameLimit, salaryTargetId, LIMIT_INPUT_MESSAGE } from '../utils/staffMoney';
 import { payrollKmView, kmApplyDefault, kmDisburseFields } from '../utils/riderKm';
 import useSubmitGuard from '../hooks/useSubmitGuard';
-import { salaryTargetId } from '../utils/staffMoney';
 import { nextCycleStart, alreadySetLine, partialSaveMessage, CARD_LOAD_FAILED, startFromChoices, buildCardBody, goLiveConfirm, salaryFromLine, onAccountLine, errorField, errorText, shortDay, isOnPayAccountRefusal, salaryShown, salaryChangeToSend } from '../utils/payAccount';
 
 const SALARY_TYPES = [
@@ -49,6 +48,9 @@ const dateToYMD = (date) => {
 export default function SalaryManagementScreen() {
   const { user } = useAuth();
   const navigation = useNavigation();
+  // A manager the owner switched on for some staff sees this screen view only:
+  // the salary list and each person's payments, no Set / Calculate / Pay.
+  const isOwner = user?.role === 'owner';
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [salaries, setSalaries] = useState([]);
@@ -61,6 +63,7 @@ export default function SalaryManagementScreen() {
 
   // Form state
   const [editUser, setEditUser] = useState(null);
+  const [openedSalary, setOpenedSalary] = useState(null); // what the form opened with; null = salary not set yet
   const [amount, setAmount] = useState('');
   // The owner typed in the salary box since the form opened (pay account:
   // only a typed salary is sent as a change).
@@ -83,6 +86,8 @@ export default function SalaryManagementScreen() {
   const [cardPicker, setCardPicker] = useState(null); // null | 'startedOn' | 'lastDay'
   const [cardPickerValue, setCardPickerValue] = useState(new Date());
   const saveGuard = useSubmitGuard();
+  const [advanceLimit, setAdvanceLimit] = useState('');
+  const [savedLimit, setSavedLimit] = useState(null);
 
   // Payroll state
   const [viewTab, setViewTab] = useState('salaries'); // 'salaries' | 'payroll'
@@ -120,11 +125,19 @@ export default function SalaryManagementScreen() {
   // POST /staff/payroll/disburse enforces server-side, but surfaced BEFORE the
   // manager taps Disburse rather than only as an error after (staff-ux-checklist #6).
   const [employeePayments, setEmployeePayments] = useState([]);
+  // View-only payments list for one person (manager path).
+  const [paymentsFor, setPaymentsFor] = useState(null); // { name, loading, payments }
 
   const fetchData = useCallback(async () => {
     try {
       const res = await api.getSalaries();
-      setSalaries(res.data?.salaries || []);
+      if (isOwner) {
+        setSalaries(res.data?.salaries || []);
+      } else {
+        // Manager shape: { salary: own | null, salaries: [people the owner allowed] }
+        const own = res.data?.salary ? [{ ...res.data.salary, user_role: res.data.salary.user_role || user?.role }] : [];
+        setSalaries([...own, ...(res.data?.salaries || [])]);
+      }
       setUnsetStaff(res.data?.unset || []);
       try {
         const pp = await api.getPayPeople();
@@ -138,7 +151,7 @@ export default function SalaryManagementScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [isOwner, user?.role]);
 
   useFocusEffect(useCallback(() => {
     fetchData();
@@ -159,6 +172,10 @@ export default function SalaryManagementScreen() {
     setCardFailed(false);
     setLeaves('0'); setStartDay('1'); setPayday(''); setStartedOn(''); setLastDay('');
     setGoLive(false); setGoLiveFrom(''); setCardError(null);
+    setOpenedSalary(existing ? { amount: String(existing.monthly_salary), type: existing.salary_type || 'monthly' } : null);
+    const lim = existing && existing.advance_limit != null && existing.advance_limit !== '' ? Number(existing.advance_limit) : null;
+    setSavedLimit(lim);
+    setAdvanceLimit(lim == null ? '' : String(lim));
     setModal(true);
     // Fetch the pay account settings so the boxes show what is saved (a new person gets defaults).
     const uid = salaryTargetId(staffMember);
@@ -214,6 +231,11 @@ export default function SalaryManagementScreen() {
     // Only wait for the card to load when the person already has a monthly salary.
     if (isMonthly && (cardLoading || cardFailed)) return;
     setCardError(null);
+    const limit = parseLimitInput(advanceLimit);
+    if (!limit.ok) {
+      showAlert('Advance limit', LIMIT_INPUT_MESSAGE);
+      return;
+    }
 
     let body = null;
     let goLiveDay = '';
@@ -232,7 +254,11 @@ export default function SalaryManagementScreen() {
     const run = async () => {
       setSaving(true);
       try {
-        if (!isMonthly || !onAccount) {
+        const salaryChanged = !openedSalary
+          || String(amount) !== openedSalary.amount
+          || salaryType !== openedSalary.type
+          || notes.trim() !== '';
+        if ((!isMonthly || !onAccount) && salaryChanged) {
           // Not on the account: the salary saves as it always has.
           await api.setSalary({
             user_id: userId,
@@ -240,6 +266,9 @@ export default function SalaryManagementScreen() {
             salary_type: salaryType,
             notes: notes.trim() || undefined,
           });
+          // The salary is saved now; a retry must not write it again
+          setOpenedSalary({ amount: String(amount), type: salaryType });
+          setNotes('');
         }
         if (isMonthly) {
           try {
@@ -251,6 +280,16 @@ export default function SalaryManagementScreen() {
             appAlert('Error', onAccount ? text : partialSaveMessage(text));
             await fetchData();
             return; // keep the form open so the box can be fixed
+          }
+        }
+        if (!sameLimit(limit.value, savedLimit)) {
+          try {
+            await api.setAdvanceLimit(userId, limit.value);
+            setSavedLimit(limit.value);
+          } catch (e) {
+            showAlert('Advance limit', e.raw_message || e.message || 'The advance limit was not saved. Try again.');
+            await fetchData();
+            return; // keep the form open so the limit can be fixed
           }
         }
         setModal(false);
@@ -364,6 +403,17 @@ export default function SalaryManagementScreen() {
         {onAccount && <Text style={styles.payNote}>On the pay account since {shortDay(card.pay_account_from)}.</Text>}
       </View>
     );
+  };
+
+  const viewPayments = async (sal) => {
+    setPaymentsFor({ name: sal.user_name, loading: true, payments: [] });
+    try {
+      const res = await api.getPayrollHistory({ user_id: sal.user_id, limit: 50 });
+      setPaymentsFor({ name: sal.user_name, loading: false, payments: res.data?.payments || [] });
+    } catch (e) {
+      setPaymentsFor(null);
+      showAlert('Could not load payments', e.message || 'Check the internet and try again.');
+    }
   };
 
   const viewHistory = async (sal) => {
@@ -625,6 +675,13 @@ export default function SalaryManagementScreen() {
         </View>
       )}
 
+      {!isOwner && (
+        <View style={styles.viewOnlyNote}>
+          <Ionicons name="eye-outline" size={20} color={Colors.textSecondary} />
+          <Text style={styles.viewOnlyText}>View only. Only the owner can change or pay salaries.</Text>
+        </View>
+      )}
+
       {viewTab === 'salaries' && (<>
       {/* Staff without salaries */}
       {unsetStaff.length > 0 && (
@@ -660,7 +717,9 @@ export default function SalaryManagementScreen() {
         {salaries.length === 0 && unsetStaff.length === 0 ? (
           <View style={styles.empty}>
             <Ionicons name="wallet-outline" size={48} color={Colors.textLight} />
-            <Text style={styles.emptyText}>No staff members yet</Text>
+            <Text style={styles.emptyText}>
+              {isOwner ? 'No staff members yet' : 'No salary set yet for the people you can see.'}
+            </Text>
           </View>
         ) : (
           salaries.map(s => (
@@ -682,6 +741,10 @@ export default function SalaryManagementScreen() {
                   </Text>
                 </View>
               </View>
+              {isOwner && s.advance_limit != null && s.advance_limit !== '' && (
+                <Text style={styles.limitLine}>Advance limit {formatCurrency(Number(s.advance_limit))} a month</Text>
+              )}
+              {isOwner ? (
               <View style={styles.cardFooter}>
                 <TouchableOpacity style={styles.linkBtn} onPress={() => openSetModal(s, s)}>
                   <Ionicons name="create-outline" size={16} color={Colors.primary} />
@@ -701,6 +764,18 @@ export default function SalaryManagementScreen() {
                   </TouchableOpacity>
                 )}
               </View>
+              ) : (
+              <TouchableOpacity
+                style={styles.paymentsRow}
+                onPress={() => viewPayments(s)}
+                accessibilityRole="button"
+                accessibilityLabel={`See payments for ${s.user_name}`}
+              >
+                <Ionicons name="receipt-outline" size={20} color={Colors.primary} />
+                <Text style={styles.paymentsRowText}>See payments</Text>
+                <Ionicons name="chevron-forward" size={20} color={Colors.textSecondary} />
+              </TouchableOpacity>
+              )}
             </View>
           ))
         )}
@@ -835,6 +910,19 @@ export default function SalaryManagementScreen() {
               ))}
             </View>
 
+            <Text style={styles.label}>Monthly advance limit (₹)</Text>
+            <TextInput
+              style={styles.input}
+              value={advanceLimit}
+              onChangeText={setAdvanceLimit}
+              keyboardType="numeric"
+              placeholder="Shop limit"
+              placeholderTextColor={Colors.textLight}
+            />
+            <Text style={{ fontSize: FontSize.xs, color: Colors.textLight, marginTop: 4 }}>
+              Leave empty to use the shop limit. Above this, an advance needs a manager or owner PIN.
+            </Text>
+
             {salaryType === 'monthly' && renderPayAccount()}
 
             {!(card && card.on_account) && (<>
@@ -904,6 +992,39 @@ export default function SalaryManagementScreen() {
             </TouchableOpacity>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ─── Payments for one person (view only) ─────────── */}
+      <Modal visible={!!paymentsFor} transparent animationType="slide" onRequestClose={() => setPaymentsFor(null)}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalContent}>
+            <Text style={styles.modalTitle}>Payments — {paymentsFor?.name}</Text>
+            {paymentsFor?.loading ? (
+              <ActivityIndicator color={Colors.primary} style={{ paddingVertical: Spacing.lg }} />
+            ) : (paymentsFor?.payments || []).length === 0 ? (
+              <Text style={styles.emptyText}>No salary paid yet.</Text>
+            ) : (
+              <ScrollView style={{ maxHeight: 360 }}>
+                {paymentsFor.payments.map((p) => (
+                  <View key={p.id} style={styles.historyRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.historyChange}>{formatCurrency(p.net_amount)} — {p.status === 'paid' ? 'Paid' : p.status === 'cancelled' ? 'Cancelled' : 'Pending'}</Text>
+                      <Text style={styles.historyMeta}>{p.period_start} to {p.period_end}</Text>
+                      {p.paid_at ? <Text style={styles.historyMeta}>Paid on {formatDate(p.paid_at)}{p.payment_method ? ` by ${p.payment_method}` : ''}</Text> : null}
+                    </View>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+            <TouchableOpacity
+              style={[styles.saveBtn, { alignSelf: 'flex-end', marginTop: Spacing.md, minHeight: 48, justifyContent: 'center' }]}
+              onPress={() => setPaymentsFor(null)}
+              accessibilityRole="button"
+            >
+              <Text style={styles.saveBtnText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
       </Modal>
 
       {/* ─── Payroll Calculation Modal ───────────────────── */}
@@ -1237,11 +1358,23 @@ const styles = StyleSheet.create({
   badgeText: { fontSize: FontSize.xs, color: '#fff', fontWeight: '600' },
   salaryAmount: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.secondary },
   salaryType: { fontSize: FontSize.xs, color: Colors.textLight },
+  limitLine: { fontSize: FontSize.sm, color: Colors.textSecondary, paddingHorizontal: Spacing.md, paddingBottom: Spacing.sm },
   cardFooter: {
     flexDirection: 'row', borderTopWidth: 1, borderTopColor: Colors.border,
     padding: Spacing.sm, paddingHorizontal: Spacing.md,
   },
   linkBtn: { flexDirection: 'row', alignItems: 'center', marginRight: Spacing.lg },
+  paymentsRow: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48,
+    borderTopWidth: 1, borderTopColor: Colors.border, paddingHorizontal: Spacing.md,
+  },
+  paymentsRowText: { flex: 1, fontSize: FontSize.md, color: Colors.primary, fontWeight: '600' },
+  viewOnlyNote: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, marginBottom: Spacing.md,
+    padding: Spacing.md, borderRadius: BorderRadius.md, backgroundColor: Colors.surface,
+    borderWidth: 1, borderColor: Colors.border,
+  },
+  viewOnlyText: { flex: 1, fontSize: FontSize.md, color: Colors.textSecondary },
   linkBtnText: { fontSize: FontSize.sm, color: Colors.primary, marginLeft: 4 },
   setBtn: { alignItems: 'center' },
   setBtnText: { fontSize: FontSize.xs, color: Colors.primary, marginTop: 2 },
