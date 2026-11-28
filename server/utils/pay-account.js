@@ -13,6 +13,7 @@
 const pc = require('./pay-cycle');
 const { findPartialDays } = require('./shift-work');
 const { todayStr } = require('./time');
+const { loanStateForCycle, loadLoans } = require('./staff-loans');
 
 const toPaise = (n) => Math.round((Number(n) || 0) * 100);
 const rupees = (p) => Math.round(p) / 100;
@@ -187,7 +188,25 @@ function computeCycleFromData(input) {
   }));
   const paidP = sumPaise(ofKind('salary'));
 
-  const dueP = earnedP + bonusP - fineP + correctionsP + carriedP + leavePayP + kmP - givenP - paidP;
+  const dueBeforeLoansP = earnedP + bonusP - fineP + correctionsP + carriedP + leavePayP + kmP - givenP - paidP;
+
+  // Loan cuts (staff loans): per loan in id order. A normal month cuts
+  // min(instalment, left); the final month cuts as much as Due allows, up to
+  // what is left. An explicit cut (including 0) wins.
+  const finalMonth = !!(payEnd && payEnd >= cycle.start && payEnd <= cycle.end);
+  const loanCuts = [];
+  let cutsP = 0;
+  for (const ln of (input.loans || [])) {
+    const leftP = toPaise(ln.left_before);
+    let cutP;
+    const edited = ln.explicit_cut != null;
+    if (edited) cutP = toPaise(ln.explicit_cut);
+    else if (finalMonth) cutP = Math.min(leftP, Math.max(0, dueBeforeLoansP - cutsP));
+    else cutP = Math.min(toPaise(ln.instalment), leftP);
+    cutsP += cutP;
+    loanCuts.push({ loan_id: Number(ln.id), amount: rupees(cutP), left_before: rupees(leftP), left_after: rupees(Math.max(0, leftP - cutP)), edited });
+  }
+  const dueP = dueBeforeLoansP - cutsP;
 
   return {
     salary: rupees(salaryP),
@@ -211,6 +230,9 @@ function computeCycleFromData(input) {
     given_total: rupees(givenP),
     paid,
     paid_total: rupees(paidP),
+    loan_cuts: loanCuts,
+    loan_cut_total: rupees(cutsP),
+    final_month: finalMonth,
     due: rupees(dueP),
     leave_carried_out: leaveChoice === 'carry' ? unusedLeave : 0,
   };
@@ -280,7 +302,7 @@ async function loadPerson(db, userId) {
       SELECT a.id, to_char(a.date, 'YYYY-MM-DD') AS date, a.amount, a.repaid_amount, a.source,
              u.name AS given_by_name
       FROM salary_advances a LEFT JOIN users u ON u.id = a.given_by
-      WHERE a.user_id = ? AND a.status IN ('approved', 'repaid')
+      WHERE a.user_id = ? AND a.status IN ('approved', 'repaid') AND a.loan_id IS NULL
       ORDER BY a.date, a.id
     `).all(userId);
     for (const a of advances) {
@@ -295,7 +317,9 @@ async function loadPerson(db, userId) {
     }
   }
 
-  return { userId, card, startDay, cycles, isLocked, advancesByCycle: byCycle };
+  const { loans, cutLines } = await loadLoans(db, userId);
+
+  return { userId, card, startDay, cycles, isLocked, advancesByCycle: byCycle, loans, cutLines };
 }
 
 // Open cycles walked back before finding a locked one or the go-live start;
@@ -304,7 +328,7 @@ async function loadPerson(db, userId) {
 const MAX_WALK_BACK = 240;
 
 async function buildInput(db, person, cycleStart, opts, depth) {
-  const { userId, card, startDay, cycles, isLocked } = person;
+  const { userId, card, startDay, cycles, isLocked, loans, cutLines } = person;
   const cycle = pc.cycleFor(dateStr(cycleStart), startDay);
   const today = opts.today || todayStr();
   const row = cycles.get(cycle.start);
@@ -355,6 +379,7 @@ async function buildInput(db, person, cycleStart, opts, depth) {
       card, cycle, today, presentDates, partialDates, marks, leaveCarriedIn, carriedIn,
       advances: person.advancesByCycle.get(cycle.start) || [],
       lines, leaveChoice,
+      loans: loanStateForCycle({ loans, cycleStart: cycle.start, startDay, isLocked, cutLines }),
     },
   };
 }
