@@ -730,6 +730,28 @@ check('FF m1: Collected with nothing left closes the loan as paid by cuts, no ex
   eq((await rowsOf("SELECT 1 FROM audit_logs WHERE action = 'staff_loan_repaid' AND entity_id = ?", id)).length >= 1, true, 'audited');
 });
 
+check('FF re-review: an open month that earns less than the instalment hands its left_after to the next month', async () => {
+  const db = await getDb();
+  const { c, e, M } = await makeLoanEmp(db, { name: 'VerifyLoan Walk' });
+  await db.prepare('UPDATE employee_salaries SET pay_account_from = CAST(? AS date) WHERE user_id = ?').run(M.prev2, e);
+  await db.prepare(`
+    INSERT INTO pay_day_marks (user_id, date, mark, set_by)
+    SELECT ?, d::date, 'present', ? FROM generate_series(CAST(? AS date), CAST(? AS date) + 2, interval '1 day') d
+  `).run(e, c.owner, M.prev2, M.prev2);
+  const g = await give(c, e, { amount: 9000, instalment: 1000, first_cycle_start: M.prev2 });
+  eq(g.status, 201, 'give ' + JSON.stringify(g.body));
+  const first = (await cycleOf(c, e, M.prev2)).result;
+  const second = (await cycleOf(c, e, M.prev)).result;
+  const third = (await cycleOf(c, e, M.cur)).result;
+  const cut1 = Number(first.loan_cuts[0].amount);
+  assert(cut1 < 1000, 'first month cut is below the instalment: ' + cut1);
+  eq(Number(first.due), 0, 'first month due 0 (cut capped at Due)');
+  eq(second.loan_cuts[0].left_before, first.loan_cuts[0].left_after, 'second left_before = first left_after');
+  eq(third.loan_cuts[0].left_before, second.loan_cuts[0].left_after, 'third left_before = second left_after');
+  eq(second.carried, first.due, 'carried agrees with first month due');
+  eq(Number(second.due), Math.round((Number(second.earned) + Number(second.carried) - Number(second.loan_cut_total)) * 100) / 100, 'second Due adds up');
+});
+
 async function cleanup() {
   const db = await getDb();
   const del = async (label, sql, ...p) => { try { await db.prepare(sql).run(...p); } catch (e) { console.error(`cleanup ${label}: ${e.message}`); } };

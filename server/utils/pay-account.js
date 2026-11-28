@@ -362,16 +362,29 @@ async function buildInput(db, person, cycleStart, opts, depth) {
   const prevRow = cycles.get(prevStart);
   let carriedIn = 0;
   let leaveCarriedIn = 0;
+  let prevLoanCuts = null; // the open previous month computed cuts, so the loan walk uses exactly them
   if (isLocked(prevStart)) {
     carriedIn = Number(prevRow.closing_balance) || 0;
     leaveCarriedIn = Number(prevRow.leave_carried) || 0;
   } else if (card.pay_account_from && prevStart >= card.pay_account_from) {
     if (depth >= (opts.maxWalkBack || MAX_WALK_BACK)) throw new Error('pay account walk-back limit reached');
     const prev = await buildInput(db, person, prevStart, { today, maxWalkBack: opts.maxWalkBack }, depth + 1);
-    carriedIn = computeCycleFromData(prev.input).due;
+    const prevResult = computeCycleFromData(prev.input);
+    carriedIn = prevResult.due;
+    prevLoanCuts = prevResult.loan_cuts || [];
   }
 
   const leaveChoice = opts.leaveChoice || (row && row.leave_choice) || 'lapse';
+
+  // A loan the open previous month cut: this month starts from that month left_after
+  // (the Due-capped figure), not from a re-walk at min(instalment, left).
+  let loanState = loanStateForCycle({ loans, cycleStart: cycle.start, startDay, isLocked, cutLines });
+  if (prevLoanCuts) {
+    const after = new Map(prevLoanCuts.map((c) => [Number(c.loan_id), toPaise(c.left_after)]));
+    loanState = loanState
+      .map((ln) => (after.has(ln.id) ? { ...ln, left_before: rupees(after.get(ln.id)) } : ln))
+      .filter((ln) => toPaise(ln.left_before) > 0);
+  }
 
   return {
     locked: isLocked(cycle.start),
@@ -379,7 +392,7 @@ async function buildInput(db, person, cycleStart, opts, depth) {
       card, cycle, today, presentDates, partialDates, marks, leaveCarriedIn, carriedIn,
       advances: person.advancesByCycle.get(cycle.start) || [],
       lines, leaveChoice,
-      loans: loanStateForCycle({ loans, cycleStart: cycle.start, startDay, isLocked, cutLines }),
+      loans: loanState,
     },
   };
 }
