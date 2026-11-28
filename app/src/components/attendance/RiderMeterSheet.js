@@ -114,10 +114,9 @@ export default function RiderMeterSheet({
       return;
     }
     setSaving(true);
+    let res;
     try {
-      const res = await api.addMyKmReading(await buildForm(confirmBig));
-      setSaving(false);
-      onSaved?.(res?.data?.reading || null, pickedKind);
+      res = await api.addMyKmReading(await buildForm(confirmBig));
     } catch (err) {
       setSaving(false);
       if (err && err.code === 'CONFIRM_BIG' && !confirmBig) {
@@ -127,6 +126,14 @@ export default function RiderMeterSheet({
         return;
       }
       showAlert('Reading not saved', errorText(err));
+      return;
+    }
+    // Awaited inside the guarded save, so the submit lock also covers the
+    // clock in / clock out the screen runs next.
+    try {
+      await onSaved?.(res?.data?.reading || null, pickedKind);
+    } finally {
+      setSaving(false);
     }
   };
 

@@ -133,6 +133,16 @@ export default function AttendanceScreen({ navigation }) {
     else showAlert('Bike meter reading missing', step.blocked);
   };
   const isKmBlock = (e) => e && (e.code === 'KM_ARRIVE_NEEDED' || e.code === 'KM_LEAVE_NEEDED');
+  // After any other clock failure (e.g. a dropped request) reload the meter
+  // status, so a retry does not ask for the photo again. A failed reload
+  // keeps the local status set when the reading was saved.
+  const refreshKmStatus = async () => {
+    if (!isRider) return;
+    try {
+      const st = (await api.getMyKmStatus())?.data;
+      if (st) setKmStatus(st);
+    } catch (_) { /* keep what we have */ }
+  };
 
   const doClockIn = async (locationId) => {
     setActionLoading(true);
@@ -141,7 +151,10 @@ export default function AttendanceScreen({ navigation }) {
       await fetchData();
     } catch (e) {
       if (isKmBlock(e)) await handleKmBlock(e, 'clock_in');
-      else appAlert('Error', e.message || 'Failed to clock in.');
+      else {
+        appAlert('Error', e.message || 'Failed to clock in.');
+        await refreshKmStatus();
+      }
     } finally {
       setActionLoading(false);
     }
@@ -154,7 +167,10 @@ export default function AttendanceScreen({ navigation }) {
       await fetchData();
     } catch (e) {
       if (isKmBlock(e)) await handleKmBlock(e, 'clock_out');
-      else appAlert('Error', e.message || 'Failed to clock out.');
+      else {
+        appAlert('Error', e.message || 'Failed to clock out.');
+        await refreshKmStatus();
+      }
     } finally {
       setActionLoading(false);
     }
@@ -183,9 +199,18 @@ export default function AttendanceScreen({ navigation }) {
     openMeterSheet(suggestKind(kmStatus?.last_reading, shopToday()), null, { choose: true });
   };
 
-  const handleMeterSaved = async () => {
+  const handleMeterSaved = async (reading, savedKind) => {
     const sheet = meterSheet;
     setMeterSheet(null);
+    // The reading is saved: mark it here first, so if the clock call below
+    // fails, the next Clock In / Clock Out tap goes straight through.
+    const kind = savedKind || sheet?.kind;
+    setKmStatus((st) => (st ? {
+      ...st,
+      ...(kind === 'arrive' ? { has_arrive: true, has_leave: false } : {}),
+      ...(kind === 'leave' ? { has_leave: true } : {}),
+      last_reading: reading || st.last_reading,
+    } : st));
     if (sheet?.then === 'clock_in') await doClockIn(sheet.locationId);
     else if (sheet?.then === 'clock_out') await doClockOut();
     else await fetchData();
