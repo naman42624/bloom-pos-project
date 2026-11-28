@@ -1514,6 +1514,10 @@ function ensureCompatibilityColumns() {
   // Additive (2026-10-31): the order a dues payment was taken together with at
   // checkout, so Sale Details can show it. NULL for every older row.
   ensureColumn('credit_payments', 'collected_with_sale_id', 'INTEGER REFERENCES sales(id) ON DELETE SET NULL');
+  // Payroll tab attendance edits: who changed a day, when, and why.
+  ensureColumn('attendance', 'edited_by', 'INTEGER');
+  ensureColumn('attendance', 'edited_at', 'TIMESTAMP');
+  ensureColumn('attendance', 'edit_note', 'TEXT');
 
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
