@@ -74,7 +74,7 @@ router.get('/', async (req, res, next) => {
         entry_mode: r.entry_mode || null,
       });
     }
-    res.json({ success: true, days });
+    res.json({ success: true, data: { days } });
   } catch (err) { next(err); }
 });
 
@@ -208,10 +208,11 @@ router.post('/:id(\\d+)/unlink', async (req, res, next) => {
       if (await db.prepare('SELECT 1 AS ok FROM refunds WHERE sale_id = ? LIMIT 1').get(saleId)) return fail(409, REFUND_BACK_MESSAGE);
 
       const before = { invoice_number: sale.invoice_number, invoice_fy: sale.invoice_fy, bill_date: spare.for_date, billed_at: sale.billed_at, billed_by: sale.billed_by, spare_id: spare.id };
-      await db.prepare(`
+      const cleared = await db.prepare(`
         UPDATE sales SET invoice_number = NULL, invoice_fy = NULL, bill_date = NULL, billed_at = NULL, billed_by = NULL
         WHERE id = ? AND invoice_number = ?
       `).run(saleId, spare.invoice_number);
+      if (!cleared.changes) return fail(409, 'This spare bill changed. Refresh the list.');
       await db.prepare("UPDATE bill_spares SET status = 'open', sale_id = NULL, filled_by = NULL, filled_at = NULL WHERE id = ?").run(spare.id);
       await db.prepare(`
         INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)

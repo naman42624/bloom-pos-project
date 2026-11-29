@@ -1694,7 +1694,8 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
             buyer_address = COALESCE(buyer_address, ?)
           WHERE id = ?
         `).run(gstin || null, legalName || null, address || null, saleId);
-        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true, from_spare: false } } };
+        const fromSpare = !!(await db.prepare("SELECT 1 AS ok FROM bill_spares WHERE sale_id = ? AND status = 'used' LIMIT 1").get(saleId));
+        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true, from_spare: fromSpare } } };
       }
 
       // A refunded sale could never get its credit note, so it gets no bill

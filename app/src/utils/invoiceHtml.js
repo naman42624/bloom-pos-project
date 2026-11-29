@@ -18,6 +18,12 @@ const METHOD = { cash: 'Cash', upi: 'UPI', card: 'Card', bank_transfer: 'Bank', 
 const payLine = (p) => (p.method === 'write_off' ? 'Written off' : `Paid: ${METHOD[p.method] || p.method}`);
 
 function formatWhen(value) {
+  // A plain 'YYYY-MM-DD' (a bill dated an earlier day) prints the date alone
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (ymd) {
+    const day = new Date(Date.UTC(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3])));
+    return esc(day.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }));
+  }
   const d = value instanceof Date ? value : (value ? new Date(String(value).replace(' ', 'T')) : null);
   if (!d || Number.isNaN(d.getTime())) return esc(value || '');
   const date = d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });

@@ -91,6 +91,14 @@ test('for_sale_on prints under the date on both layouts; a receipt has no Bill N
   assert(!inv.buildInvoiceHtml(r).includes('For sale on'), 'no for sale on');
 });
 
+test('a bill dated an earlier day prints that date alone, with no time and no shift', () => {
+  const v = { ...taxView(), date: '2026-11-27', bill_date: '2026-11-27' };
+  for (const html of [inv.buildInvoiceHtml(v), inv.buildInvoiceA4Html(v)]) {
+    assert(html.includes('27 Nov 2026'), 'date');
+    assert(!/27 Nov 2026\s+\d{1,2}:\d{2}/i.test(html), 'a time was printed');
+  }
+});
+
 let failed = 0;
 for (const t of tests) {
   try { t.fn(); console.log('  ok   ' + t.name); } catch (err) { failed++; console.log('  FAIL ' + t.name + '\n       ' + err.message); }
