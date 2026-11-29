@@ -1496,6 +1496,18 @@ class ApiService {
     return this.request('/rider-km/mine');
   }
 
+  getMyKmStatus() {
+    return this.request('/rider-km/mine/status');
+  }
+
+  addMyKmReading(formData) {
+    return this.request('/rider-km/mine/readings', {
+      method: 'POST',
+      body: formData,
+      headers: {}, // Let browser set Content-Type for FormData
+    });
+  }
+
   addKmReading(body) {
     return this.request('/rider-km/readings', { method: 'POST', body: JSON.stringify(body) });
   }

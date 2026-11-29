@@ -547,10 +547,15 @@ router.post('/geofence-event', authorize('manager', 'employee', 'counter_staff',
         const friendlyTime = new Intl.DateTimeFormat('en-IN', {
           timeZone: require('../utils/time').getTimezone(), hour: 'numeric', minute: '2-digit', hour12: true,
         }).format(new Date(now));
+        let kmNote = '';
+        if (req.user.role === 'delivery_partner') {
+          const kmSetting = db.prepare("SELECT value FROM settings WHERE key = 'rider_km_required'").get();
+          if (kmSetting && String(kmSetting.value) === '1') kmNote = ' Add your bike meter reading now.';
+        }
         createNotification({
           userIds: req.user.id,
           title: 'Clocked in automatically',
-          body: `${locationRow ? locationRow.name : 'Shop'}, ${friendlyTime} — not working? Tap to undo.`,
+          body: `${locationRow ? locationRow.name : 'Shop'}, ${friendlyTime} — not working? Tap to undo.${kmNote}`,
           type: 'attendance_auto_clockin',
           data: { screen: 'Attendance', attendanceId, action: 'undo_auto_clockin' },
         }).catch(() => {});

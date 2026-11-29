@@ -351,3 +351,34 @@ export function usualHomeProblem(text) {
   if (!/^\d{1,3}(\.\d)?$/.test(t) || Number(t) <= 0 || Number(t) > 200) return 'Type the usual home ride in km, like 8, or leave it empty.';
   return null;
 }
+
+// ─── Rider km place: the meter step beside Clock In / Clock Out ───
+export const KM_ARRIVE_MISSING_AT_CLOCK_OUT =
+  'Your Arriving bike meter reading is missing. Tap Add km reading at the top, or ask the counter to add it.';
+
+// What the rider must do before this clock action: null (nothing),
+// { kind: 'arrive' | 'leave' } (take the meter photo), or { blocked } (message).
+export function meterStepFor(status, action) {
+  if (!status || !status.required) return null;
+  if (action === 'clock_in') return status.has_arrive ? null : { kind: 'arrive' };
+  if (action === 'clock_out') {
+    if (!status.has_arrive) return { blocked: KM_ARRIVE_MISSING_AT_CLOCK_OUT };
+    return status.has_leave ? null : { kind: 'leave' };
+  }
+  return null;
+}
+
+// The "Add km reading" banner: clocked in (even automatically) without Arriving.
+export function showKmBanner(status) {
+  return !!(status && status.required && status.clocked_in && !status.has_arrive);
+}
+
+// Counter list line: "Arrived 12,340 · 9:12 am · Going home 12,402".
+export function riderTodayLine(r) {
+  const a = r && r.today_arrive;
+  if (!a) return 'Not arrived yet';
+  const n = (v) => Number(v).toLocaleString('en-IN');
+  const head = `Arrived ${n(a.meter)} · ${clockText(a.read_at)}`;
+  const l = r.today_leave;
+  return `${head} · ${l ? `Going home ${n(l.meter)}` : 'Going home: not yet'}`;
+}

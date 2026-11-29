@@ -11,6 +11,7 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { showAlert, appAlert } from '../utils/alert';
 import { LIMIT_SETTINGS, limitSettingProblem } from '../utils/staffMoney';
 import KmRateCard from '../components/expenses/KmRateCard';
+import useSubmitGuard from '../hooks/useSubmitGuard';
 
 const LIMIT_KEYS = LIMIT_SETTINGS.map((d) => d.key);
 
@@ -192,7 +193,7 @@ export default function SettingsScreen() {
 
   const hasChanges = Object.keys(editedValues).length > 0;
   const sortedKeys = Object.keys(settings)
-    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !LIMIT_KEYS.includes(k))
+    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'rider_km_required' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !LIMIT_KEYS.includes(k))
     // One "Bill and GST" row stands for every bill setting
     .concat(settings.bill_round_off ? ['bill_round_off'] : [])
     .sort();
@@ -211,6 +212,30 @@ export default function SettingsScreen() {
       appAlert('Error', err.message || 'Failed to update preference');
     }
   };
+
+  // Riders must add bike meter readings to clock in and out (owner only).
+  // Saves at once; on a failed save the switch goes back and says so.
+  const kmGuard = useSubmitGuard();
+  const [kmReqSaving, setKmReqSaving] = useState(false);
+  const [kmReqError, setKmReqError] = useState('');
+  const handleKmRequired = kmGuard(async (on) => {
+    if (!isOwner) return;
+    const value = on ? '1' : '0';
+    setKmReqSaving(true);
+    setKmReqError('');
+    try {
+      await api.updateSettings({ rider_km_required: value });
+      setSettings((prev) => ({
+        ...prev,
+        rider_km_required: { ...prev.rider_km_required, value },
+      }));
+      if (refreshSettings) await refreshSettings();
+    } catch (err) {
+      setKmReqError(err.message || "Couldn't save. Check the connection and tap the switch again.");
+    } finally {
+      setKmReqSaving(false);
+    }
+  });
 
   const [cashModeSaving, setCashModeSaving] = useState(null); // value being saved
   const [cashModeError, setCashModeError] = useState('');
@@ -407,6 +432,36 @@ export default function SettingsScreen() {
                   <View style={styles.modeError} accessibilityLiveRegion="polite">
                     <Ionicons name="alert-circle-outline" size={18} color={Colors.error} />
                     <Text style={styles.modeErrorText}>{cashModeError}</Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })()}
+
+          {/* ─── Riders: bike meter readings at clock in and out (owner only) ─── */}
+          {isOwner && settings.rider_km_required !== undefined && (() => {
+            const on = settings.rider_km_required?.value === '1';
+            return (
+              <View style={styles.settingRow}>
+                <Text style={styles.sectionTitle}>Riders</Text>
+                <View style={styles.switchRow}>
+                  <Text style={[styles.modeDesc, styles.switchLabel]}>
+                    Riders must add bike meter readings to clock in and out
+                  </Text>
+                  <Switch
+                    value={on}
+                    onValueChange={handleKmRequired}
+                    disabled={kmReqSaving}
+                    accessibilityLabel="Riders must add bike meter readings to clock in and out"
+                    trackColor={{ false: Colors.border, true: Colors.primary + '80' }}
+                    thumbColor={on ? Colors.primary : Colors.textLight}
+                  />
+                </View>
+                {kmReqSaving ? <Text style={styles.modeSaving}>Saving…</Text> : null}
+                {kmReqError ? (
+                  <View style={styles.modeError} accessibilityLiveRegion="polite">
+                    <Ionicons name="alert-circle-outline" size={18} color={Colors.error} />
+                    <Text style={styles.modeErrorText}>{kmReqError}</Text>
                   </View>
                 ) : null}
               </View>
@@ -648,6 +703,8 @@ const styles = StyleSheet.create({
   modeText: { flex: 1 },
   modeLabel: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   modeDesc: { fontSize: FontSize.md, color: Colors.textSecondary, lineHeight: 22 },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.md, minHeight: 56 },
+  switchLabel: { flex: 1, color: Colors.text },
   modeSaving: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: Spacing.xs },
   modeError: {
     flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.xs,

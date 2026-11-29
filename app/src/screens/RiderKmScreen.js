@@ -1,6 +1,8 @@
 /**
  * RiderKmScreen — one rider's km account (spec 2026-11-15 rider km account
- * §5, §7, §9). Opened from the rider's line on the Shopping money card.
+ * §5, §7, §9). Opened from a rider on the Rider km list (dashboard, Attendance
+ * hub). "Add km reading" opens the reading form with this rider picked; a
+ * reading with a meter photo has a camera button that shows the photo.
  *
  *   Not settled yet: 112 km · ₹336
  *   ⚠ Gaps to answer                       (orange, each with three answers)
@@ -32,7 +34,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import api from '../services/api';
+import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import { bumpActivity } from '../hooks/useIdleLock';
@@ -43,6 +45,7 @@ import {
   trimUpiOwn, canChangeReading, withinBackDays, shopToday, usualHomeProblem,
 } from '../utils/riderKm';
 import KmReadingForm from '../components/expenses/KmReadingForm';
+import ImageModal from '../components/ImageModal';
 import MethodSwitch from '../components/expenses/MethodSwitch';
 import { OpenRegisterForm } from '../components/OpenRegisterSheet';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -89,6 +92,9 @@ export default function RiderKmScreen({ route, navigation }) {
   const [missedGap, setMissedGap] = useState(null);  // a gap stretch
   const [correcting, setCorrecting] = useState(false);
   const [missedClose, setMissedClose] = useState(0); // bumps: the form asks before closing
+  const [adding, setAdding] = useState(false);       // Add km reading form
+  const [addClose, setAddClose] = useState(0);       // bumps: the form asks before closing
+  const [photoUri, setPhotoUri] = useState(null);    // meter photo being shown
   const [settleOpen, setSettleOpen] = useState(false);
   const [usualOpen, setUsualOpen] = useState(false);
 
@@ -290,9 +296,20 @@ export default function RiderKmScreen({ route, navigation }) {
               </TouchableOpacity>
             )}
           </View>
+          {!mine && (
+            <TouchableOpacity
+              style={[styles.outlineBtn, styles.addBtn]}
+              onPress={() => setAdding(true)}
+              accessibilityRole="button"
+              accessibilityLabel={`Add a km reading for ${name}`}
+            >
+              <Ionicons name="add" size={22} color={Colors.primary} />
+              <Text style={styles.outlineText}>Add km reading</Text>
+            </TouchableOpacity>
+          )}
           {days.length === 0 && (
             <Text style={styles.hint}>
-              {mine ? 'No readings since the last settlement.' : 'No readings since the last settlement. Add one from Add expense → Km reading.'}
+              {mine ? 'No readings since the last settlement.' : 'No readings since the last settlement. Tap Add km reading to add one.'}
             </Text>
           )}
           {days.map((d) => (
@@ -315,18 +332,33 @@ export default function RiderKmScreen({ route, navigation }) {
                     {!canChange && !mine && <Text style={styles.readOnlyHint}>{ASK_BOSS}</Text>}
                   </View>
                 );
-                if (!canChange) return <View key={r.id} style={styles.readingRow}>{body}</View>;
-                return (
+                const photo = r.photo_url
+                  ? (/^https?:/.test(r.photo_url) ? r.photo_url : `${getApiOrigin()}${r.photo_url}`)
+                  : null;
+                const photoBtn = photo ? (
                   <TouchableOpacity
-                    key={r.id}
-                    style={styles.readingRow}
-                    onPress={() => setEditing(r)}
+                    style={styles.photoBtn}
+                    onPress={() => setPhotoUri(photo)}
                     accessibilityRole="button"
-                    accessibilityLabel={`${KIND_WORDS[r.kind]} reading at ${clockText(r.read_at)}. Tap to change or remove.`}
+                    accessibilityLabel="See meter photo"
                   >
-                    {body}
-                    <Ionicons name="create-outline" size={20} color={Colors.textSecondary} />
+                    <Ionicons name="camera-outline" size={24} color={Colors.primary} />
                   </TouchableOpacity>
+                ) : null;
+                if (!canChange) return <View key={r.id} style={styles.readingRow}>{body}{photoBtn}</View>;
+                return (
+                  <View key={r.id} style={styles.readingRow}>
+                    <TouchableOpacity
+                      style={styles.readingTap}
+                      onPress={() => setEditing(r)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${KIND_WORDS[r.kind]} reading at ${clockText(r.read_at)}. Tap to change or remove.`}
+                    >
+                      {body}
+                      <Ionicons name="create-outline" size={20} color={Colors.textSecondary} />
+                    </TouchableOpacity>
+                    {photoBtn}
+                  </View>
                 );
               })}
             </View>
@@ -354,6 +386,8 @@ export default function RiderKmScreen({ route, navigation }) {
           </View>
         )}
       </ScrollView>
+
+      <ImageModal visible={!!photoUri} imageUrl={photoUri} onClose={() => setPhotoUri(null)} />
 
       {!mine && (
         <View style={styles.footer}>
@@ -386,6 +420,18 @@ export default function RiderKmScreen({ route, navigation }) {
             closeRequest={missedClose}
             onClose={() => setMissedGap(null)}
             onDone={(r) => { setMissedGap(null); done(r && r.message); }}
+          />
+        )}
+      </SheetModal>
+
+      <SheetModal visible={adding} onClose={() => setAddClose((n) => n + 1)}>
+        {adding && (
+          <KmReadingForm
+            locationId={locationId}
+            presetRider={{ id: userId, name }}
+            closeRequest={addClose}
+            onClose={() => setAdding(false)}
+            onDone={(r) => { setAdding(false); done(r && r.message); }}
           />
         )}
       </SheetModal>
@@ -996,6 +1042,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 52,
     borderTopWidth: 1, borderTopColor: Colors.border, paddingVertical: Spacing.xs,
   },
+  readingTap: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48 },
+  photoBtn: {
+    minWidth: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center',
+    borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface,
+  },
+  addBtn: { flexDirection: 'row', gap: Spacing.xs, marginVertical: Spacing.sm },
   readingText: { fontSize: FontSize.md, color: Colors.text, fontVariant: ['tabular-nums'] },
   stretchText: { fontSize: FontSize.md, color: Colors.textSecondary },
   readOnlyHint: { fontSize: FontSize.md, color: Colors.textSecondary },

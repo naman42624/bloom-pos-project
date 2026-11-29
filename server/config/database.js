@@ -1289,6 +1289,8 @@ function ensureCompatibilityColumns() {
   `);
   runPsql("INSERT INTO rider_km_rates (rate, effective_from) SELECT 3, '2000-01-01' WHERE NOT EXISTS (SELECT 1 FROM rider_km_rates)");
   runPsql('CREATE INDEX IF NOT EXISTS idx_rider_km_readings_user_read ON rider_km_readings(user_id, read_at)');
+  // Meter photo on a reading (required when the rider adds it, optional at the counter).
+  ensureColumn('rider_km_readings', 'photo_url', 'TEXT');
   runPsql('CREATE INDEX IF NOT EXISTS idx_rider_km_settlements_user ON rider_km_settlements(user_id, id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_rider_km_settlements_register ON rider_km_settlements(register_id)');
   ensureColumn('users', 'km_usual_home_ride', 'DECIMAL(10,1)');
@@ -1304,6 +1306,7 @@ function ensureCompatibilityColumns() {
       AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'rider_petrol_backfilled')
   `);
   runPsql(`INSERT INTO settings (key, value, description) VALUES ('rider_petrol_backfilled', 'done', 'Marker: rider petrol flag backfilled once from the item named Petrol') ON CONFLICT (key) DO NOTHING`);
+  runPsql(`INSERT INTO settings (key, value, description) VALUES ('rider_km_required', '0', 'Riders must add a bike meter reading to clock in and out') ON CONFLICT (key) DO NOTHING`);
   for (const [k, v, d] of [
     ['advance_daily_limit', '500', 'Most salary advance one person can get in a day without a manager or owner PIN'],
     ['advance_monthly_limit', '2000', 'Most salary advance one person can get in a month without a manager or owner PIN'],

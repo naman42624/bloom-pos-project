@@ -3,6 +3,9 @@
 // (the maths and writes live in utils/rider-km-data.js). Async DB layer only. Helpers are default-denied by
 // authenticate (nothing here is in helper-routes.js).
 const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 const { getDb, withMoneyTx } = require('../config/database-async');
 const { authenticate } = require('../middleware/auth');
 const { buildChain, priceStretches } = require('../utils/rider-km');
@@ -10,6 +13,7 @@ const {
   loadChainInputs, isRider, fmtLocal, computeSettlement, commitSettlement, collectOpenItems, SETTLE_MSG,
 } = require('../utils/rider-km-data');
 const { todayStr } = require('../utils/time');
+const { riderKmState } = require('../utils/rider-km-guard');
 
 const router = express.Router();
 
@@ -19,6 +23,7 @@ const RIDER_LOCK_NS = 7304;
 const BACK_DAYS = 7;
 
 const MSG = {
+  riderNoShop: 'You are not added to this shop yet. Ask the owner to add you.',
   location: 'Pick a shop first.',
   rider: 'Pick the rider from the list.',
   kind: 'Pick Arriving, Going home or Type km instead.',
@@ -39,6 +44,9 @@ const MSG = {
   rate: 'Type a rate above ₹0, like 3.',
   usual: 'Type the usual home ride in km, like 8, or leave it empty.',
   riderOnly: 'This is only for riders.',
+  photo: 'Take a photo of the bike meter.',
+  riderKind: 'Pick Arriving or Going home.',
+  badPhoto: 'Take the photo again. It must be a picture under 5 MB.',
   forbidden: "You don't have access to this.",
 };
 
@@ -77,6 +85,52 @@ function parseKm(v, { min = 0, max = 100000, allowZero = true } = {}) {
 const forGivers = (req, res, next) => (GIVER_ROLES.includes(req.user.role)
   ? next()
   : res.status(403).json({ success: false, message: MSG.forbidden }));
+
+// ─── Meter photo upload (same rules as delivery proofs) ─────
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    const dir = path.join(__dirname, '..', 'uploads', 'rider-km');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname) || '.jpg';
+    cb(null, `km_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
+  },
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (/^\.(jpe?g|png|webp)$/i.test(path.extname(file.originalname)) && /^image\/(jpeg|png|webp)$/i.test(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPEG/PNG/WebP images allowed'));
+    }
+  },
+});
+function dropFile(req) {
+  if (!req.file || !req.file.path) return;
+  try { fs.unlinkSync(req.file.path); } catch { /* already gone */ }
+  req.file = null;
+}
+// Optional 'photo' field. A refused or failed request never keeps its file:
+// it is removed before any error answer is sent. A JSON body passes through.
+const photoUpload = (req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body) => { if (res.statusCode >= 400) dropFile(req); return json(body); };
+  res.on('finish', () => { if (res.statusCode >= 400) dropFile(req); });
+  upload.single('photo')(req, res, (err) => {
+    if (err) {
+      dropFile(req);
+      return res.status(400).json({ success: false, message: MSG.badPhoto });
+    }
+    return next();
+  });
+};
+const photoUrlOf = (req) => (req.file ? `/uploads/rider-km/${req.file.filename}` : null);
+// A form field arrives as a string ('1', 'true'); JSON keeps its own value.
+const flagOn = (v) => (typeof v === 'string' ? ['1', 'true'].includes(v.trim().toLowerCase()) : !!v);
 
 async function isLinked(db, userId, locationId) {
   return !!(await db.prepare('SELECT 1 AS ok FROM user_locations WHERE user_id = ? AND location_id = ?').get(userId, locationId));
@@ -194,6 +248,7 @@ const outReading = (r) => ({
   typed_km: r.typed_km == null ? null : Number(r.typed_km), read_at: r.read_at, note: r.note || null,
   location_id: r.location_id == null ? null : Number(r.location_id),
   created_by: r.created_by == null ? null : Number(r.created_by),
+  photo_url: r.photo_url || null,
 });
 
 async function history(db, userId) {
@@ -265,7 +320,7 @@ function todayWorkKm(inputs) {
 async function readingRow(tx, id) {
   return tx.prepare(`
     SELECT id, user_id, location_id, kind, meter, typed_km, to_char(read_at, 'YYYY-MM-DD HH24:MI:SS') AS read_at,
-           note, created_by, settlement_id, removed_at
+           note, created_by, settlement_id, removed_at, photo_url
     FROM rider_km_readings WHERE id = ?
   `).get(id);
 }
@@ -290,6 +345,15 @@ router.get('/riders', authenticate, forGivers, async (req, res, next) => {
           OR EXISTS (SELECT 1 FROM rider_km_settlements s WHERE s.user_id = u.id))
       ORDER BY u.name ASC, u.id ASC
     `).all(locationId);
+    const today = fmtLocal(new Date()).slice(0, 10);
+    const todayOf = async (riderId, kind) => {
+      const t = await db.prepare(`
+        SELECT meter, to_char(read_at, 'YYYY-MM-DD HH24:MI:SS') AS read_at FROM rider_km_readings
+        WHERE user_id = ? AND kind = ? AND removed_at IS NULL AND CAST(read_at AS date) = CAST(? AS date)
+        ORDER BY read_at DESC, id DESC LIMIT 1
+      `).get(riderId, kind, today);
+      return t ? { meter: t.meter == null ? null : Number(t.meter), read_at: t.read_at } : null;
+    };
     const data = [];
     for (const r of riders) {
       const active = Number(r.is_active) === 1;
@@ -306,14 +370,54 @@ router.get('/riders', authenticate, forGivers, async (req, res, next) => {
         has_account: inputs.readings.length > 0 || !!inputs.lastSettlement,
         unsettled_km: v.priced.paidKm, open_day: v.chain.openDay,
         gaps: v.gapsOpen, balance_paise: s.gapsOpen ? null : s.netPaise,
+        today_arrive: await todayOf(r.id, 'arrive'), today_leave: await todayOf(r.id, 'leave'),
       });
     }
     res.json({ success: true, data });
   } catch (err) { next(err); }
 });
 
+// One new reading, inside a money transaction: settled range, back-days
+// window, duplicate (same kind and number within 2 minutes), meter order and
+// the big-number confirm. Shared by the counter and the rider.
+async function addReading(tx, {
+  riderId, locationId, kind, meter, typedKm, readAt, note, createdBy, actorRole, photoUrl, confirmBig,
+}) {
+  await lockRider(tx, riderId);
+  if (await inSettledRange(tx, riderId, readAt)) throw coded(409, 'SETTLED_RANGE', MSG.settled);
+  if (!isBoss(actorRole) && readAt.slice(0, 10) < minBackDate()) throw httpError(403, MSG.backDays);
+
+  const dup = await tx.prepare(`
+    SELECT id FROM rider_km_readings
+    WHERE user_id = ? AND removed_at IS NULL AND kind = ?
+      AND ${kind === 'typed' ? 'typed_km' : 'meter'} = ?
+      AND ABS(EXTRACT(EPOCH FROM (read_at - CAST(? AS timestamp)))) <= 120
+    ORDER BY id ASC LIMIT 1
+  `).get(riderId, kind, kind === 'typed' ? typedKm : meter, readAt);
+  if (dup) {
+    const existing = await readingRow(tx, dup.id);
+    return { reading: outReading(existing), today_work_km: todayWorkKm(await loadChainInputs(tx, riderId)), duplicate: true };
+  }
+
+  if (meter !== null && !(await meterOrderOk(tx, riderId, meter, readAt, 0))) throw coded(409, 'METER_DOWN', MSG.meterDown);
+
+  const ins = { id: Number((await tx.prepare(`
+    INSERT INTO rider_km_readings (user_id, location_id, kind, meter, typed_km, read_at, note, created_by, photo_url)
+    VALUES (?, ?, ?, ?, ?, CAST(? AS timestamp), ?, ?, ?)
+  `).run(riderId, locationId, kind, meter, typedKm, readAt, note, createdBy, photoUrl || null)).lastInsertRowid) };
+  const inputs = await loadChainInputs(tx, riderId);
+  const big = bigWork(inputs, ins.id);
+  if (big && !confirmBig) {
+    throw coded(409, 'CONFIRM_BIG', `Is ${meter} right? That is ${big.km} km of work.`);
+  }
+  const row = await readingRow(tx, ins.id);
+  await audit(tx, ins.id, createdBy, 'km_reading_add', null, { user_id: riderId, kind, meter, typed_km: typedKm, read_at: readAt });
+  return { reading: outReading(row), today_work_km: todayWorkKm(inputs), duplicate: false };
+}
+
 // ─── POST /api/rider-km/readings ─────────────────────────────
-router.post('/readings', authenticate, forGivers, async (req, res, next) => {
+// JSON, or multipart with an optional 'photo' of the meter.
+router.post('/readings', authenticate, forGivers, photoUpload, async (req, res, next) => {
   try {
     const b = req.body || {};
     const riderId = parseId(b.user_id);
@@ -338,38 +442,11 @@ router.post('/readings', authenticate, forGivers, async (req, res, next) => {
     const readAt = resolveReadAt(b.read_at);
     const note = b.note ? String(b.note).slice(0, 200) : null;
 
-    const out = await withMoneyTx(async (tx) => {
-      await lockRider(tx, riderId);
-      if (await inSettledRange(tx, riderId, readAt)) throw coded(409, 'SETTLED_RANGE', MSG.settled);
-      if (!isBoss(req.user.role) && readAt.slice(0, 10) < minBackDate()) throw httpError(403, MSG.backDays);
-
-      const dup = await tx.prepare(`
-        SELECT id FROM rider_km_readings
-        WHERE user_id = ? AND removed_at IS NULL AND kind = ?
-          AND ${b.kind === 'typed' ? 'typed_km' : 'meter'} = ?
-          AND ABS(EXTRACT(EPOCH FROM (read_at - CAST(? AS timestamp)))) <= 120
-        ORDER BY id ASC LIMIT 1
-      `).get(riderId, b.kind, b.kind === 'typed' ? typedKm : meter, readAt);
-      if (dup) {
-        const existing = await readingRow(tx, dup.id);
-        return { reading: outReading(existing), today_work_km: todayWorkKm(await loadChainInputs(tx, riderId)), duplicate: true };
-      }
-
-      if (meter !== null && !(await meterOrderOk(tx, riderId, meter, readAt, 0))) throw coded(409, 'METER_DOWN', MSG.meterDown);
-
-      const ins = { id: Number((await tx.prepare(`
-        INSERT INTO rider_km_readings (user_id, location_id, kind, meter, typed_km, read_at, note, created_by)
-        VALUES (?, ?, ?, ?, ?, CAST(? AS timestamp), ?, ?)
-      `).run(riderId, locationId, b.kind, meter, typedKm, readAt, note, req.user.id)).lastInsertRowid) };
-      const inputs = await loadChainInputs(tx, riderId);
-      const big = bigWork(inputs, ins.id);
-      if (big && !b.confirm_big) {
-        throw coded(409, 'CONFIRM_BIG', `Is ${meter} right? That is ${big.km} km of work.`);
-      }
-      const row = await readingRow(tx, ins.id);
-      await audit(tx, ins.id, req.user.id, 'km_reading_add', null, { user_id: riderId, kind: b.kind, meter, typed_km: typedKm, read_at: readAt });
-      return { reading: outReading(row), today_work_km: todayWorkKm(inputs), duplicate: false };
-    });
+    const out = await withMoneyTx((tx) => addReading(tx, {
+      riderId, locationId, kind: b.kind, meter, typedKm, readAt, note,
+      createdBy: req.user.id, actorRole: req.user.role, photoUrl: photoUrlOf(req), confirmBig: flagOn(b.confirm_big),
+    }));
+    if (out.duplicate) dropFile(req);
     res.status(out.duplicate ? 200 : 201).json({ success: true, data: { reading: out.reading, today_work_km: out.today_work_km } });
   } catch (err) { sendError(res, next, err); }
 });
@@ -588,6 +665,54 @@ router.get('/mine', authenticate, async (req, res, next) => {
     if (!data) return res.status(404).json({ success: false, message: MSG.rider });
     res.json({ success: true, data });
   } catch (err) { next(err); }
+});
+
+const riderOnly = (req, res, next) => (req.user.role === 'delivery_partner'
+  ? next()
+  : res.status(403).json({ success: false, message: MSG.riderOnly }));
+
+// ─── GET /api/rider-km/mine/status (the rider) ───────────────
+router.get('/mine/status', authenticate, riderOnly, async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const st = await riderKmState(db, req.user.id);
+    const last = await db.prepare(`
+      SELECT id FROM rider_km_readings WHERE user_id = ? AND removed_at IS NULL
+      ORDER BY read_at DESC, id DESC LIMIT 1
+    `).get(req.user.id);
+    res.json({
+      success: true,
+      data: {
+        required: st.required, clocked_in: st.clockedIn, has_arrive: st.hasArrive, has_leave: st.hasLeave,
+        last_reading: last ? outReading(await readingRow(db, last.id)) : null,
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+// ─── POST /api/rider-km/mine/readings (the rider) ────────────
+// Multipart: photo (required), kind arrive|leave, meter, location_id,
+// confirm_big. The time is always the server's now.
+router.post('/mine/readings', authenticate, riderOnly, photoUpload, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    if (!req.file) return res.status(400).json({ success: false, message: MSG.photo });
+    if (!['arrive', 'leave'].includes(b.kind)) return res.status(400).json({ success: false, message: MSG.riderKind });
+    const meter = parseKm(b.meter, { min: 0, max: 9999999 });
+    if (meter === null) return res.status(400).json({ success: false, message: MSG.meter });
+    const locationId = parseId(b.location_id);
+    if (!locationId) return res.status(400).json({ success: false, message: MSG.location });
+    const riderId = Number(req.user.id);
+    const db = await getDb();
+    if (!(await isRider(db, riderId, locationId))) return res.status(403).json({ success: false, message: MSG.riderNoShop });
+
+    const out = await withMoneyTx((tx) => addReading(tx, {
+      riderId, locationId, kind: b.kind, meter, typedKm: null, readAt: fmtLocal(new Date()), note: null,
+      createdBy: riderId, actorRole: req.user.role, photoUrl: photoUrlOf(req), confirmBig: flagOn(b.confirm_big),
+    }));
+    if (out.duplicate) dropFile(req);
+    res.status(out.duplicate ? 200 : 201).json({ success: true, data: { reading: out.reading, today_work_km: out.today_work_km } });
+  } catch (err) { sendError(res, next, err); }
 });
 
 // ─── PUT /api/rider-km/:userId/usual-home ────────────────────

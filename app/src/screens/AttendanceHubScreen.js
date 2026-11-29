@@ -49,6 +49,8 @@ export default function AttendanceHubScreen({ navigation }) {
     { key: 'ShiftManagement', label: 'Shifts', icon: 'calendar' },
     { key: 'SalaryAdvances', label: 'Advances', icon: 'cash', badge: advancesPendingCount },
     { key: 'AttendanceReport', label: 'Reports', icon: 'bar-chart' },
+    // Riders' bike meter readings for today (spec 2026-11-28 rider km place).
+    { key: 'RiderKmList', label: 'Rider km', icon: 'bicycle', showFor: isOwner || user?.role === 'manager' },
     ...(isOwner || mgrSeesPay ? [{ key: 'SalaryManagement', label: 'Salaries & Payroll', icon: 'wallet' }] : []),
   ].filter((l) => l.showFor !== false);
 

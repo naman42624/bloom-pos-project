@@ -1,6 +1,8 @@
 /**
- * KmReadingForm: a rider's bike meter reading, shown inside the Add expense
- * sheet in place (like MoneyToStaffForm). Spec 2026-11-15 rider km account §7.
+ * KmReadingForm: a rider's bike meter reading, shown in a sheet on the rider
+ * km screen (Add km reading, a gap's missed readings) and from the register
+ * close reminder. Spec 2026-11-15 rider km account §7; no longer on the Add
+ * expense sheet (2026-11-28 rider km place).
  *
  *   ‹  Km reading                                   ✕
  *   Rider              (Lakshman) (Ravi)
@@ -10,8 +12,8 @@
  *   For another day ›            Type km instead ›
  *   [            Save reading            ]
  *
- * Common case: Add expense → Km reading → rider → type the meter → Save
- * (3 taps and one typed number; the meter box takes focus after the rider).
+ * Common case: Rider km → rider → Add km reading → type the meter → Save
+ * (the rider is preset; the meter box takes focus).
  *
  * Props: locationId, onBack(), onClose(), onDone({ expense: null, removed: false, message }),
  *        closeRequest (bumps when the modal asks to close),
