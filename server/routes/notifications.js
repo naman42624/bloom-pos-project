@@ -35,6 +35,42 @@ async function sendExpoPush(tokens, title, body, data = {}) {
   }
 }
 
+// ─── Notification rows and pushes (shared) ───────────────────
+// Both take the db handle to use: the sync layer, the async pool, or a
+// money transaction (so rows can be written with other work, all or none).
+
+/** Writes one in-app notification row per user. Throws on a failed write. */
+async function insertNotifications(db, userIds, { title, body, type = 'general', data = {} }) {
+  const ids = Array.isArray(userIds) ? userIds : [userIds];
+  const dataStr = JSON.stringify(data);
+  const insert = db.prepare(
+    'INSERT INTO notifications (user_id, title, body, type, data, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  );
+  for (const uid of ids) {
+    await insert.run(uid, title, body, type, dataStr, nowLocal());
+  }
+}
+
+/** Sends a push to every device of these users, fire and forget. Does
+ * nothing when DISABLE_PUSH=1. Never throws. */
+async function pushToUsers(db, userIds, { title, body, data = {} }) {
+  if (process.env.DISABLE_PUSH === '1') return;
+  try {
+    const ids = Array.isArray(userIds) ? userIds : [userIds];
+    const pushTokens = [];
+    for (const uid of ids) {
+      const tokens = await db.prepare('SELECT token FROM push_tokens WHERE user_id = ?').all(uid);
+      pushTokens.push(...tokens.map((t) => t.token));
+    }
+    if (pushTokens.length > 0) {
+      // Fire and forget — don't await in hot path (sendExpoPush catches its own errors)
+      sendExpoPush(pushTokens, title, body, data);
+    }
+  } catch (err) {
+    console.error('push notification error:', err.message);
+  }
+}
+
 // ─── Notification Helper (used by other routes) ─────────────
 /**
  * Create in-app notification and optionally send push.
@@ -49,30 +85,8 @@ async function sendExpoPush(tokens, title, body, data = {}) {
 async function createNotification({ userIds, title, body, type = 'general', data = {}, sendPush = true }) {
   try {
     const db = getDb();
-    const ids = Array.isArray(userIds) ? userIds : [userIds];
-    const dataStr = JSON.stringify(data);
-
-    const insert = db.prepare(
-      'INSERT INTO notifications (user_id, title, body, type, data, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-
-    const pushTokens = [];
-    for (const uid of ids) {
-      insert.run(uid, title, body, type, dataStr, nowLocal());
-      if (sendPush && process.env.DISABLE_PUSH !== '1') {
-        const tokens = db.prepare('SELECT token FROM push_tokens WHERE user_id = ?').all(uid);
-        pushTokens.push(...tokens.map((t) => t.token));
-      }
-    }
-
-    if (sendPush && process.env.DISABLE_PUSH !== '1' && pushTokens.length > 0) {
-      // Fire and forget — don't await in hot path
-      sendExpoPush(pushTokens, title, body, data).then((result) => {
-        if (result?.data) {
-          // Push delivery receipt acknowledged; no DB write required.
-        }
-      });
-    }
+    await insertNotifications(db, userIds, { title, body, type, data });
+    if (sendPush) await pushToUsers(db, userIds, { title, body, data });
   } catch (err) {
     console.error('createNotification error:', err.message);
   }
@@ -232,3 +246,5 @@ module.exports = router;
 module.exports.createNotification = createNotification;
 module.exports.notifyByRole = notifyByRole;
 module.exports.sendExpoPush = sendExpoPush;
+module.exports.insertNotifications = insertNotifications;
+module.exports.pushToUsers = pushToUsers;

@@ -135,6 +135,7 @@ async function runSpareReminders(db, today = todayStr(), opts = {}) {
   const only = Array.isArray(opts.ownerIds) ? new Set(opts.ownerIds.map(Number)) : null;
   const msg = { title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest), type: 'bill_spares', data: { screen: 'SpareBills' } };
   const { withMoneyTx } = require('../config/database-async');
+  const { insertNotifications, pushToUsers } = require('../routes/notifications');
   let ids;
   try {
     ids = await withMoneyTx(async (tx) => {
@@ -147,15 +148,8 @@ async function runSpareReminders(db, today = todayStr(), opts = {}) {
         INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
         VALUES ('bill_spare_reminder', 0, NULL, ?, NULL, ?, CURRENT_TIMESTAMP)
       `).run(day, JSON.stringify({ open_older: n, oldest: stat.oldest, to }));
-      if (opts.notify) {
-        await opts.notify(tx, to, msg);
-      } else {
-        const { nowLocal } = require('./time');
-        for (const uid of to) {
-          await tx.prepare('INSERT INTO notifications (user_id, title, body, type, data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(uid, msg.title, msg.body, msg.type, JSON.stringify(msg.data), nowLocal());
-        }
-      }
+      if (opts.notify) await opts.notify(tx, to, msg);
+      else await insertNotifications(tx, to, msg);
       return to;
     });
   } catch (err) {
@@ -163,13 +157,7 @@ async function runSpareReminders(db, today = todayStr(), opts = {}) {
     return 0;
   }
   if (!ids) return 0;
-  if (ids.length && process.env.DISABLE_PUSH !== '1') {
-    try {
-      const { sendExpoPush } = require('../routes/notifications');
-      const tokens = await db.prepare(`SELECT token FROM push_tokens WHERE user_id IN (${ids.map(() => '?').join(', ')})`).all(...ids);
-      if (tokens.length) sendExpoPush(tokens.map((t) => t.token), msg.title, msg.body, msg.data).catch(() => {});
-    } catch (err) { console.error('bill spare reminder push failed:', err.message); }
-  }
+  if (ids.length) await pushToUsers(db, ids, msg);
   return 1;
 }
 
