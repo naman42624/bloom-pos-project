@@ -30,6 +30,7 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
+const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
 try {
@@ -340,6 +341,7 @@ router.get('/', authenticate, async (req, res, next) => {
       normalized.display_stage = computeOrderStage(normalized, req.user.role, stageFlags);
       if (req.user.role !== 'owner') delete normalized.vendor_name;
       normalized.tracking_url = buildTrackingUrl(normalized.id);
+      normalized.has_bill = !!normalized.invoice_number;
       return normalized;
     });
 
@@ -1266,6 +1268,17 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       return res.status(400).json({ success: false, message: "This sale was undone or cancelled — it can't be changed." });
     }
 
+    // A billed sale keeps its items and amounts: only the payment method
+    // and the customer or note text may still change. Refund it instead.
+    // Only a real bill (billed_at) locks it, until all paid is refunded; an
+    // old auto-numbered sale edits as before.
+    if (await isBillLocked(db, oldSale)) {
+      const BILLED_EDIT_KEYS = ['payments', 'payment_status', 'customer_name', 'customer_phone', 'order_notes', 'customer_notes', 'delivery_address'];
+      if (Object.keys(req.body || {}).some((k) => !BILLED_EDIT_KEYS.includes(k))) {
+        return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
+      }
+    }
+
     // 1. Permission Check. Staff edit their own sales. A coworker's quick
     // sale is the exception: anyone working at that shop may switch its
     // Cash/UPI (only the payment, only while its register session is open,
@@ -1644,6 +1657,75 @@ router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee
   } catch (err) { next(err); }
 });
 
+// ─── POST /api/sales/:id/bill ────────────────────────────────
+// Bills on request (2026-11-29): gives a sale its bill number. Safe to repeat:
+// a sale that already has one answers with it. Staff may only bill a sale
+// whose bill day (the day it was fully paid) is today; the owner may bill any
+// day and the bill is dated today.
+router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
+  try {
+    const saleId = Number(req.params.id);
+    const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
+    const buyerName = clean(req.body.buyer_name, 150);
+    const legalName = clean(req.body.buyer_legal_name, 150);
+    const gstin = clean(req.body.buyer_gstin, 15).toUpperCase();
+    const address = clean(req.body.buyer_address, 500);
+    const fail = (status, message) => ({ status, body: { success: false, message } });
+
+    const outcome = await withMoneyTx(async (db) => {
+      const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      if (!sale) return fail(404, 'Sale not found');
+      if (sale.status === 'cancelled') return fail(409, "This sale was cancelled, so it can't get a bill.");
+      if (gstin && !GSTIN_RE.test(gstin)) return fail(400, "That GSTIN doesn't look right. Check it with the customer, or leave it blank.");
+
+      if (sale.invoice_number) {
+        // Already billed: fill only the buyer details the sale does not have
+        await db.prepare(`
+          UPDATE sales SET
+            buyer_gstin = COALESCE(buyer_gstin, ?),
+            buyer_legal_name = COALESCE(buyer_legal_name, ?),
+            buyer_address = COALESCE(buyer_address, ?)
+          WHERE id = ?
+        `).run(gstin || null, legalName || null, address || null, saleId);
+        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true } } };
+      }
+
+      // A refunded sale could never get its credit note, so it gets no bill
+      if (await hasProcessedRefund(db, saleId)) return fail(409, REFUNDED_NO_BILL_MESSAGE);
+
+      const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(sale.location_id);
+      if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
+
+      const today = localToday();
+      if (req.user.role !== 'owner') {
+        const day = await billDayFor(db, saleId);
+        if (day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+      }
+
+      const invoice = await nextInvoiceNumber(db, sale.location_id, 'invoice', today, { series: 'bill' });
+      await db.prepare(`
+        UPDATE sales SET
+          invoice_number = ?, invoice_fy = ?, bill_date = ?, billed_at = ?, billed_by = ?,
+          buyer_gstin = COALESCE(?, buyer_gstin),
+          buyer_legal_name = COALESCE(?, buyer_legal_name),
+          buyer_address = COALESCE(?, buyer_address),
+          customer_name = CASE WHEN COALESCE(customer_name, '') = '' AND ? <> '' THEN ? ELSE customer_name END
+        WHERE id = ?
+      `).run(invoice.number, invoice.fy, today, nowLocal(), req.user.id,
+        gstin || null, legalName || null, address || null, buyerName, buyerName, saleId);
+
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
+      `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null }), JSON.stringify({ invoice_number: invoice.number, bill_date: today }));
+
+      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false } } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
 // ─── GET /api/sales/:id/credit-note ──────────────────────────
 // The printed credit note for this sale's refund (utils/invoice-view.js)
 router.get('/:id/credit-note', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
@@ -1877,6 +1959,14 @@ router.get('/:id', authenticate, async (req, res, next) => {
     if (req.user.role !== 'owner') delete sale.vendor_name;
 
     sale.tracking_url = buildTrackingUrl(sale.id);
+
+    // Bills on request: has_bill, billed_at and bill_date say whether a bill
+    // number was made; bill_day is the day the sale was fully paid
+    sale.has_bill = !!sale.invoice_number;
+    sale.bill_day = await billDayFor(db, sale.id);
+    // can_bill and bill_locked are worked out here for this role and the
+    // server day, so the screens never re-derive them (or trust a phone clock)
+    Object.assign(sale, await billFlagsFor(db, sale.id, req.user.role));
 
     // Slip QR (spec 2026-10-28 §3.4): every role that can print the shop copy
     // gets it, riders included. Customers get neither field.
@@ -2393,9 +2483,24 @@ router.post(
           needsProduction = true;
         }
 
-        // Invoice number: taken last, inside this transaction, so a refused
-        // or failed sale never uses one up
-        const invoice = await nextInvoiceNumber(db, location_id, 'invoice');
+        // Bill number (bills on request, 2026-11-29): no sale is numbered
+        // automatically. Only a sale made with a buyer GSTIN at a shop that
+        // has its own GSTIN is billed here, taken last inside this
+        // transaction so a refused or failed sale never uses one up. The
+        // buyer GSTIN is still saved when no number is taken.
+        let invoice = { number: null, fy: null };
+        let billedAt = null;
+        let billedBy = null;
+        let billDate = null;
+        if (buyerGstin) {
+          const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(location_id);
+          if (shop && String(shop.gst_number || '').trim()) {
+            invoice = await nextInvoiceNumber(db, location_id, 'invoice', localToday(), { series: 'bill' });
+            billedAt = nowLocal();
+            billedBy = req.user.id;
+            billDate = localToday();
+          }
+        }
 
         // Insert sale
         const saleResult = await db.prepare(`
@@ -2408,8 +2513,9 @@ router.post(
             sender_name, sender_phone, receiver_name, receiver_phone, sender_message,
             created_by, created_at, is_credit_sale, vendor_name, entry_mode, sold_by, client_ref,
             bill_version, round_off, delivery_tax, delivery_tax_rate, taxable_total, cgst_total, sgst_total,
-            invoice_number, invoice_fy, buyer_gstin, buyer_legal_name, channel_detail)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            invoice_number, invoice_fy, buyer_gstin, buyer_legal_name, channel_detail,
+            billed_at, billed_by, bill_date)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           saleNumber, location_id, customer_id || null, saleCustomerName || null, saleCustomerPhone || null,
           subtotal, taxTotal, discountAmount, discount_type || null, discountPercentage, discountApprovedBy,
@@ -2425,7 +2531,8 @@ router.post(
           2, bill.roundOffP / 100, bill.delivery.taxP / 100, bill.delivery.amountP > 0 ? bill.delivery.taxRate : null,
           bill.taxableP / 100, bill.cgstP / 100, bill.sgstP / 100,
           invoice.number, invoice.fy, buyerGstin, buyerGstin ? (String(req.body.buyer_legal_name || '').trim().slice(0, 150) || null) : null,
-          channel === 'other_app' ? (String(channel_detail || '').trim().slice(0, 60) || null) : null
+          channel === 'other_app' ? (String(channel_detail || '').trim().slice(0, 60) || null) : null,
+          billedAt, billedBy, billDate
         );
         const saleId = saleResult.lastInsertRowid;
 
@@ -2888,6 +2995,12 @@ router.put(
       const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(req.params.id);
       if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
       if (sale.status === 'cancelled') return res.status(400).json({ success: false, message: 'Sale already cancelled' });
+
+      // A billed sale can only be cancelled once all that was paid on it has
+      // been refunded (nothing paid: allowed). Old auto numbers do not lock.
+      if (await isBillLocked(db, sale)) {
+        return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
+      }
 
       // A paid sale must be refunded, not silently cancelled. The old logic
       // here reversed cash_registers totals for whatever payments existed,
@@ -3369,6 +3482,8 @@ router.put(
       // trying to "fix" it by resetting status — matches the cancelled-order
       // guard right above.
       if (sale.status === 'completed') return res.status(400).json({ success: false, message: 'Cannot convert a completed order.' });
+      // A billed sale keeps its delivery charge and total: refund it instead
+      if (await isBillLocked(db, sale)) return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
       if (sale.order_type !== 'pickup' && sale.order_type !== 'delivery') {
         return res.status(400).json({ success: false, message: 'Can only convert between pickup and delivery' });
       }
@@ -3644,9 +3759,10 @@ router.post(
         const register = refund_method === 'cash' ? await lockOpenRegister(db, sale.location_id) : null;
         if (refund_method === 'cash' && !register) throw registerClosedError();
 
-        // A GST bill refund gets a credit note number (own series, taken in
-        // this transaction so a failed refund never uses one up)
-        const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note') : null;
+        // A refund on a sale that has a bill gets a credit note number (new
+        // bill series, old bills too; taken in this transaction so a failed
+        // refund never uses one up). An unbilled sale gets none.
+        const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
           `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)
            VALUES (?, ?, ?, 'processed', ?, ?, ?, ?)`

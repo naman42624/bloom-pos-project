@@ -305,7 +305,7 @@ export const printSaleBill = async (saleId, { a4 = false } = {}) => {
     showAlert('Could not print', "Couldn't load this bill. Check the internet connection and try again.");
     return;
   }
-  const title = `${view.kind === 'tax_invoice' ? 'Tax Invoice' : 'Bill'} ${view.invoice_number || ''}`.trim();
+  const title = `${view.kind === 'tax_invoice' ? 'Tax Invoice' : view.kind === 'receipt' ? 'Receipt' : 'Bill'} ${view.invoice_number || ''}`.trim();
   // A4: the full-page bill. On web the print dialog's "Save as PDF" is the
   // download; on a phone it becomes a PDF to print or share. 595 pt = A4.
   if (a4) { await printHtml(buildInvoiceA4Html(view), title, { width: 595 }); return; }

@@ -708,6 +708,13 @@ function ensureCoreTables() {
   ensureColumn('locations', 'state_code', 'VARCHAR(2)');
   ensureColumn('locations', 'fssai_number', 'VARCHAR(20)');
   ensureColumn('locations', 'invoice_prefix', 'VARCHAR(12)');
+  // Bills on request (2026-11-29), all additive: bill time and day, the new
+  // number series prefix per shop, and the buyer address.
+  ensureColumn('sales', 'billed_at', 'TEXT');
+  ensureColumn('sales', 'billed_by', 'INTEGER');
+  ensureColumn('sales', 'bill_date', 'DATE');
+  ensureColumn('sales', 'buyer_address', 'TEXT');
+  ensureColumn('locations', 'bill_prefix', 'VARCHAR(12)');
   runPsql(`
     CREATE TABLE IF NOT EXISTS invoice_counters (
       series_key VARCHAR(40) NOT NULL,
@@ -724,6 +731,7 @@ function ensureCoreTables() {
     ['invoice_series_mode', 'shop', 'shop = one invoice series per shop, all = one series for every shop'],
     ['invoice_prefix', 'INV', 'Start of every invoice number when a shop has none of its own'],
     ['credit_note_prefix', 'CN', 'Start of every credit note number'],
+    ['bill_prefix', '', 'Start of every new-series bill number when a shop has none of its own'],
     ['bill_round_off', '0', 'Round the bill total to the nearest rupee (turn on once every counter has the new app)'],
     ['bill_legal_name', '', 'Registered business name printed on the bill'],
     ['bill_pan', '', 'PAN printed on the bill (blank = not printed)'],

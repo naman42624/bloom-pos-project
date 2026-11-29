@@ -11,8 +11,9 @@ const { todayStr } = require('./time');
 
 const MAX_LEN = 16;
 
-function financialYear(dateObj) {
-  const day = todayStr(dateObj || new Date()); // YYYY-MM-DD, shop-local
+function financialYear(when) {
+  // A 'YYYY-MM-DD' string is already a shop-local day; a Date is converted.
+  const day = typeof when === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(when) ? when : todayStr(when || new Date());
   const y = Number(day.slice(0, 4));
   const m = Number(day.slice(5, 7));
   const start = m >= 4 ? y : y - 1;
@@ -28,23 +29,103 @@ async function setting(db, key, fallback) {
   return row && row.value != null && row.value !== '' ? row.value : fallback;
 }
 
-// kind: 'invoice' | 'credit_note'
-async function nextNumber(db, locationId, kind, when) {
+const CLASH_MESSAGE = 'Another shop already uses that bill number start. Pick a different one.';
+const TOO_LATE_MESSAGE = 'Bills have already been made with this start this year, so it can\'t change until 1 April.';
+
+// New series default prefixes (bills on request). The shop id goes first so
+// that cutting to 5 characters never merges two shops.
+function defaultBillPrefix(locationId, oldPrefix) {
+  return cleanPrefix(`B${locationId}${oldPrefix || 'INV'}`);
+}
+
+function defaultCreditPrefix(locationId, creditPrefix) {
+  return cleanPrefix(`B${locationId}${creditPrefix || 'CN'}`);
+}
+
+// The prefix new-series numbers print with for this shop (or all shops).
+// Credit notes never take the custom bill prefix, only the default built from
+// the credit note prefix, so a bill and a credit note never share a start.
+async function billPrefixFor(db, locationId, kind) {
+  const mode = await setting(db, 'invoice_series_mode', 'shop');
+  const oldGlobal = cleanPrefix(await setting(db, 'invoice_prefix', 'INV')) || 'INV';
+  const creditGlobal = cleanPrefix(await setting(db, 'credit_note_prefix', 'CN')) || 'CN';
+  if (mode === 'all') {
+    if (kind === 'credit_note') return cleanPrefix(`B${creditGlobal}`);
+    return cleanPrefix(await setting(db, 'bill_prefix', '')) || cleanPrefix(`B${oldGlobal}`);
+  }
+  if (kind === 'credit_note') return defaultCreditPrefix(locationId, creditGlobal);
+  const loc = await db.prepare('SELECT invoice_prefix, bill_prefix FROM locations WHERE id = ?').get(locationId);
+  return cleanPrefix(loc && loc.bill_prefix) || defaultBillPrefix(locationId, cleanPrefix(loc && loc.invoice_prefix) || oldGlobal);
+}
+
+// Throws a 400 when the prefix equals one already used by an old or new
+// number (or one that will be) at any shop. locationId = the shop being set
+// (null when it is the all-shops setting); that shop's own default is allowed.
+async function assertBillPrefixFree(db, prefix, { locationId } = {}) {
+  const pre = cleanPrefix(prefix);
+  if (!pre) return;
+  const oldGlobal = cleanPrefix(await setting(db, 'invoice_prefix', 'INV')) || 'INV';
+  const creditGlobal = cleanPrefix(await setting(db, 'credit_note_prefix', 'CN')) || 'CN';
+  const used = new Set([oldGlobal, creditGlobal]);
+  const globalBill = cleanPrefix(await setting(db, 'bill_prefix', ''));
+  if (globalBill && locationId != null) used.add(globalBill);
+  const locs = await db.prepare('SELECT id, invoice_prefix, bill_prefix FROM locations').all();
+  for (const l of locs) {
+    const own = cleanPrefix(l.invoice_prefix);
+    const isSelf = locationId != null && Number(l.id) === Number(locationId);
+    if (own) used.add(own);
+    used.add(cleanPrefix(`${oldGlobal}${l.id}`)); // the old series default for this shop
+    used.add(defaultCreditPrefix(l.id, creditGlobal));
+    if (!isSelf) {
+      if (cleanPrefix(l.bill_prefix)) used.add(cleanPrefix(l.bill_prefix));
+      used.add(defaultBillPrefix(l.id, own || oldGlobal));
+    }
+  }
+  if (used.has(pre)) {
+    const e = new Error(CLASH_MESSAGE);
+    e.statusCode = 400;
+    throw e;
+  }
+}
+
+// Throws a 400 when the new-series counter for this shop (null = all shops)
+// has issued a number this financial year and the prefix would change.
+async function assertBillPrefixChangeAllowed(db, locationId, currentPrefix, nextPrefix, when) {
+  if (cleanPrefix(currentPrefix) === cleanPrefix(nextPrefix)) return;
+  const { fy } = financialYear(when);
+  const key = locationId == null ? 'bill:all' : `bill:loc:${locationId}`;
+  const row = await db.prepare('SELECT last_no FROM invoice_counters WHERE series_key = ? AND fy = ?').get(key, fy);
+  if (row && Number(row.last_no) > 0) {
+    const e = new Error(TOO_LATE_MESSAGE);
+    e.statusCode = 400;
+    throw e;
+  }
+}
+
+// kind: 'invoice' | 'credit_note'. opts.series: 'old' (default) or 'bill'.
+async function nextNumber(db, locationId, kind, when, { series = 'old' } = {}) {
   const mode = await setting(db, 'invoice_series_mode', 'shop');
   const { fy, short } = financialYear(when);
+  const isBill = series === 'bill';
+  const counterKind = isBill ? (kind === 'credit_note' ? 'credit_bill' : 'bill') : kind;
   let prefix;
-  if (kind === 'credit_note') {
-    prefix = cleanPrefix(await setting(db, 'credit_note_prefix', 'CN')) || 'CN';
+  let seriesKey = `${counterKind}:all`;
+  if (isBill) {
+    prefix = await billPrefixFor(db, locationId, kind);
+    if (mode !== 'all') seriesKey = `${counterKind}:loc:${locationId}`;
   } else {
-    prefix = cleanPrefix(await setting(db, 'invoice_prefix', 'INV')) || 'INV';
-  }
-  let seriesKey = `${kind}:all`;
-  if (mode !== 'all') {
-    const loc = await db.prepare('SELECT invoice_prefix FROM locations WHERE id = ?').get(locationId);
-    const own = kind === 'invoice' ? cleanPrefix(loc && loc.invoice_prefix) : '';
-    // Shops need different prefixes or two shops would print the same number
-    prefix = own || cleanPrefix(`${prefix}${locationId}`);
-    seriesKey = `${kind}:loc:${locationId}`;
+    if (kind === 'credit_note') {
+      prefix = cleanPrefix(await setting(db, 'credit_note_prefix', 'CN')) || 'CN';
+    } else {
+      prefix = cleanPrefix(await setting(db, 'invoice_prefix', 'INV')) || 'INV';
+    }
+    if (mode !== 'all') {
+      const loc = await db.prepare('SELECT invoice_prefix FROM locations WHERE id = ?').get(locationId);
+      const own = kind === 'invoice' ? cleanPrefix(loc && loc.invoice_prefix) : '';
+      // Shops need different prefixes or two shops would print the same number
+      prefix = own || cleanPrefix(`${prefix}${locationId}`);
+      seriesKey = `${kind}:loc:${locationId}`;
+    }
   }
   if (!db.isMoneyTx) throw new Error('nextNumber must run inside withMoneyTx');
   await db.prepare(`
@@ -60,7 +141,7 @@ async function nextNumber(db, locationId, kind, when) {
     e.statusCode = 400;
     throw e;
   }
-  return { number, fy };
+  return { number, fy, seriesKey };
 }
 
-module.exports = { nextNumber, financialYear, cleanPrefix };
+module.exports = { nextNumber, financialYear, cleanPrefix, defaultBillPrefix, defaultCreditPrefix, billPrefixFor, assertBillPrefixFree, assertBillPrefixChangeAllowed, CLASH_MESSAGE, TOO_LATE_MESSAGE };

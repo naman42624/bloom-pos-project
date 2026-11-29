@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 /**
+ * Out of date since 2026-11-29: sales no longer get a number unless billed (see
+ * docs/superpowers/specs/2026-11-29-bills-on-request-design.md). Update before running.
+ *
  * GST sales (Phase 2, 2026-11-05). Local dev only, throwaway data at Test Loc.
  * Run against a server started from this checkout, with VERIFY_OWNER_PHONE /
  * VERIFY_OWNER_PASSWORD set.

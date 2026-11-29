@@ -9,6 +9,8 @@
  *   customer_phone, order_number, ship_to, payments, words, gst_table
  */
 const { amountInWords, shareOut, splitInclusive, toPaise } = require('./gst');
+const { billDayFromRows } = require('./bill-day');
+const { todayStr } = require('./time');
 
 const SHOW_KEYS = ['customer_phone', 'order_number', 'ship_to', 'payments', 'words', 'gst_table'];
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -42,12 +44,18 @@ async function buildInvoiceView(db, saleId) {
   `).get(saleId);
   if (!sale) return null;
   const items = await db.prepare('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id').all(saleId);
-  const payments = await db.prepare('SELECT method, amount, reference_number FROM payments WHERE sale_id = ? ORDER BY id').all(saleId);
+  const payments = await db.prepare('SELECT id, method, amount, reference_number, created_at FROM payments WHERE sale_id = ? ORDER BY id').all(saleId);
   const cfg = await readBillSettings(db);
 
   const gstin = String(sale.loc_gstin || '').trim().toUpperCase();
   const isGst = Number(sale.bill_version) === 2;
-  const kind = isGst && gstin ? 'tax_invoice' : 'bill';
+  // No number means no bill was made: it prints as a plain receipt
+  const kind = !sale.invoice_number ? 'receipt' : (isGst && gstin ? 'tax_invoice' : 'bill');
+  const billDate = sale.bill_date ? String(sale.bill_date instanceof Date ? todayStr(sale.bill_date) : sale.bill_date).slice(0, 10) : '';
+  const billDay = billDayFromRows(sale, payments);
+  // Only a sale from a day before its bill says so; a bill made before the
+  // sale was paid off never shows a later day
+  const forSaleOn = billDate && billDay < billDate ? billDay : '';
   const stateCode = sale.loc_state_code || (/^\d{2}/.test(gstin) ? gstin.slice(0, 2) : '');
 
   const lines = items.map((it) => {
@@ -108,9 +116,12 @@ async function buildInvoiceView(db, saleId) {
   const billToName = (isDelivery && sale.sender_name) || sale.customer_name || '';
   const billToPhone = (isDelivery && sale.sender_phone) || sale.customer_phone || '';
 
+  // A receipt never carries a GST table
+  const showFields = kind === 'receipt' ? { ...cfg.show, gst_table: false } : cfg.show;
+
   return {
     kind,
-    title: kind === 'tax_invoice' ? 'TAX INVOICE' : 'BILL',
+    title: kind === 'tax_invoice' ? 'TAX INVOICE' : (kind === 'receipt' ? 'RECEIPT' : 'BILL'),
     seller: {
       name: cfg.shopName,
       legal_name: cfg.legalName,
@@ -124,8 +135,11 @@ async function buildInvoiceView(db, saleId) {
       state_code: stateCode,
     },
     invoice_number: sale.invoice_number || '',
+    bill_date: billDate,
+    for_sale_on: forSaleOn,
     order_number: cfg.show.order_number ? sale.sale_number : '',
-    date: sale.created_at,
+    // A billed sale prints the day its bill was made; others the sale day
+    date: sale.billed_at || sale.created_at,
     place_of_supply: kind === 'tax_invoice' ? [sale.loc_state, stateCode ? `(${stateCode})` : ''].filter(Boolean).join(' ') : '',
     bill_to: billToName || billToPhone ? { name: billToName, phone: cfg.show.customer_phone ? billToPhone : '' } : null,
     buyer_gstin: sale.buyer_gstin || '',
@@ -146,8 +160,9 @@ async function buildInvoiceView(db, saleId) {
       total,
     },
     words: cfg.show.words ? amountInWords(total) : '',
-    tax_by_rate: cfg.show.gst_table ? taxByRate : [],
-    tax_totals: isGst ? { taxable: sumOf('taxable'), cgst: sumOf('cgst'), sgst: sumOf('sgst'), total: sumOf('total') } : null,
+    show: showFields,
+    tax_by_rate: showFields.gst_table ? taxByRate : [],
+    tax_totals: isGst && kind !== 'receipt' ? { taxable: sumOf('taxable'), cgst: sumOf('cgst'), sgst: sumOf('sgst'), total: sumOf('total') } : null,
     prices_include_gst: isGst,
     payments: cfg.show.payments ? payments.map((p) => ({ method: p.method, amount: r2(p.amount) })) : [],
     paid,

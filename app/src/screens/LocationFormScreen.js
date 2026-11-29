@@ -16,6 +16,7 @@ import Input from '../components/Input';
 import Button from '../components/Button';
 import DismissKeyboard from '../components/DismissKeyboard';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
+import { cleanBillPrefix } from '../utils/billRules';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 
 export default function LocationFormScreen({ route, navigation }) {
@@ -31,6 +32,7 @@ export default function LocationFormScreen({ route, navigation }) {
   const [stateCode, setStateCode] = useState('');
   const [fssai, setFssai] = useState('');
   const [invoicePrefix, setInvoicePrefix] = useState('');
+  const [billPrefix, setBillPrefix] = useState('');
   const [latitude, setLatitude] = useState('');
   const [longitude, setLongitude] = useState('');
   const [geofenceRadius, setGeofenceRadius] = useState('50');
@@ -49,6 +51,7 @@ export default function LocationFormScreen({ route, navigation }) {
       setStateCode(existingLocation.state_code || '');
       setFssai(existingLocation.fssai_number || '');
       setInvoicePrefix(existingLocation.invoice_prefix || '');
+      setBillPrefix(existingLocation.bill_prefix || '');
       setLatitude(existingLocation.latitude != null ? String(existingLocation.latitude) : '');
       setLongitude(existingLocation.longitude != null ? String(existingLocation.longitude) : '');
       setGeofenceRadius(String(existingLocation.geofence_radius || 50));
@@ -104,6 +107,7 @@ export default function LocationFormScreen({ route, navigation }) {
         state_code: stateCode.trim(),
         fssai_number: fssai.trim(),
         invoice_prefix: invoicePrefix.trim(),
+        bill_prefix: billPrefix.trim(),
         latitude: latitude ? Number(latitude) : undefined,
         longitude: longitude ? Number(longitude) : undefined,
         geofence_radius: parseInt(geofenceRadius, 10) || 50,
@@ -228,6 +232,14 @@ export default function LocationFormScreen({ route, navigation }) {
           label="Bill number start"
           value={invoicePrefix}
           onChangeText={(t) => setInvoicePrefix(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))}
+          placeholder="Optional, like FP1 (each shop needs its own)"
+          autoCapitalize="characters"
+          maxLength={5}
+        />
+        <Input
+          label="New bill number start"
+          value={billPrefix}
+          onChangeText={(t) => setBillPrefix(cleanBillPrefix(t))}
           placeholder="Optional, like FP1 (each shop needs its own)"
           autoCapitalize="characters"
           maxLength={5}

@@ -10,6 +10,8 @@ import api from '../services/api';
 import { showAlert, showConfirm } from '../utils/alert';
 import { resolveItemLineTotal } from '../utils/lineTotal';
 import { printSaleBill, printCreditNote } from '../utils/printHelpers';
+import { canGenerateBill, billHint, billLocksItems, showBilledRefund } from '../utils/billRules';
+import GenerateBillSheet from '../components/bill/GenerateBillSheet';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { writeOffLabel, writeOffProblem } from '../utils/writeOff';
@@ -161,6 +163,14 @@ export default function SaleDetailScreen({ route, navigation }) {
   // counter staff hit a live order needing a refund with no one able to
   // process it without an owner/manager on hand.
   const canCancelOrRefund = canManage || user?.role === 'counter_staff';
+  // A billed sale's items, type and delivery charge can't change and it
+  // can't be cancelled until all paid is refunded (the server answers 409,
+  // and says so in bill_locked); refund it instead. Payment method change
+  // stays. Generate bill follows the server's can_bill for this role.
+  const billed = billLocksItems(sale);
+  const billRule = canGenerateBill(sale);
+  const billLine = billHint({ role: user?.role, sale });
+  const [billSheetOpen, setBillSheetOpen] = useState(false);
   // Counter staff assign/reassign production tasks to florist staff as part
   // of logging an order — the backend (PUT /production/tasks/:id/assign)
   // already granted this 2026-08-31, but the button itself was still gated
@@ -1090,7 +1100,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.convertBtnText}>Edit</Text>
             </TouchableOpacity>
           )}
-          {canManage && sale.status !== 'cancelled' && (sale.order_type === 'pickup' || sale.order_type === 'delivery') && (
+          {canManage && sale.status !== 'cancelled' && !billed && (sale.order_type === 'pickup' || sale.order_type === 'delivery') && (
             <TouchableOpacity
               style={styles.convertBtn}
               onPress={() => openConvertModal(sale.order_type === 'pickup' ? 'delivery' : 'pickup')}
@@ -1413,7 +1423,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <View style={{ alignItems: 'flex-end' }}>
                 <Text style={styles.itemTotal}>₹{Number(itemTotal || 0).toFixed(2)}</Text>
                 {item.tax_amount > 0 && <Text style={styles.itemTax}>incl. ₹{Number(item.tax_amount).toFixed(2)} tax</Text>}
-                {canEdit && sale.status !== 'cancelled' && (
+                {canEdit && sale.status !== 'cancelled' && !billed && (
                   <TouchableOpacity style={styles.itemEditBtn} onPress={() => openItemEditModal(item)}>
                     <Ionicons name="pencil" size={13} color={Colors.primary} />
                   </TouchableOpacity>
@@ -1644,6 +1654,34 @@ export default function SaleDetailScreen({ route, navigation }) {
         <Ionicons name="document-text-outline" size={18} color={Colors.primary} />
         <Text style={[styles.actionBtnText, { color: Colors.primary }]}>A4 Invoice (print / save PDF)</Text>
       </TouchableOpacity>
+      {billRule.show && (
+        <TouchableOpacity
+          style={[styles.actionBtn, { backgroundColor: Colors.success, alignSelf: 'stretch', marginHorizontal: 0, marginTop: Spacing.sm }]}
+          onPress={() => setBillSheetOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Generate bill"
+        >
+          <Ionicons name="document-text" size={18} color={Colors.white} />
+          <Text style={styles.actionBtnText}>Generate bill</Text>
+        </TouchableOpacity>
+      )}
+      {!!billLine && (
+        <Text style={{ textAlign: 'center', color: Colors.textSecondary, fontSize: FontSize.md, marginTop: Spacing.sm }}>
+          {billLine}
+        </Text>
+      )}
+      {sale.has_bill && !!sale.invoice_number && (
+        <Text style={{ textAlign: 'center', color: Colors.text, fontSize: FontSize.md, fontWeight: '700', marginTop: Spacing.sm }}>
+          Bill no. {sale.invoice_number}
+        </Text>
+      )}
+      <GenerateBillSheet
+        visible={billSheetOpen}
+        saleId={saleId}
+        sale={sale}
+        onClose={() => setBillSheetOpen(false)}
+        onDone={fetchSale}
+      />
 
       {/* Order status transitions */}
       {sale.status === 'pending' && (
@@ -1652,7 +1690,7 @@ export default function SaleDetailScreen({ route, navigation }) {
             <Ionicons name="flame-outline" size={18} color={Colors.white} />
             <Text style={styles.actionBtnText}>Start Preparing</Text>
           </TouchableOpacity>
-          {canCancelOrRefund && (
+          {canCancelOrRefund && !billed && (
             <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error }]} onPress={handleCancel}>
               <Ionicons name="close-circle" size={18} color={Colors.white} />
               <Text style={styles.actionBtnText}>Cancel</Text>
@@ -1673,7 +1711,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.actionBtnText}>{tasksLeftLabel}</Text>
             </View>
           )}
-          {canCancelOrRefund && (
+          {canCancelOrRefund && !billed && (
             <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error }]} onPress={handleCancel}>
               <Ionicons name="close-circle" size={18} color={Colors.white} />
               <Text style={styles.actionBtnText}>Cancel</Text>
@@ -1807,9 +1845,21 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.actionBtnText}>Refund Sale</Text>
             </TouchableOpacity>
           )}
-          <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error }]} onPress={handleCancel}>
-            <Ionicons name="close-circle" size={18} color={Colors.white} />
-            <Text style={styles.actionBtnText}>Cancel</Text>
+          {!billed && (
+            <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error }]} onPress={handleCancel}>
+              <Ionicons name="close-circle" size={18} color={Colors.white} />
+              <Text style={styles.actionBtnText}>Cancel</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
+      {/* A billed order that is not finished has no Cancel: refund it instead */}
+      {canCancelOrRefund && showBilledRefund(sale) && (
+        <View style={styles.actions}>
+          <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error, flex: 1 }]} onPress={handleRefund}>
+            <Ionicons name="arrow-undo" size={18} color={Colors.white} />
+            <Text style={styles.actionBtnText}>Refund Sale</Text>
           </TouchableOpacity>
         </View>
       )}

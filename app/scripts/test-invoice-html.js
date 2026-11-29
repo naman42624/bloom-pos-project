@@ -81,6 +81,15 @@ test('A4: a cancelled bill says so; a written-off amount is not called a payment
   assert(h.includes('CANCELLED'), 'cancelled');
   assert(h.includes('Written off') && !h.includes('Paid: write_off'), 'write off');
 });
+test('for_sale_on prints under the date on both layouts; a receipt has no Bill No', () => {
+  const v = { ...taxView(), for_sale_on: '2026-11-27' };
+  assert(inv.buildInvoiceHtml(v).includes('For sale on 27 Nov 2026'), 'roll');
+  const a4 = inv.buildInvoiceA4Html(v);
+  assert(a4.includes('For sale on') && a4.includes('27 Nov 2026'), 'a4');
+  const r = { ...taxView(), kind: 'receipt', title: 'RECEIPT', invoice_number: '', for_sale_on: '' };
+  assert(!inv.buildInvoiceHtml(r).includes('Bill No') && !inv.buildInvoiceA4Html(r).includes('Bill No'), 'no bill no');
+  assert(!inv.buildInvoiceHtml(r).includes('For sale on'), 'no for sale on');
+});
 
 let failed = 0;
 for (const t of tests) {
