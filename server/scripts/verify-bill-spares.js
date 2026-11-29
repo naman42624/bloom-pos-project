@@ -759,6 +759,309 @@ check('buyer edit changes the buyer and is audited', async () => {
   assert(mgr.status === 403, `manager ${mgr.status}`);
 });
 
+// ─── Task 4: hand bills (paper bills typed in) ───────────────────────
+
+const { computeBill } = require('../utils/gst');
+const MSG_NO_LINES = 'Add at least one item.';
+const MSG_ZERO = 'The bill total must be more than ₹0.';
+const MSG_NO_SPLIT = "This booked-at-close amount can't be split. Pick With the owner instead.";
+const msgTooMuch = (x) => `That's more than the ₹${x} left from the amount booked at close.`;
+const t4 = { d: null, sp: [], reg: null, closed: null, top: null, top2: null, hbTop: null, hbOwner: null, hbReg: null };
+
+// Hand-bill test lines: a 5% and an 18% line, ₹328 in all (GST included)
+const HB_LINES = [
+  { product_name: 'Hand bill test roses', quantity: 2, price: 105, tax_rate: 5 },
+  { product_name: 'Hand bill test vase', quantity: 1, price: 118, tax_rate: 18 },
+];
+
+async function handBill(token, spareId, body, method = 'POST') {
+  const r = await api(method, `/bill-spares/${spareId}/hand-bill`, token, body);
+  if (r.body && r.body.data && r.body.data.sale_id && !created.saleIds.includes(r.body.data.sale_id)) created.saleIds.push(r.body.data.sale_id);
+  return r;
+}
+
+async function saleRow(id) {
+  const db = await getDb();
+  return db.prepare(`SELECT id, status, entry_mode, location_id, customer_id, customer_name, customer_phone, order_type, channel, payment_status,
+    stock_deducted, created_by, sold_by, created_at, to_char(scheduled_date, 'YYYY-MM-DD') AS scheduled_date, scheduled_time, bill_version,
+    invoice_number, invoice_fy, to_char(bill_date, 'YYYY-MM-DD') AS bill_date, billed_at, billed_by, grand_total, taxable_total, cgst_total,
+    sgst_total, tax_total, round_off, buyer_gstin, buyer_legal_name, buyer_address FROM sales WHERE id = ?`).get(id);
+}
+async function payRows(saleId) {
+  const db = await getDb();
+  return db.prepare('SELECT id, method, amount, outside_register, received_by, created_at, reference_number FROM payments WHERE sale_id = ? ORDER BY id').all(saleId);
+}
+async function itemRows(saleId) {
+  const db = await getDb();
+  return db.prepare('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id').all(saleId);
+}
+// Stored times are UTC; the pool reads them back as Dates, SQL strings have no zone
+const asMs = (v) => (v instanceof Date ? v.getTime() : require('../utils/time').parseServerDate(v).getTime());
+const sameTime = (a, b) => asMs(a) === asMs(b);
+
+// computeRegisterClose for the test's closed session vs what close saved
+async function reconcile() {
+  return withMoneyTx(async (tx) => {
+    const row = await tx.prepare('SELECT * FROM cash_registers WHERE id = ?').get(t4.reg);
+    const calc = await computeRegisterClose(tx, row, LOC, { until: row.closed_at });
+    return { calcCash: Number(calc.paymentTotals.cash_total), calcUpi: Number(calc.paymentTotals.upi_total), saved: Number(row.total_cash_sales), savedUpi: Number(row.total_upi_sales) };
+  });
+}
+async function assertReconciles(label) {
+  const r = await reconcile();
+  assert(Math.round(r.calcCash * 100) === Math.round(r.saved * 100) && Math.round(r.calcUpi * 100) === Math.round(r.savedUpi * 100), `${label}: reconcile ${JSON.stringify(r)}`);
+}
+
+check('hand bill set-up: a closed session on day D with close top-ups, and spares for D', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [d] = await takeFreeDays(1);
+  t4.d = d;
+  const reg = await h.openRegister(owner.token, LOC, 0);
+  t4.reg = reg.id;
+  const top = await newSale(owner.token, {
+    entry_mode: 'close_topup', items: [{ product_name: 'Unrecorded sales (booked at close)', quantity: 1, unit_price: 500 }],
+    payments: [{ method: 'cash', amount: 500 }],
+  });
+  const top2 = await newSale(owner.token, {
+    entry_mode: 'close_topup', items: [{ product_name: 'Booked A', quantity: 1, unit_price: 100 }, { product_name: 'Booked B', quantity: 1, unit_price: 50 }],
+    payments: [{ method: 'cash', amount: 150 }],
+  });
+  Object.assign(t4, { top, top2 });
+  t4.closed = await h.closeRegisterWith(owner.token, LOC, 650);
+  assert(Number(t4.closed.discrepancy) === 0 && Number(t4.closed.total_cash_sales) === 650, `close ${JSON.stringify(t4.closed)}`);
+  // Move the whole session back to day D, whole days, so its times stay in order
+  const back = Math.round((Date.parse(`${todayStr()}T00:00:00Z`) - Date.parse(`${d}T00:00:00Z`)) / 86400000);
+  const iv = `INTERVAL '${back} days'`;
+  await db.prepare(`UPDATE cash_registers SET opened_at = opened_at - ${iv}, closed_at = closed_at - ${iv}, opening_time = opening_time - ${iv}, closing_time = closing_time - ${iv}, date = ? WHERE id = ?`).run(d, reg.id);
+  for (const id of [top, top2]) {
+    await db.prepare(`UPDATE sales SET created_at = created_at - ${iv}, scheduled_date = ? WHERE id = ?`).run(d, id);
+    await db.prepare(`UPDATE payments SET created_at = created_at - ${iv} WHERE sale_id = ?`).run(id);
+  }
+  await assertReconciles('after the move');
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '6');
+  const r = await reserve({ locationId: LOC, today: addDays(d, 1) });
+  await setSetting('bill_spares_from', todayStr());
+  await setSetting('bill_spares_per_day', savedSettings.bill_spares_per_day || '3');
+  assert(r.made === 6, `made ${r.made}`);
+  t4.sp = r.rows.map((x) => x.id);
+
+  const list = await api('GET', `/bill-spares/${t4.sp[0]}/topups`, owner.token);
+  assert(list.status === 200 && list.body.success === true && Array.isArray(list.body.data), `topups ${list.status} ${JSON.stringify(list.body)}`);
+  const ids = list.body.data.map((x) => Number(x.sale_id));
+  assert(ids.length === 1 && ids[0] === top && Number(list.body.data[0].amount_left) === 500, `topups ${JSON.stringify(list.body.data)}`);
+});
+
+check('hand bill with the owner: sale on day D, number from the spare, GST lines match computeBill, payment outside_register', async () => {
+  assert(t4.sp.length, 'needs the set-up above');
+  const owner = await loginOwner();
+  const spId = t4.sp[0];
+  const r = await handBill(owner.token, spId, {
+    customer_name: 'Hand Bill Buyer', customer_phone: '9000000001', buyer_legal_name: 'Hand Bill Pvt Ltd', buyer_gstin: GOOD_GSTIN,
+    buyer_address: '2 Test Road', items: HB_LINES, method: 'cash', money_place: 'owner',
+  });
+  assert(r.status === 200 && r.body.success === true && r.body.data && r.body.data.sale_id && r.body.data.invoice_number, `hand bill ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.sale_id;
+  t4.hbOwner = id;
+  const sp = await spareRow(spId);
+  assert(sp.status === 'used' && Number(sp.sale_id) === id && Number(sp.filled_by) === 7777 && sp.filled_at, `spare ${JSON.stringify(sp)}`);
+  const s = await saleRow(id);
+  assert(s.entry_mode === 'spare' && s.status === 'completed' && s.payment_status === 'paid' && s.order_type === 'walk_in' && s.channel === 'walk_in', `sale ${JSON.stringify(s)}`);
+  assert(Number(s.location_id) === LOC && s.customer_id == null && Number(s.stock_deducted) === 0 && Number(s.bill_version) === 2, `sale ${JSON.stringify(s)}`);
+  assert(Number(s.created_by) === 7777 && Number(s.sold_by) === 7777 && Number(s.billed_by) === 7777 && s.billed_at, `sale people ${JSON.stringify(s)}`);
+  assert(s.invoice_number === sp.invoice_number && s.invoice_fy === sp.fy && s.bill_date === t4.d && r.body.data.invoice_number === sp.invoice_number, `number ${JSON.stringify(s)}`);
+  assert(sameTime(s.created_at, noonUtc(t4.d)) && s.scheduled_date === t4.d && String(s.scheduled_time).slice(0, 5) === '12:00', `time ${s.created_at} ${s.scheduled_date} ${s.scheduled_time}`);
+  assert(s.customer_name === 'Hand Bill Buyer' && s.customer_phone === '9000000001' && s.buyer_gstin === GOOD_GSTIN && s.buyer_legal_name === 'Hand Bill Pvt Ltd' && s.buyer_address === '2 Test Road', `buyer ${JSON.stringify(s)}`);
+  const bill = computeBill(HB_LINES.map((l) => ({ unitPrice: l.price, qty: l.quantity, taxRate: l.tax_rate })), null, { amount: 0, taxRate: 18 }, { roundOff: false });
+  assert(Number(s.grand_total) === bill.payableP / 100 && Number(s.grand_total) === 328 && Number(s.round_off) === 0, `total ${s.grand_total} want ${bill.payableP / 100}`);
+  assert(Number(s.taxable_total) === bill.taxableP / 100 && Number(s.cgst_total) === bill.cgstP / 100 && Number(s.sgst_total) === bill.sgstP / 100, `tax ${JSON.stringify(s)} want ${JSON.stringify({ t: bill.taxableP, c: bill.cgstP, s: bill.sgstP })}`);
+  const items = await itemRows(id);
+  assert(items.length === 2, `items ${items.length}`);
+  items.forEach((it, i) => {
+    const l = bill.lines[i];
+    assert(it.product_name === HB_LINES[i].product_name && Number(it.quantity) === HB_LINES[i].quantity && Number(it.tax_rate) === HB_LINES[i].tax_rate, `line ${i} ${JSON.stringify(it)}`);
+    assert(Number(it.gross_amount) === l.grossP / 100 && Number(it.taxable_value) === l.taxableP / 100 && Number(it.cgst_amount) === l.cgstP / 100
+      && Number(it.sgst_amount) === l.sgstP / 100 && Number(it.tax_amount) === l.taxP / 100, `line ${i} ${JSON.stringify(it)} want ${JSON.stringify(l)}`);
+  });
+  const pays = await payRows(id);
+  assert(pays.length === 1 && pays[0].method === 'cash' && Number(pays[0].amount) === 328 && Number(pays[0].outside_register) === 1
+    && Number(pays[0].received_by) === 7777 && sameTime(pays[0].created_at, noonUtc(t4.d)), `payments ${JSON.stringify(pays)}`);
+  const db = await getDb();
+  const tasks = await db.prepare('SELECT COUNT(*) AS n FROM production_tasks WHERE sale_id = ?').get(id);
+  assert(Number(tasks.n) === 0, `production tasks ${tasks.n}`);
+  assert((await auditRows('sale', id, 'bill_spare_hand_bill')).length === 1, 'no bill_spare_hand_bill audit');
+  await assertReconciles('owner hand bill');
+  const again = await handBill(owner.token, spId, { customer_name: 'X', items: HB_LINES, method: 'cash', money_place: 'owner' });
+  assert(again.status === 409 && again.body.message === MSG_TAKEN, `second create ${again.status} ${JSON.stringify(again.body)}`);
+});
+
+check('hand bill already in that day\'s register: outside_register, register figures unchanged', async () => {
+  assert(t4.sp.length, 'needs the set-up above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const cfg = await db.prepare("SELECT value FROM settings WHERE key = 'gst_default_rate'").get();
+  const before = await reconcile();
+  const r = await handBill(owner.token, t4.sp[1], {
+    customer_name: 'Register Hand Bill', items: [{ product_name: 'Hand bill test loose', quantity: 1, price: 150 }],
+    method: 'upi', money_place: 'register', time: '15:30',
+  });
+  assert(r.status === 200 && r.body.data && r.body.data.sale_id, `hand bill ${r.status} ${JSON.stringify(r.body)}`);
+  t4.hbReg = r.body.data.sale_id;
+  const [it] = await itemRows(t4.hbReg);
+  assert(Number(it.tax_rate) === Number(cfg ? cfg.value : 0), `default rate ${it.tax_rate} want ${cfg && cfg.value}`);
+  const s = await saleRow(t4.hbReg);
+  const { localMidnightUtc } = require('../utils/time');
+  const at = new Date(localMidnightUtc(t4.d, getTimezone()).getTime() + (15.5 * 3600 * 1000)).toISOString().replace('T', ' ').slice(0, 19);
+  assert(sameTime(s.created_at, at) && String(s.scheduled_time).slice(0, 5) === '15:30', `time ${s.created_at} want ${at}`);
+  const pays = await payRows(t4.hbReg);
+  assert(pays.length === 1 && pays[0].method === 'upi' && Number(pays[0].amount) === 150 && Number(pays[0].outside_register) === 1 && sameTime(pays[0].created_at, at), `payments ${JSON.stringify(pays)}`);
+  // Even with its time inside the closed session, no register sum takes it
+  await db.prepare('UPDATE payments SET created_at = (SELECT opened_at + (closed_at - opened_at) / 2 FROM cash_registers WHERE id = ?) WHERE sale_id = ?').run(t4.reg, t4.hbReg);
+  const after = await reconcile();
+  assert(JSON.stringify(after) === JSON.stringify(before), `before ${JSON.stringify(before)} after ${JSON.stringify(after)}`);
+  await assertReconciles('register hand bill');
+  const reg = await db.prepare('SELECT total_cash_sales, total_upi_sales, expected_cash FROM cash_registers WHERE id = ?').get(t4.reg);
+  assert(Number(reg.total_cash_sales) === Number(t4.closed.total_cash_sales) && Number(reg.total_upi_sales) === Number(t4.closed.total_upi_sales)
+    && Number(reg.expected_cash) === Number(t4.closed.expected_cash), `saved register changed ${JSON.stringify(reg)}`);
+});
+
+check('hand bill from the close top-up', async () => {
+  assert(t4.sp.length && t4.top, 'needs the set-up above');
+  const owner = await loginOwner();
+  const [topPayBefore] = await payRows(t4.top);
+  const r = await handBill(owner.token, t4.sp[2], {
+    customer_name: 'Top-up Hand Bill', items: [{ product_name: 'Hand bill test bunch', quantity: 1, price: 200, tax_rate: 0 }],
+    method: 'cash', money_place: 'topup', topup_sale_id: t4.top,
+  });
+  assert(r.status === 200 && r.body.data && r.body.data.sale_id, `hand bill ${r.status} ${JSON.stringify(r.body)}`);
+  t4.hbTop = r.body.data.sale_id;
+  const top = await saleRow(t4.top);
+  const topPays = await payRows(t4.top);
+  const [topItem] = await itemRows(t4.top);
+  assert(Number(top.grand_total) === 300 && topPays.length === 1 && Number(topPays[0].amount) === 300 && Number(topItem.gross_amount) === 300 && Number(topItem.quantity) === 1, `top-up ${top.grand_total} ${JSON.stringify(topPays)} ${JSON.stringify(topItem)}`);
+  const pays = await payRows(t4.hbTop);
+  assert(pays.length === 1 && pays[0].method === 'cash' && Number(pays[0].amount) === 200 && Number(pays[0].outside_register) === 0
+    && sameTime(pays[0].created_at, topPayBefore.created_at), `hand-bill payment ${JSON.stringify(pays)} top-up paid at ${topPayBefore.created_at}`);
+  await assertReconciles('top-up hand bill');
+  const list = await api('GET', `/bill-spares/${t4.sp[3]}/topups`, owner.token);
+  assert(list.status === 200 && list.body.data.length === 1 && Number(list.body.data[0].amount_left) === 300, `topups ${JSON.stringify(list.body)}`);
+});
+
+check('top-up too small and top-up with two lines give the exact copy', async () => {
+  assert(t4.sp.length, 'needs the set-up above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const count = async () => Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE entry_mode = 'spare' AND location_id = ?").get(LOC)).n);
+  const n0 = await count();
+  const big = await handBill(owner.token, t4.sp[3], { customer_name: 'Too big', items: [{ product_name: 'Big', quantity: 1, price: 301, tax_rate: 0 }], method: 'cash', money_place: 'topup', topup_sale_id: t4.top });
+  assert(big.status === 409 && big.body.message === msgTooMuch(300), `too big ${big.status} ${JSON.stringify(big.body)}`);
+  const two = await handBill(owner.token, t4.sp[3], { customer_name: 'Two lines', items: [{ product_name: 'Small', quantity: 1, price: 50, tax_rate: 0 }], method: 'cash', money_place: 'topup', topup_sale_id: t4.top2 });
+  assert(two.status === 409 && two.body.message === MSG_NO_SPLIT, `two lines ${two.status} ${JSON.stringify(two.body)}`);
+  assert((await spareRow(t4.sp[3])).status === 'open', 'spare changed by a refused hand bill');
+  assert(await count() === n0, 'a refused hand bill left a sale');
+  assert(Number((await saleRow(t4.top)).grand_total) === 300 && Number((await saleRow(t4.top2)).grand_total) === 150, 'a top-up changed');
+  await assertReconciles('refused top-ups');
+});
+
+check('no lines and a ₹0 total give the exact copy', async () => {
+  assert(t4.sp.length, 'needs the set-up above');
+  const owner = await loginOwner();
+  const none = await handBill(owner.token, t4.sp[3], { customer_name: 'Nothing', items: [], method: 'cash', money_place: 'owner' });
+  assert(none.status === 400 && none.body.message === MSG_NO_LINES, `no lines ${none.status} ${JSON.stringify(none.body)}`);
+  const zero = await handBill(owner.token, t4.sp[3], { customer_name: 'Zero', items: [{ product_name: 'Free', quantity: 1, price: 0 }], method: 'cash', money_place: 'owner' });
+  assert(zero.status === 400 && zero.body.message === MSG_ZERO, `zero ${zero.status} ${JSON.stringify(zero.body)}`);
+  assert((await spareRow(t4.sp[3])).status === 'open', 'spare changed');
+});
+
+check('edit a hand bill from top-up to owner gives the amount back to the top-up', async () => {
+  assert(t4.hbTop, 'needs the top-up hand bill above');
+  const owner = await loginOwner();
+  const r = await handBill(owner.token, t4.sp[2], {
+    customer_name: 'Top-up Hand Bill (edited)', items: [{ product_name: 'Hand bill test bunch', quantity: 1, price: 220, tax_rate: 0 }],
+    method: 'upi', money_place: 'owner',
+  }, 'PUT');
+  assert(r.status === 200 && Number(r.body.data.sale_id) === t4.hbTop, `edit ${r.status} ${JSON.stringify(r.body)}`);
+  const top = await saleRow(t4.top);
+  const topPays = await payRows(t4.top);
+  assert(Number(top.grand_total) === 500 && Number(topPays[0].amount) === 500, `top-up ${top.grand_total} ${JSON.stringify(topPays)}`);
+  const s = await saleRow(t4.hbTop);
+  const pays = await payRows(t4.hbTop);
+  assert(s.customer_name === 'Top-up Hand Bill (edited)' && Number(s.grand_total) === 220 && s.entry_mode === 'spare', `sale ${JSON.stringify(s)}`);
+  assert(pays.length === 1 && pays[0].method === 'upi' && Number(pays[0].amount) === 220 && Number(pays[0].outside_register) === 1, `payments ${JSON.stringify(pays)}`);
+  const sp = await spareRow(t4.sp[2]);
+  assert(sp.status === 'used' && Number(sp.sale_id) === t4.hbTop && s.invoice_number === sp.invoice_number, `spare ${JSON.stringify(sp)}`);
+  const audits = await auditRows('sale', t4.hbTop, 'bill_spare_hand_bill');
+  assert(audits.length === 2, `audits ${audits.length}`);
+  const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+  assert(asObj(audits[1].previous_state).money_place === 'topup' && asObj(audits[1].new_state).money_place === 'owner', `audit ${JSON.stringify(audits[1])}`);
+  await assertReconciles('edit top-up to owner');
+  // PUT on a spare that is open or linked to a normal sale is refused
+  const open = await handBill(owner.token, t4.sp[3], { customer_name: 'X', items: HB_LINES, method: 'cash', money_place: 'owner' }, 'PUT');
+  assert(open.status === 409, `PUT on open spare ${open.status}`);
+});
+
+check('Not used on a hand bill from the top-up restores it and reconcile still matches', async () => {
+  assert(t4.hbTop, 'needs the hand bill above');
+  const owner = await loginOwner();
+  const back = await handBill(owner.token, t4.sp[2], {
+    customer_name: 'Top-up Hand Bill', items: [{ product_name: 'Hand bill test bunch', quantity: 1, price: 500, tax_rate: 0 }],
+    method: 'cash', money_place: 'topup', topup_sale_id: t4.top,
+  }, 'PUT');
+  assert(back.status === 200, `edit to top-up ${back.status} ${JSON.stringify(back.body)}`);
+  const top0 = await saleRow(t4.top);
+  assert(Number(top0.grand_total) === 0 && top0.status !== 'cancelled' && Number((await payRows(t4.top))[0].amount) === 0, `top-up at ₹0 ${JSON.stringify(top0)}`);
+  await assertReconciles('top-up used up');
+  const list = await api('GET', `/bill-spares/${t4.sp[3]}/topups`, owner.token);
+  assert(list.status === 200 && list.body.data.length === 0, `empty top-up still listed ${JSON.stringify(list.body)}`);
+
+  const r = await api('POST', `/bill-spares/${t4.sp[2]}/not-used`, owner.token, { note: 'Written by mistake' });
+  assert(r.status === 200 && r.body.success === true && r.body.data.status === 'not_used', `not used ${r.status} ${JSON.stringify(r.body)}`);
+  const top = await saleRow(t4.top);
+  assert(Number(top.grand_total) === 500 && Number((await payRows(t4.top))[0].amount) === 500, `top-up ${top.grand_total}`);
+  const s = await saleRow(t4.hbTop);
+  assert(s.status === 'cancelled', `hand-bill sale ${s.status}`);
+  const sp = await spareRow(t4.sp[2]);
+  assert(sp.status === 'not_used' && sp.note === 'Written by mistake', `spare ${JSON.stringify(sp)}`);
+  assert((await auditRows('bill_spare', t4.sp[2], 'bill_spare_not_used')).length === 1, 'no bill_spare_not_used audit');
+  await assertReconciles('not used');
+  const again = await api('POST', `/bill-spares/${t4.sp[2]}/not-used`, owner.token, {});
+  assert(again.status === 200 && again.body.data.already === true, `repeat ${again.status} ${JSON.stringify(again.body)}`);
+  assert(Number((await saleRow(t4.top)).grand_total) === 500, 'repeat changed the top-up');
+});
+
+check('two hand bills on one spare at once: one wins, no extra sale', async () => {
+  assert(t4.sp.length, 'needs the set-up above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const count = async () => Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE entry_mode = 'spare' AND location_id = ?").get(LOC)).n);
+  const n0 = await count();
+  const body = (name) => ({ customer_name: name, items: [{ product_name: 'Hand bill test race', quantity: 1, price: 80, tax_rate: 5 }], method: 'cash', money_place: 'owner' });
+  const [a, b] = await Promise.all([handBill(owner.token, t4.sp[4], body('Race A')), handBill(owner.token, t4.sp[4], body('Race B'))]);
+  const ok = [a, b].filter((x) => x.status === 200);
+  const no = [a, b].filter((x) => x.status === 409 && x.body.message === MSG_TAKEN);
+  assert(ok.length === 1 && no.length === 1, `${a.status} ${JSON.stringify(a.body)} / ${b.status} ${JSON.stringify(b.body)}`);
+  assert(await count() === n0 + 1, `sales ${await count()} want ${n0 + 1}`);
+  const sp = await spareRow(t4.sp[4]);
+  assert(sp.status === 'used' && Number(sp.sale_id) === Number(ok[0].body.data.sale_id), `spare ${JSON.stringify(sp)}`);
+});
+
+check('a hand-bill sale appears in that day\'s sales report', async () => {
+  assert(t4.hbOwner, 'needs the owner hand bill above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await api('GET', `/reports/sales-summary?from=${t4.d}&to=${t4.d}&location_id=${LOC}`, owner.token);
+  assert(r.status === 200, `report ${r.status} ${JSON.stringify(r.body)}`);
+  const body = r.body.data || r.body;
+  const totals = body.totals || body.summary || body;
+  const { start, end } = require('../utils/time').shopDayRangeUtc(t4.d);
+  const want = await db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(grand_total), 0) AS t FROM sales WHERE location_id = ? AND status <> 'cancelled' AND created_at >= ? AND created_at < ?").get(LOC, start, end);
+  const has = await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE id = ? AND created_at >= ? AND created_at < ?").get(t4.hbOwner, start, end);
+  assert(Number(has.n) === 1, 'hand bill not on day D');
+  assert(Number(totals.total_orders) === Number(want.n) && Math.round(Number(totals.total_revenue) * 100) === Math.round(Number(want.t) * 100),
+    `report ${JSON.stringify(totals)} want ${JSON.stringify(want)}`);
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {

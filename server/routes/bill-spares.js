@@ -2,8 +2,9 @@
  *
  * Each shop day keeps a few bill numbers free (utils/bill-spares.js). Here
  * the owner sees them by day, links one to a sale of that day, takes a link
- * back, marks one Not used, and corrects the buyer on any bill.
- * Lock order: sale row, then spare row.
+ * back, types a paper bill into one (utils/hand-bill.js), marks one Not
+ * used, and corrects the buyer on any bill.
+ * Lock order: sale row(s), ascending id, then the spare row.
  */
 const express = require('express');
 const { getDb, withMoneyTx } = require('../config/database-async');
@@ -12,6 +13,7 @@ const { todayStr, shopDayRangeUtc } = require('../utils/time');
 const { billDayFromRows, hasProcessedRefund, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 const { GSTIN_RE } = require('../utils/gst-settings');
 const { dayMon, billFromSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE } = require('../utils/bill-spares');
+const hb = require('../utils/hand-bill');
 
 const router = express.Router();
 router.use(authenticate, authorize('owner'));
@@ -225,26 +227,110 @@ router.post('/:id(\\d+)/unlink', async (req, res, next) => {
 });
 
 // ─── POST /api/bill-spares/:id/not-used { note? } ────────────────────
-// An open spare that will never be filled. (A used paper bill: Task 4.)
+// An open spare that will never be filled, or a paper bill typed in by
+// mistake (its sale is cancelled; a top-up gets its amount back).
 router.post('/:id(\\d+)/not-used', async (req, res, next) => {
   try {
     const id = spareId(req);
     const note = clean(req.body && req.body.note, 500);
+    // Sale rows are locked before the spare (lock order), so read which
+    // ones first and check again once locked
+    const db0 = await getDb();
+    const peek = await db0.prepare('SELECT sale_id FROM bill_spares WHERE id = ?').get(id);
+    if (!peek) return res.status(404).json({ success: false, message: 'Spare bill not found' });
+    const saleId = peek.sale_id == null ? null : Number(peek.sale_id);
+    const topId = saleId ? await hb.oldTopupId(db0, saleId) : null;
+
     const outcome = await withMoneyTx(async (db) => {
-      const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
+      const { sales, spare } = await hb.lockSalesThenSpare(db, [saleId, topId], id);
       if (!spare) return fail(404, 'Spare bill not found');
       if (spare.status === 'not_used') return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: true } } };
-      if (spare.status !== 'open') return fail(409, SPARE_TAKEN_MESSAGE);
-      await db.prepare("UPDATE bill_spares SET status = 'not_used', note = ? WHERE id = ?").run(note || null, spare.id);
+      if (spare.status === 'open') {
+        await db.prepare("UPDATE bill_spares SET status = 'not_used', note = ? WHERE id = ?").run(note || null, spare.id);
+        await db.prepare(`
+          INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+          VALUES ('bill_spare', ?, ?, 'bill_spare_not_used', ?, ?, CURRENT_TIMESTAMP)
+        `).run(spare.id, req.user.id, JSON.stringify({ status: 'open' }), JSON.stringify({ status: 'not_used', note: note || null, invoice_number: spare.invoice_number }));
+        return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: false } } };
+      }
+      const sale = sales.get(Number(spare.sale_id));
+      if (!sale || sale.entry_mode !== 'spare' || Number(spare.sale_id) !== saleId) return fail(409, SPARE_TAKEN_MESSAGE);
+      if (sale.status === 'cancelled' || (await hb.oldTopupId(db, saleId)) !== topId) return fail(409, 'This spare bill changed. Refresh the list.');
+      const before = await hb.snapshot(db, saleId);
+      await hb.undoHandBill(db, { spare, sale, user: req.user, lockedSales: sales, note: note || null });
       await db.prepare(`
         INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
         VALUES ('bill_spare', ?, ?, 'bill_spare_not_used', ?, ?, CURRENT_TIMESTAMP)
-      `).run(spare.id, req.user.id, JSON.stringify({ status: 'open' }), JSON.stringify({ status: 'not_used', note: note || null, invoice_number: spare.invoice_number }));
-      return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: false } } };
+      `).run(spare.id, req.user.id, JSON.stringify({ status: 'used', sale_id: saleId, hand_bill: before }),
+        JSON.stringify({ status: 'not_used', note: note || null, invoice_number: spare.invoice_number, sale_id: saleId, sale_status: 'cancelled' }));
+      return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: false, sale_id: saleId } } };
     });
     res.status(outcome.status).json(outcome.body);
+  } catch (err) {
+    if (err && err.handBill) return res.status(err.statusCode).json({ success: false, message: err.message });
+    next(err);
+  }
+});
+
+// ─── GET /api/bill-spares/:id/topups ─────────────────────────────────
+// Close top-ups of the spare's shop and day a paper bill's cash can come from.
+router.get('/:id(\\d+)/topups', async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ?`).get(spareId(req));
+    if (!spare) return res.status(404).json({ success: false, message: 'Spare bill not found' });
+    res.json({ success: true, data: await hb.listTopups(db, spare) });
   } catch (err) { next(err); }
 });
+
+// ─── POST / PUT /api/bill-spares/:id/hand-bill ───────────────────────
+// Types a paper bill into an open spare (POST), or changes one (PUT).
+// Body: see utils/hand-bill.js parseHandBill.
+async function handBillRoute(req, res, next, editing) {
+  try {
+    const id = spareId(req);
+    const body = hb.parseHandBill(req.body);
+    const db0 = await getDb();
+    const peek = await db0.prepare('SELECT sale_id FROM bill_spares WHERE id = ?').get(id);
+    if (!peek) return res.status(404).json({ success: false, message: 'Spare bill not found' });
+    const saleId = editing && peek.sale_id != null ? Number(peek.sale_id) : null;
+    const oldTop = saleId ? await hb.oldTopupId(db0, saleId) : null;
+
+    const outcome = await withMoneyTx(async (db) => {
+      const { sales, spare } = await hb.lockSalesThenSpare(db, [saleId, oldTop, body.topup_sale_id], id);
+      if (!spare) return fail(404, 'Spare bill not found');
+      let existing = null;
+      if (editing) {
+        existing = sales.get(Number(spare.sale_id));
+        if (spare.status !== 'used' || !existing || Number(spare.sale_id) !== saleId || existing.entry_mode !== 'spare' || existing.status === 'cancelled') {
+          return fail(409, 'This spare bill changed. Refresh the list.');
+        }
+        if ((await hb.oldTopupId(db, saleId)) !== oldTop) return fail(409, 'This spare bill changed. Refresh the list.');
+      } else if (spare.status !== 'open') {
+        return fail(409, SPARE_TAKEN_MESSAGE);
+      }
+      const before = existing ? await hb.snapshot(db, saleId) : null;
+      const newId = await hb.writeHandBill(db, { spare, existingSale: existing, body, user: req.user, lockedSales: sales });
+      const after = await hb.snapshot(db, newId);
+      const sale = await db.prepare('SELECT sale_number, invoice_number, grand_total FROM sales WHERE id = ?').get(newId);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_spare_hand_bill', ?, ?, CURRENT_TIMESTAMP)
+      `).run(newId, req.user.id, JSON.stringify(before ? { spare_id: spare.id, ...before } : { spare_id: spare.id, spare_status: 'open' }),
+        JSON.stringify({ spare_id: spare.id, invoice_number: spare.invoice_number, bill_date: spare.for_date, ...after }));
+      return {
+        status: 200,
+        body: { success: true, data: { sale_id: newId, spare_id: spare.id, invoice_number: sale.invoice_number, sale_number: sale.sale_number, bill_date: spare.for_date, grand_total: Number(sale.grand_total) } },
+      };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) {
+    if (err && err.handBill) return res.status(err.statusCode).json({ success: false, message: err.message });
+    next(err);
+  }
+}
+router.post('/:id(\\d+)/hand-bill', (req, res, next) => handBillRoute(req, res, next, false));
+router.put('/:id(\\d+)/hand-bill', (req, res, next) => handBillRoute(req, res, next, true));
 
 // ─── PUT /api/bill-spares/sales/:saleId/buyer ────────────────────────
 // Corrects who a bill is made out to, on any billed sale. A field left out
