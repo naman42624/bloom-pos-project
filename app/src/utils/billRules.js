@@ -1,31 +1,41 @@
-// Who may make a bill, and the small input cleaners the bill screens share.
-// Plain functions, no React, so scripts/test-bill-rules.js can run them.
+// What the bill buttons show, read from the flags the server works out for
+// the signed-in role (GET /sales/:id and the quick-sale roll: can_bill and
+// bill_locked). Plain functions, no React, so scripts/test-bill-rules.js can
+// run them. The screens never re-derive the rules or read the phone clock.
 
-const BILL_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
+const NO_GSTIN_LINE = 'Add the shop GSTIN in Settings → Bill first';
+const EARLIER_DAY_LINE = 'Ask the owner for a bill on an earlier day';
 
-// Shop-local today as YYYY-MM-DD (the shop runs on India time, same zone
-// datetime.js uses for every date the app shows).
-export function shopToday(now = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(now);
-  const get = (t) => parts.find((p) => p.type === t).value;
-  return `${get('year')}-${get('month')}-${get('day')}`;
+// Whether to show Generate bill: the server's can_bill as { show, reason }.
+// A sale (or roll row) without the flag shows nothing.
+export function canGenerateBill(sale) {
+  const c = sale && sale.can_bill;
+  if (!c) return { show: false, reason: '' };
+  return { show: !!c.show, reason: c.show ? '' : String(c.reason || '') };
 }
 
-// Mirrors POST /sales/:id/bill: four roles, not cancelled, not already billed,
-// and only the owner may bill a sale whose bill day is not today.
-export function canGenerateBill({ role, sale, today }) {
-  if (!sale || sale.has_bill || sale.status === 'cancelled') return { show: false, reason: '' };
-  if (!BILL_ROLES.includes(role)) return { show: false, reason: '' };
-  if (role !== 'owner' && sale.bill_day !== today) return { show: false, reason: 'earlier_day' };
-  return { show: true, reason: '' };
+// The one line shown in place of the button, or ''. A shop with no GSTIN:
+// only the owner can fix it, so only the owner is told; staff see nothing.
+export function billHint({ role, sale }) {
+  const { show, reason } = canGenerateBill(sale);
+  if (show) return '';
+  if (reason === 'earlier_day') return EARLIER_DAY_LINE;
+  if (reason === 'no_gstin' && role === 'owner') return NO_GSTIN_LINE;
+  return '';
 }
 
-// A billed sale refuses item, discount, delivery charge, cancel and undo
-// (the server answers 409); the screens hide those entry points.
+// A billed sale that is not all refunded refuses item, discount, delivery
+// charge, type change, cancel and undo (the server answers 409); the screens
+// hide those entry points.
 export function billLocksItems(sale) {
-  return !!(sale && sale.has_bill);
+  return !!(sale && sale.bill_locked);
+}
+
+// A locked billed sale that is not finished yet has no Cancel, so it gets
+// Refund instead (the refund route takes a sale in any status; one refund
+// per sale, so not once a refund exists).
+export function showBilledRefund(sale) {
+  return !!(sale && sale.bill_locked && sale.status !== 'cancelled' && sale.status !== 'completed' && !sale.refund);
 }
 
 export const cleanBillPrefix = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);

@@ -10,7 +10,7 @@ import api from '../services/api';
 import { showAlert, showConfirm } from '../utils/alert';
 import { resolveItemLineTotal } from '../utils/lineTotal';
 import { printSaleBill, printCreditNote } from '../utils/printHelpers';
-import { canGenerateBill, billLocksItems, shopToday } from '../utils/billRules';
+import { canGenerateBill, billHint, billLocksItems, showBilledRefund } from '../utils/billRules';
 import GenerateBillSheet from '../components/bill/GenerateBillSheet';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -163,10 +163,13 @@ export default function SaleDetailScreen({ route, navigation }) {
   // counter staff hit a live order needing a refund with no one able to
   // process it without an owner/manager on hand.
   const canCancelOrRefund = canManage || user?.role === 'counter_staff';
-  // A billed sale's items can't change and it can't be cancelled (the server
-  // answers 409); refund it instead. Payment method change stays.
+  // A billed sale's items, type and delivery charge can't change and it
+  // can't be cancelled until all paid is refunded (the server answers 409,
+  // and says so in bill_locked); refund it instead. Payment method change
+  // stays. Generate bill follows the server's can_bill for this role.
   const billed = billLocksItems(sale);
-  const billRule = canGenerateBill({ role: user?.role, sale, today: shopToday() });
+  const billRule = canGenerateBill(sale);
+  const billLine = billHint({ role: user?.role, sale });
   const [billSheetOpen, setBillSheetOpen] = useState(false);
   // Counter staff assign/reassign production tasks to florist staff as part
   // of logging an order — the backend (PUT /production/tasks/:id/assign)
@@ -1097,7 +1100,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.convertBtnText}>Edit</Text>
             </TouchableOpacity>
           )}
-          {canManage && sale.status !== 'cancelled' && (sale.order_type === 'pickup' || sale.order_type === 'delivery') && (
+          {canManage && sale.status !== 'cancelled' && !billed && (sale.order_type === 'pickup' || sale.order_type === 'delivery') && (
             <TouchableOpacity
               style={styles.convertBtn}
               onPress={() => openConvertModal(sale.order_type === 'pickup' ? 'delivery' : 'pickup')}
@@ -1662,9 +1665,9 @@ export default function SaleDetailScreen({ route, navigation }) {
           <Text style={styles.actionBtnText}>Generate bill</Text>
         </TouchableOpacity>
       )}
-      {!billRule.show && billRule.reason === 'earlier_day' && (
+      {!!billLine && (
         <Text style={{ textAlign: 'center', color: Colors.textSecondary, fontSize: FontSize.md, marginTop: Spacing.sm }}>
-          Ask the owner for a bill on an earlier day
+          {billLine}
         </Text>
       )}
       {sale.has_bill && !!sale.invoice_number && (
@@ -1848,6 +1851,16 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.actionBtnText}>Cancel</Text>
             </TouchableOpacity>
           )}
+        </View>
+      )}
+
+      {/* A billed order that is not finished has no Cancel: refund it instead */}
+      {canCancelOrRefund && showBilledRefund(sale) && (
+        <View style={styles.actions}>
+          <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.error, flex: 1 }]} onPress={handleRefund}>
+            <Ionicons name="arrow-undo" size={18} color={Colors.white} />
+            <Text style={styles.actionBtnText}>Refund Sale</Text>
+          </TouchableOpacity>
         </View>
       )}
 

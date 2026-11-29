@@ -20,6 +20,7 @@
  *   onUndo(row) onRedo(row) onRetry(row) onDismiss(row)
  *   onChangeMethod(row, method) onPrint(row) onAddDetails(row)
  *   onGenerateBill(row) canBillRow(row) billedIds — a billed sale cannot be undone
+ *   (server rows carry canBill / billLocked from the roll API)
  */
 import React, { useMemo, useState } from 'react';
 import { View, Text, FlatList, TouchableOpacity, Modal, ActivityIndicator, StyleSheet } from 'react-native';
@@ -77,6 +78,7 @@ export default function QuickSaleRoll({
     const serverRows = entries.map((e) => ({
       key: `s${e.id}`, saleId: e.id, status: e.undone ? 'undone' : 'saved',
       amount: e.amount, method: e.method, label: e.item_name, time: e.created_at,
+      canBill: e.can_bill || null, billLocked: !!e.bill_locked,
     }));
     return { rows: [...localRows, ...serverRows], shownTotals: t };
   }, [entries, pending, totals]);
@@ -135,7 +137,7 @@ export default function QuickSaleRoll({
             </Text>
           )}
         </View>
-        {row.status === 'saved' && row.saleId && !isBusy && !billedIds[row.saleId] && (
+        {row.status === 'saved' && row.saleId && !isBusy && !billedIds[row.saleId] && !row.billLocked && (
           <TouchableOpacity onPress={() => onUndo(row)} style={styles.undoBtn} accessibilityRole="button" accessibilityLabel={`Undo ${inr(row.amount)} ${row.label || ''}`}>
             <Ionicons name="arrow-undo" size={18} color={Colors.textSecondary} />
             <Text style={styles.undoText}>Undo</Text>
@@ -205,7 +207,7 @@ export default function QuickSaleRoll({
                   <SheetButton icon="document-text-outline" label="Generate bill" onPress={fromSheet(onGenerateBill)} />
                 )}
                 <SheetButton icon="create-outline" label="Add details" onPress={fromSheet(onAddDetails)} />
-                {!billedIds[sheetRow.saleId] && (
+                {!billedIds[sheetRow.saleId] && !sheetRow.billLocked && (
                   <SheetButton icon="arrow-undo" label="Undo" color={Colors.error} onPress={fromSheet(onUndo)} />
                 )}
                 <TouchableOpacity onPress={closeSheet} style={styles.sheetClose} accessibilityRole="button">

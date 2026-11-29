@@ -23,7 +23,7 @@ import api from '../../services/api';
 import { OpenRegisterForm } from '../OpenRegisterSheet';
 import { printSaleBill } from '../../utils/printHelpers';
 import { useAuth } from '../../context/AuthContext';
-import { canGenerateBill, shopToday } from '../../utils/billRules';
+import { canGenerateBill } from '../../utils/billRules';
 import GenerateBillSheet from '../bill/GenerateBillSheet';
 import { showAlert } from '../../utils/alert';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
@@ -125,7 +125,7 @@ export default function QuickSalePanel({ locationId, navigation, helpSignal = 0,
       undoneMark.current.forEach((mark, id) => { if (mark < seq) undoneMark.current.delete(id); });
       overrideMark.current.forEach((v, id) => { if (v.mark < seq) overrideMark.current.delete(id); });
       const entries = (d.entries || []).map((e) => (undoneMark.current.has(e.id) ? { ...e, undone: true } : e));
-      setRoll({ entries, totals: d.totals || { cash: 0, upi: 0, count: 0 } });
+      setRoll({ entries, totals: d.totals || { cash: 0, upi: 0, count: 0 }, new_sale_can_bill: d.new_sale_can_bill || null });
       // Saved / undone local lines give way to the server once it has caught up.
       setPending((prev) => prev.filter((p) => p.status === 'saving' || p.status === 'failed' || (p.markSeq != null && p.markSeq >= seq)));
       syncOverrides();
@@ -334,9 +334,10 @@ export default function QuickSalePanel({ locationId, navigation, helpSignal = 0,
   };
 
   const onPrint = (row) => { printSaleBill(row.saleId); };
-  // The roll is today's register session, so a staff member passes the same-day rule.
+  // The server says per line (can_bill); a line saved on this phone that the
+  // roll does not list yet uses the roll's answer for a sale made just now.
   const canBillRow = (row) => !billedIds[row.saleId]
-    && canGenerateBill({ role: user?.role, sale: { status: 'completed', has_bill: false, bill_day: shopToday() }, today: shopToday() }).show;
+    && canGenerateBill(row.canBill ? { can_bill: row.canBill } : { can_bill: roll?.new_sale_can_bill }).show;
   const onGenerateBill = (row) => setBillRow(row);
   const onAddDetails = (row) => { navigation.navigate('SaleDetail', { saleId: row.saleId }); };
 
