@@ -30,7 +30,7 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
-const { billDayFor, isFullyRefunded, BILLED_SALE_MESSAGE } = require('../utils/bill-day');
+const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
 try {
@@ -1270,7 +1270,9 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
 
     // A billed sale keeps its items and amounts: only the payment method
     // and the customer or note text may still change. Refund it instead.
-    if (oldSale.invoice_number) {
+    // Only a real bill (billed_at) locks it, until all paid is refunded; an
+    // old auto-numbered sale edits as before.
+    if (await isBillLocked(db, oldSale)) {
       const BILLED_EDIT_KEYS = ['payments', 'payment_status', 'customer_name', 'customer_phone', 'order_notes', 'customer_notes', 'delivery_address'];
       if (Object.keys(req.body || {}).some((k) => !BILLED_EDIT_KEYS.includes(k))) {
         return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
@@ -1674,6 +1676,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
       const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
       if (!sale) return fail(404, 'Sale not found');
       if (sale.status === 'cancelled') return fail(409, "This sale was cancelled, so it can't get a bill.");
+      if (gstin && !GSTIN_RE.test(gstin)) return fail(400, "That GSTIN doesn't look right. Check it with the customer, or leave it blank.");
 
       if (sale.invoice_number) {
         // Already billed: fill only the buyer details the sale does not have
@@ -1683,13 +1686,15 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
             buyer_legal_name = COALESCE(buyer_legal_name, ?),
             buyer_address = COALESCE(buyer_address, ?)
           WHERE id = ?
-        `).run(GSTIN_RE.test(gstin) ? gstin : null, legalName || null, address || null, saleId);
+        `).run(gstin || null, legalName || null, address || null, saleId);
         return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true } } };
       }
 
+      // A refunded sale could never get its credit note, so it gets no bill
+      if (await hasProcessedRefund(db, saleId)) return fail(409, REFUNDED_NO_BILL_MESSAGE);
+
       const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(sale.location_id);
       if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
-      if (gstin && !GSTIN_RE.test(gstin)) return fail(400, "That GSTIN doesn't look right. Check it with the customer, or leave it blank.");
 
       const today = localToday();
       if (req.user.role !== 'owner') {
@@ -1959,6 +1964,9 @@ router.get('/:id', authenticate, async (req, res, next) => {
     // number was made; bill_day is the day the sale was fully paid
     sale.has_bill = !!sale.invoice_number;
     sale.bill_day = await billDayFor(db, sale.id);
+    // can_bill and bill_locked are worked out here for this role and the
+    // server day, so the screens never re-derive them (or trust a phone clock)
+    Object.assign(sale, await billFlagsFor(db, sale.id, req.user.role));
 
     // Slip QR (spec 2026-10-28 §3.4): every role that can print the shop copy
     // gets it, riders included. Customers get neither field.
@@ -2988,8 +2996,9 @@ router.put(
       if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
       if (sale.status === 'cancelled') return res.status(400).json({ success: false, message: 'Sale already cancelled' });
 
-      // A billed sale can only be cancelled once it is fully refunded.
-      if (sale.invoice_number && !(await isFullyRefunded(db, sale))) {
+      // A billed sale can only be cancelled once all that was paid on it has
+      // been refunded (nothing paid: allowed). Old auto numbers do not lock.
+      if (await isBillLocked(db, sale)) {
         return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
       }
 
@@ -3473,6 +3482,8 @@ router.put(
       // trying to "fix" it by resetting status — matches the cancelled-order
       // guard right above.
       if (sale.status === 'completed') return res.status(400).json({ success: false, message: 'Cannot convert a completed order.' });
+      // A billed sale keeps its delivery charge and total: refund it instead
+      if (await isBillLocked(db, sale)) return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
       if (sale.order_type !== 'pickup' && sale.order_type !== 'delivery') {
         return res.status(400).json({ success: false, message: 'Can only convert between pickup and delivery' });
       }

@@ -8,7 +8,7 @@ const { readQuickSaleBill } = require('../utils/gst-settings');
 
 const router = express.Router();
 
-const { isFullyRefunded, BILLED_SALE_MESSAGE } = require('../utils/bill-day');
+const { isBillLocked, billFlags, BILLED_SALE_MESSAGE } = require('../utils/bill-day');
 const REFUNDED_MESSAGE = 'This sale already has a refund. Use Refund on the sale instead.';
 
 const HELPER_NOT_YOURS_MESSAGE = 'Ask the counter to undo this sale.';
@@ -46,7 +46,7 @@ router.post(
           return { code: 400, message: NOT_QUICK_MESSAGE };
         }
         if (sale.status === 'cancelled') return { code: 400, message: 'Already undone' };
-        if (sale.invoice_number && !(await isFullyRefunded(tx, sale))) return { code: 409, message: BILLED_SALE_MESSAGE };
+        if (await isBillLocked(tx, sale)) return { code: 409, message: BILLED_SALE_MESSAGE };
 
         const refunded = Number((await tx.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE sale_id = ?').get(sale.id)).total);
         if (refunded > 0) return { code: 409, message: req.user.role === 'helper' ? HELPER_NOT_YOURS_MESSAGE : REFUNDED_MESSAGE };
@@ -167,6 +167,7 @@ router.get('/roll', authenticate, authorize(...ROLES), async (req, res, next) =>
 
     const rows = await db.prepare(`
       SELECT s.id, s.created_at, s.entry_mode, s.status, s.undone_at, u.name AS created_by_name,
+             s.invoice_number, s.billed_at, s.grand_total,
              (SELECT COALESCE(si.product_name, 'Item') FROM sale_items si WHERE si.sale_id = s.id ORDER BY si.id LIMIT 1) AS item_name
       FROM sales s
       LEFT JOIN users u ON u.id = s.created_by
@@ -176,8 +177,21 @@ router.get('/roll', authenticate, authorize(...ROLES), async (req, res, next) =>
     `).all(locationId, sessionStart);
 
     const payRows = rows.length
-      ? await db.prepare(`SELECT sale_id, method, amount FROM payments WHERE sale_id IN (${rows.map(() => '?').join(',')}) ORDER BY id`).all(...rows.map((r) => r.id))
+      ? await db.prepare(`SELECT id, sale_id, method, amount, created_at FROM payments WHERE sale_id IN (${rows.map(() => '?').join(',')}) ORDER BY id`).all(...rows.map((r) => r.id))
       : [];
+    // Bills on request: same can_bill / bill_locked as GET /sales/:id
+    const refundBySale = new Map();
+    if (rows.length) {
+      const refundSums = await db.prepare(`
+        SELECT sale_id, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM refunds
+        WHERE sale_id IN (${rows.map(() => '?').join(',')}) AND COALESCE(status, 'processed') = 'processed'
+        GROUP BY sale_id
+      `).all(...rows.map((r) => r.id));
+      for (const r of refundSums) refundBySale.set(r.sale_id, r);
+    }
+    const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(locationId);
+    const shopHasGstin = !!String((shop && shop.gst_number) || '').trim();
+    const today = todayStr();
     const bySale = new Map();
     for (const p of payRows) {
       if (!bySale.has(p.sale_id)) bySale.set(p.sale_id, []);
@@ -188,6 +202,11 @@ router.get('/roll', authenticate, authorize(...ROLES), async (req, res, next) =>
       const pays = bySale.get(r.id) || [];
       const amount = pays.reduce((sum, p) => sum + Number(p.amount || 0), 0);
       const largest = pays.reduce((best, p) => (!best || Number(p.amount) > Number(best.amount) ? p : best), null);
+      const refund = refundBySale.get(r.id);
+      const flags = billFlags({
+        sale: r, payments: pays, refundedTotal: refund ? refund.total : 0, hasRefund: !!refund,
+        shopHasGstin, role: req.user.role, today,
+      });
       return {
         id: r.id,
         created_at: r.created_at,
@@ -197,6 +216,8 @@ router.get('/roll', authenticate, authorize(...ROLES), async (req, res, next) =>
         undone: r.status === 'cancelled' || r.undone_at != null,
         entry_mode: r.entry_mode,
         created_by_name: r.created_by_name || null,
+        can_bill: flags.can_bill,
+        bill_locked: flags.bill_locked,
       };
     });
 
@@ -232,6 +253,12 @@ router.get('/roll', authenticate, authorize(...ROLES), async (req, res, next) =>
       data: {
         session_start: sessionStart,
         register_open: !!register,
+        // For a line saved on this phone that is not in the list yet: a new
+        // sale made just now, unbilled and unrefunded
+        new_sale_can_bill: billFlags({
+          sale: { status: 'completed', created_at: new Date().toISOString(), grand_total: 0 },
+          payments: [], refundedTotal: 0, hasRefund: false, shopHasGstin, role: req.user.role, today,
+        }).can_bill,
         totals: { cash: Number(t.cash) - refundCash, upi: Number(t.upi) - refundUpi, count: Number(t.count) },
         entries,
       },
