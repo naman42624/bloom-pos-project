@@ -119,36 +119,56 @@ function spareReminderText(n, oldest) {
 }
 
 // Morning reminder to the active owners when spares of earlier days are still
-// empty, at most once a shop day: the day is claimed in audit_logs under an
-// advisory lock first, so two runs (or a restart) send one. Returns 1 when
-// sent, else 0.
-async function runSpareReminders(db, today = todayStr()) {
+// empty, at most once a shop day. The day's claim (audit_logs) and the
+// notification rows are written in one transaction under an advisory lock:
+// two runs at once send one, and a failed notify leaves the day unclaimed
+// for the next tick. Pushes go out after the commit. Returns 1 when sent,
+// else 0. opts (tests only): ownerIds limits who is told; notify replaces
+// the in-transaction notification write.
+async function runSpareReminders(db, today = todayStr(), opts = {}) {
   const day = asDay(today);
   const stat = await db.prepare(`
     SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest FROM bill_spares WHERE status = 'open' AND for_date < ?
   `).get(day);
   const n = Number(stat && stat.n) || 0;
   if (!n) return 0;
+  const only = Array.isArray(opts.ownerIds) ? new Set(opts.ownerIds.map(Number)) : null;
+  const msg = { title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest), type: 'bill_spares', data: { screen: 'SpareBills' } };
   const { withMoneyTx } = require('../config/database-async');
-  const claimed = await withMoneyTx(async (tx) => {
-    await tx.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, 0)) x').get(REMINDER_LOCK_NS);
-    const done = await tx.prepare("SELECT 1 AS x FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").get(day);
-    if (done) return false;
-    await tx.prepare(`
-      INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
-      VALUES ('bill_spare_reminder', 0, NULL, ?, NULL, ?, CURRENT_TIMESTAMP)
-    `).run(day, JSON.stringify({ open_older: n, oldest: stat.oldest }));
-    return true;
-  });
-  if (!claimed) return 0;
-  const { createNotification } = require('../routes/notifications');
-  const owners = await db.prepare("SELECT id FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id").all();
-  const ids = owners.map((o) => Number(o.id));
-  if (ids.length) {
-    await createNotification({
-      userIds: ids, title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest),
-      type: 'bill_spares', data: { screen: 'SpareBills' },
+  let ids;
+  try {
+    ids = await withMoneyTx(async (tx) => {
+      await tx.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, 0)) x').get(REMINDER_LOCK_NS);
+      const done = await tx.prepare("SELECT 1 AS x FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").get(day);
+      if (done) return null;
+      const owners = await tx.prepare("SELECT id FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id").all();
+      const to = owners.map((o) => Number(o.id)).filter((id) => !only || only.has(id));
+      await tx.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('bill_spare_reminder', 0, NULL, ?, NULL, ?, CURRENT_TIMESTAMP)
+      `).run(day, JSON.stringify({ open_older: n, oldest: stat.oldest, to }));
+      if (opts.notify) {
+        await opts.notify(tx, to, msg);
+      } else {
+        const { nowLocal } = require('./time');
+        for (const uid of to) {
+          await tx.prepare('INSERT INTO notifications (user_id, title, body, type, data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(uid, msg.title, msg.body, msg.type, JSON.stringify(msg.data), nowLocal());
+        }
+      }
+      return to;
     });
+  } catch (err) {
+    console.error('bill spare reminder not sent:', err.message);
+    return 0;
+  }
+  if (!ids) return 0;
+  if (ids.length && process.env.DISABLE_PUSH !== '1') {
+    try {
+      const { sendExpoPush } = require('../routes/notifications');
+      const tokens = await db.prepare(`SELECT token FROM push_tokens WHERE user_id IN (${ids.map(() => '?').join(', ')})`).all(...ids);
+      if (tokens.length) sendExpoPush(tokens.map((t) => t.token), msg.title, msg.body, msg.data).catch(() => {});
+    } catch (err) { console.error('bill spare reminder push failed:', err.message); }
   }
   return 1;
 }
@@ -204,19 +224,25 @@ async function lockFirstOpenSpare(db, locationId, day) {
 const RESERVE_AFTER = '00:30';
 const REMIND_AFTER = '09:00';
 
-// Once at boot and every 30 minutes: reserve due days after 00:30 shop time,
-// remind after 09:00. Both are safe to repeat. Off when
-// DISABLE_BILL_SPARES_SCHEDULER=1 (test servers).
+// What a tick at shop time hh:mm does: reserve from 00:30, remind from
+// 09:00. "24:xx" (an engine that writes midnight as 24) counts as 00:xx.
+function tickPlan(hhmm) {
+  const now = String(hhmm).slice(0, 5).replace(/^24/, '00');
+  return { reserve: now >= RESERVE_AFTER, remind: now >= REMIND_AFTER };
+}
+
+// Once at boot and every 30 minutes (tickPlan). Both steps are safe to
+// repeat. Off when DISABLE_BILL_SPARES_SCHEDULER=1 (test servers).
 function scheduleBillSpares(getDb) {
   if (process.env.DISABLE_BILL_SPARES_SCHEDULER === '1') return null;
   const { withMoneyTx } = require('../config/database-async');
   const tick = async () => {
-    const now = nowTimeStr().slice(0, 5);
-    if (now < RESERVE_AFTER) return;
+    const plan = tickPlan(nowTimeStr());
+    if (!plan.reserve) return;
     try {
       await withMoneyTx((tx) => reserveDueSpares(tx));
     } catch (err) { console.error('bill spares failed:', err.message); }
-    if (now < REMIND_AFTER) return;
+    if (!plan.remind) return;
     try {
       await runSpareReminders(await getDb());
     } catch (err) { console.error('bill spare reminders failed:', err.message); }
@@ -227,5 +253,5 @@ function scheduleBillSpares(getDb) {
 
 module.exports = {
   seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares,
-  dayMon, billFromSpare, lockFirstOpenSpare, spareReminderText, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
+  dayMon, billFromSpare, lockFirstOpenSpare, spareReminderText, tickPlan, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
 };

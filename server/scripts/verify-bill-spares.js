@@ -1151,7 +1151,9 @@ check('a paper bill whose top-up was billed or undone since: Edit and Not used g
 process.env.DISABLE_PUSH = '1'; // reminders run in this process
 const monthLong = (m) => new Date(`${m}-15T12:00:00Z`).toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Spare bills to change it.`;
-const msgOpenSpares = (n, m) => `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`;
+const msgOpenSpares = (n, m) => (n === 1
+  ? `1 spare bill in ${monthLong(m)} is still empty. It will be marked Not used.`
+  : `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`);
 const t5 = { d: null, e: null, m: null, sLink: null, sE: null, spD: [], spE: [], hb: null, lockIds: [], notifIds: [], claimIds: [], refundSales: [] };
 
 async function openSpareIds(month, locationId) {
@@ -1214,6 +1216,9 @@ check('lock asks first when empty spares exist (OPEN_SPARES, count)', async () =
   assert(bad.status === 400, `bad month ${bad.status}`);
   const mgr = await api('POST', '/bill-spares/locks', mint(MANAGER_ID), { location_id: LOC, month: t5.m, confirm: true });
   assert(mgr.status === 403, `manager ${mgr.status}`);
+  const { openSparesMessage } = require('../utils/bill-locks');
+  assert(openSparesMessage(1, '2026-11') === '1 spare bill in November 2026 is still empty. It will be marked Not used.', `one: ${openSparesMessage(1, '2026-11')}`);
+  assert(openSparesMessage(3, '2026-11') === '3 spare bills in November 2026 are still empty. They will be marked Not used.', `three: ${openSparesMessage(3, '2026-11')}`);
 });
 
 check('lock with confirm marks them Not used', async () => {
@@ -1355,11 +1360,19 @@ check('reminder sent once a day to owners only, with the exact body', async () =
   const body = n === 1
     ? `1 spare bill is still empty, from ${dayMon(stat.oldest)}. Fill it or mark it Not used.`
     : `${n} spare bills are still empty, the oldest from ${dayMon(stat.oldest)}. Fill them or mark them Not used.`;
-  const owners = (await db.prepare("SELECT id FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id").all()).map((x) => Number(x.id));
+  const owners = [7777]; // only the test owner is told (opts.ownerIds)
+  const opts = { ownerIds: owners };
   const maxN = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM notifications').get()).m);
   const maxA = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM audit_logs').get()).m);
   try {
-    const sent = await bs().runSpareReminders(db, today);
+    // A failed notify leaves the day unclaimed, and nobody is told
+    const failed = await bs().runSpareReminders(db, today, { ...opts, notify: async () => { throw new Error('test: notify failed'); } });
+    const leftClaim = await db.prepare("SELECT id FROM audit_logs WHERE id > ? AND entity_type = 'bill_spare_reminder' AND action = ?").all(maxA, today);
+    const leftRows = await db.prepare("SELECT id FROM notifications WHERE id > ? AND type = 'bill_spares'").all(maxN);
+    t5.claimIds.push(...leftClaim.map((x) => x.id));
+    t5.notifIds.push(...leftRows.map((x) => x.id));
+    assert(failed === 0 && !leftClaim.length && !leftRows.length, `failed notify: sent ${failed}, claims ${leftClaim.length}, rows ${leftRows.length}`);
+    const sent = await bs().runSpareReminders(db, today, opts);
     const rows = await db.prepare("SELECT id, user_id, title, body, type, data FROM notifications WHERE id > ? AND type = 'bill_spares' ORDER BY user_id").all(maxN);
     t5.notifIds.push(...rows.map((x) => x.id));
     const claims = await db.prepare("SELECT id FROM audit_logs WHERE id > ? AND entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").all(maxA, today);
@@ -1371,7 +1384,7 @@ check('reminder sent once a day to owners only, with the exact body', async () =
       assert(JSON.stringify(JSON.parse(x.data)) === JSON.stringify({ screen: 'SpareBills' }), `data ${x.data}`);
     }
     assert(claims.length === 1, `claims ${claims.length}`);
-    const again = await bs().runSpareReminders(db, today);
+    const again = await bs().runSpareReminders(db, today, opts);
     const rows2 = await db.prepare("SELECT id FROM notifications WHERE id > ? AND type = 'bill_spares'").all(maxN);
     t5.notifIds.push(...rows2.map((x) => x.id).filter((id) => !t5.notifIds.includes(id)));
     assert(again === 0 && rows2.length === rows.length, `second run sent ${again}, rows ${rows2.length}`);
@@ -1385,11 +1398,21 @@ check('reminder sent once a day to owners only, with the exact body', async () =
   assert(t(4, '2026-11-03') === '4 spare bills are still empty, the oldest from 3 Nov. Fill them or mark them Not used.', `four: ${t(4, '2026-11-03')}`);
 });
 
+check('the scheduler reserves from 00:30 and reminds only from 09:00 shop time', async () => {
+  const plan = bs().tickPlan;
+  assert(typeof plan === 'function', 'tickPlan not exported');
+  const want = { '00:05:00': [false, false], '24:10:00': [false, false], '00:30:00': [true, false], '08:59:59': [true, false], '09:00:00': [true, true], '23:30:00': [true, true] };
+  for (const [at, [reserve, remind]] of Object.entries(want)) {
+    const p = plan(at);
+    assert(p.reserve === reserve && p.remind === remind, `${at}: ${JSON.stringify(p)}`);
+  }
+});
+
 check('no reminder when no open spare is older than today', async () => {
   const db = await getDb();
   const day = '2000-01-01';
   const maxN = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM notifications').get()).m);
-  const sent = await bs().runSpareReminders(db, day);
+  const sent = await bs().runSpareReminders(db, day, { ownerIds: [7777] });
   const rows = await db.prepare("SELECT id FROM notifications WHERE id > ? AND type = 'bill_spares'").all(maxN);
   const claim = await db.prepare("SELECT id FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND action = ?").all(day);
   for (const x of rows) await db.prepare('DELETE FROM notifications WHERE id = ?').run(x.id);

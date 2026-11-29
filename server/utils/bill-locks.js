@@ -32,7 +32,9 @@ function monthRange(month) {
 }
 
 const lockedMessage = (month) => `${monthName(month)} is locked. Unlock it in Spare bills to change it.`;
-const openSparesMessage = (n, month) => `${n} spare bills in ${monthName(month)} are still empty. They will be marked Not used.`;
+const openSparesMessage = (n, month) => (n === 1
+  ? `1 spare bill in ${monthName(month)} is still empty. It will be marked Not used.`
+  : `${n} spare bills in ${monthName(month)} are still empty. They will be marked Not used.`);
 
 // True when the month holding `day` (YYYY-MM-DD) is locked for that shop,
 // by a lock on the shop or on all shops.
