@@ -31,14 +31,23 @@ function bs() {
 // ─── Saved state, restored in cleanup ────────────────────────────────
 
 const created = { saleIds: [], registerIds: [], locationIds: [], spareIds: [], spareDays: [] };
-let savedCounters = null; // every bill:* / credit_bill:* row
+// Counter keys these checks can move, saved key by key before first use and
+// put back exactly in cleanup. No other counter row is touched.
+const COUNTER_KEYS = [`bill:loc:${LOC}`, 'bill:all', `credit_bill:loc:${LOC}`];
+const savedCounters = new Map(); // series_key -> its rows (every fy)
 let savedSettings = null;
 const SETTING_KEYS = ['bill_spares_from', 'bill_spares_per_day', 'invoice_series_mode'];
 
-async function saveState() {
-  if (savedCounters) return;
+async function touchCounter(key) {
+  if (savedCounters.has(key)) return;
   const db = await getDb();
-  savedCounters = await db.prepare("SELECT series_key, fy, last_no FROM invoice_counters WHERE series_key LIKE 'bill:%' OR series_key LIKE 'credit_bill:%'").all();
+  savedCounters.set(key, await db.prepare('SELECT series_key, fy, last_no FROM invoice_counters WHERE series_key = ?').all(key));
+}
+
+async function saveState() {
+  if (savedSettings) return;
+  const db = await getDb();
+  for (const k of COUNTER_KEYS) await touchCounter(k);
   savedSettings = {};
   for (const k of SETTING_KEYS) {
     const r = await db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
@@ -237,6 +246,7 @@ check('all mode: two shops share bill:all, ordered by day then shop', async () =
   created.locationIds.push(shop.lastInsertRowid);
   const other = Number(shop.lastInsertRowid);
   assert(other > LOC, `test shop id ${other}`);
+  await touchCounter(`bill:loc:${other}`);
   await setSetting('invoice_series_mode', 'all');
   await setSetting('bill_spares_from', d);
   await setSetting('bill_spares_per_day', '3');
@@ -304,6 +314,185 @@ check('scheduler does nothing when DISABLE_BILL_SPARES_SCHEDULER is 1', async ()
   }
 });
 
+// The spare and spare-day rows made since `beforeId` / not in `hadDays`,
+// recorded for cleanup.
+async function recordNewSpares(db, beforeId, hadDays) {
+  const rows = await db.prepare("SELECT id, invoice_number, to_char(for_date, 'YYYY-MM-DD') AS for_date FROM bill_spares WHERE id > ? ORDER BY id").all(beforeId);
+  for (const r of rows) created.spareIds.push(r.id);
+  const days = (await db.prepare("SELECT location_id, to_char(for_date, 'YYYY-MM-DD') AS d FROM bill_spare_days").all())
+    .filter((r) => !hadDays.has(`${r.location_id}|${r.d}`));
+  for (const r of days) created.spareDays.push({ location_id: r.location_id, d: r.d });
+  return { rows, days };
+}
+
+async function spareSnapshot(db) {
+  const max = await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM bill_spares').get();
+  const days = await db.prepare("SELECT location_id, to_char(for_date, 'YYYY-MM-DD') AS d FROM bill_spare_days").all();
+  return { beforeId: max.m, hadDays: new Set(days.map((r) => `${r.location_id}|${r.d}`)) };
+}
+
+check('a real bill number reserves the due spares first, then comes right after them', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [d] = await takeFreeDays(1);
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  await saleOn(owner.token, d);
+  const snap = await spareSnapshot(db);
+  let num; let made;
+  try {
+    // The real path: series 'bill', no skipSpares. The day after D is the
+    // bill day, so only D is due.
+    num = await withMoneyTx((tx) => inv.nextNumber(tx, LOC, 'invoice', addDays(d, 1), { series: 'bill' }));
+  } finally {
+    made = await recordNewSpares(db, snap.beforeId, snap.hadDays);
+  }
+  assert(made.rows.length === 3 && made.rows.every((r) => r.for_date === d), `spares ${JSON.stringify(made.rows)}`);
+  assert(made.days.length === 1 && made.days[0].d === d, `days ${JSON.stringify(made.days)}`);
+  assert(tail(num.number) === tail(made.rows[2].invoice_number) + 1, `number ${num.number} after spares ${made.rows.map((r) => r.invoice_number)}`);
+});
+
+check('a credit note number reserves nothing', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [d] = await takeFreeDays(1);
+  await setSetting('bill_spares_from', d);
+  await saleOn(owner.token, d);
+  const snap = await spareSnapshot(db);
+  let made;
+  try {
+    await withMoneyTx((tx) => inv.nextNumber(tx, LOC, 'credit_note', addDays(d, 1), { series: 'bill' }));
+  } finally {
+    made = await recordNewSpares(db, snap.beforeId, snap.hadDays);
+  }
+  assert(made.rows.length === 0 && made.days.length === 0, JSON.stringify(made));
+});
+
+// ─── Task 2: register safety ─────────────────────────────────────────
+
+const { computeRegisterClose, computeShutTimePayments } = require('../utils/register-close');
+const { listBags } = require('../utils/helper-bags');
+
+const t2 = { saleId: null, regA: null, regB: null };
+
+async function statusFigures(token) {
+  const r = await api('GET', `/sales/register/status?location_id=${LOC}`, token);
+  assert(r.status === 200 && r.body.isOpen, `status ${r.status} ${JSON.stringify(r.body)}`);
+  const x = r.body.data;
+  return {
+    expected_cash: Number(x.expected_cash), cash: Number(x.total_cash_sales),
+    upi: Number(x.total_upi_sales), card: Number(x.total_card_sales),
+  };
+}
+
+async function previewFigures(token, actual) {
+  const r = await api('PUT', '/sales/register/close', token, { location_id: LOC, actual_cash: actual, preview: true });
+  assert(r.status === 200 && r.body.data && r.body.data.preview === true, `preview ${r.status} ${JSON.stringify(r.body)}`);
+  return { expected_cash: Number(r.body.data.expected_cash), shut: r.body.data.shut_time_payments };
+}
+
+async function bagFigures() {
+  const db = await getDb();
+  return JSON.stringify((await listBags(db, LOC)).map((b) => [b.staff_id, Number(b.held), Number(b.sale_count)]));
+}
+
+// Payment rows a hand bill keeps outside the register, on a sale marked as
+// a hand bill. `at` is an SQL expression for created_at.
+async function addOutsidePayments(saleId, at, rows, receivedBy) {
+  const db = await getDb();
+  await db.prepare("UPDATE sales SET entry_mode = 'spare' WHERE id = ?").run(saleId);
+  for (const [method, amount] of rows) {
+    await db.prepare(`INSERT INTO payments (sale_id, method, amount, received_by, created_at, outside_register) VALUES (?, ?, ?, ?, ${at}, 1) RETURNING id`).get(saleId, method, amount, receivedBy);
+  }
+}
+
+check('register status, close preview and close leave out payments kept outside the register', async () => {
+  const owner = await loginOwner();
+  const reg = await h.openRegister(owner.token, LOC, 0);
+  t2.regA = reg.id;
+  t2.saleId = await newSale(owner.token, {}); // a normal ₹100 UPI sale in this session
+  const before = await statusFigures(owner.token);
+  const prevBefore = await previewFigures(owner.token, before.expected_cash);
+  const bagsBefore = await bagFigures();
+  assert(before.upi >= 100, `the normal sale is counted: ${JSON.stringify(before)}`);
+
+  await addOutsidePayments(t2.saleId, 'CURRENT_TIMESTAMP', [['cash', 70], ['upi', 30], ['card', 20]], owner.id);
+
+  const after = await statusFigures(owner.token);
+  assert(JSON.stringify(after) === JSON.stringify(before), `status before ${JSON.stringify(before)} after ${JSON.stringify(after)}`);
+  const prevAfter = await previewFigures(owner.token, before.expected_cash);
+  assert(prevAfter.expected_cash === prevBefore.expected_cash, `preview before ${prevBefore.expected_cash} after ${prevAfter.expected_cash}`);
+  assert(await bagFigures() === bagsBefore, 'helper bags changed');
+
+  const closed = await h.closeRegisterWith(owner.token, LOC, before.expected_cash);
+  assert(Number(closed.total_cash_sales) === before.cash && Number(closed.total_upi_sales) === before.upi && Number(closed.total_card_sales) === before.card,
+    `saved ${closed.total_cash_sales}/${closed.total_upi_sales}/${closed.total_card_sales} want ${before.cash}/${before.upi}/${before.card}`);
+  assert(Number(closed.discrepancy) === 0, `discrepancy ${closed.discrepancy}`);
+
+  // What scripts/reconcile-registers.js compares
+  const calc = await withMoneyTx(async (tx) => {
+    const row = await tx.prepare('SELECT * FROM cash_registers WHERE id = ?').get(reg.id);
+    return computeRegisterClose(tx, row, LOC, { until: row.closed_at });
+  });
+  const pt = calc.paymentTotals;
+  assert(Number(pt.cash_total) === Number(closed.total_cash_sales) && Number(pt.upi_total) === Number(closed.total_upi_sales)
+    && Number(pt.card_total) === Number(closed.total_card_sales) && Number(calc.expectedCash) === Number(closed.expected_cash),
+    `reconcile ${JSON.stringify(calc.paymentTotals)} ${calc.expectedCash} saved ${JSON.stringify(closed)}`);
+
+  const hist = await api('GET', `/sales/register/history?location_id=${LOC}&limit=200`, owner.token);
+  const row = (hist.body.data || []).find((r) => r.id === reg.id);
+  assert(row, 'session missing from history');
+  for (const k of ['total_cash_sales', 'total_upi_sales', 'total_card_sales', 'expected_cash', 'discrepancy']) {
+    assert(Number(row[k]) === Number(closed[k]), `history ${k} ${row[k]} saved ${closed[k]}`);
+  }
+  assert(await bagFigures() === bagsBefore, 'helper bags changed after close');
+});
+
+check('shut-time payments leave out payments kept outside the register', async () => {
+  assert(t2.regA && t2.saleId, 'needs the closed session above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  await new Promise((r) => setTimeout(r, 1200)); // a real gap between the two sessions
+  const regB = await h.openRegister(owner.token, LOC, 0);
+  t2.regB = regB.id;
+  const shut = () => withMoneyTx(async (tx) => {
+    const row = await tx.prepare('SELECT * FROM cash_registers WHERE id = ?').get(regB.id);
+    return computeShutTimePayments(tx, row, LOC);
+  });
+  const before = await shut();
+  assert(before.since, `no shut gap: ${JSON.stringify(before)}`);
+  const gap = `(SELECT a.closed_at + (b.opened_at - a.closed_at) / 2 FROM cash_registers a, cash_registers b WHERE a.id = ${Number(t2.regA)} AND b.id = ${Number(regB.id)})`;
+  // Control: a normal UPI payment in the gap is counted, so the check can see one
+  const ctl = await db.prepare(`INSERT INTO payments (sale_id, method, amount, received_by, created_at) VALUES (?, 'upi', 11, ?, ${gap}) RETURNING id`).get(t2.saleId, owner.id);
+  const withCtl = await shut();
+  await db.prepare('DELETE FROM payments WHERE id = ?').run(ctl.id);
+  assert(Math.round((withCtl.upi - before.upi) * 100) === 1100, `control not counted: ${JSON.stringify(before)} ${JSON.stringify(withCtl)}`);
+
+  await addOutsidePayments(t2.saleId, gap, [['upi', 40], ['card', 25]], owner.id);
+  const after = await shut();
+  assert(after.upi === before.upi && after.card === before.card, `shut before ${JSON.stringify(before)} after ${JSON.stringify(after)}`);
+  const prev = await previewFigures(owner.token, 0);
+  assert(prev.shut.upi === before.upi && prev.shut.card === before.card, `preview shut ${JSON.stringify(prev.shut)} want ${JSON.stringify(before)}`);
+  const st = await api('GET', `/sales/register/status?location_id=${LOC}`, owner.token);
+  const sp = st.body.data && st.body.data.shut_time_payments;
+  assert(sp && sp.upi === before.upi && sp.card === before.card, `status shut ${JSON.stringify(sp)}`);
+  await h.closeRegisterWith(owner.token, LOC, Number(st.body.data.expected_cash) || 0);
+});
+
+check('Edit Sale refuses a hand-bill sale', async () => {
+  assert(t2.saleId, 'needs the hand-bill sale above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const s = await db.prepare('SELECT entry_mode FROM sales WHERE id = ?').get(t2.saleId);
+  assert(s.entry_mode === 'spare', `entry_mode ${s.entry_mode}`);
+  for (const body of [{ order_notes: 'changed' }, { payments: [{ method: 'cash', amount: 100 }] }]) {
+    const r = await api('PUT', `/sales/${t2.saleId}`, owner.token, body);
+    assert(r.status === 409 && r.body.message === 'Change this paper bill from Spare bills.', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  const after = await db.prepare('SELECT customer_notes, (SELECT COUNT(*) FROM payments WHERE sale_id = ?) AS n FROM sales WHERE id = ?').get(t2.saleId, t2.saleId);
+  assert(after.customer_notes !== 'changed' && Number(after.n) === 6, `sale changed: ${JSON.stringify(after)}`);
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {
@@ -324,17 +513,22 @@ async function cleanup() {
       await db.prepare('DELETE FROM sales WHERE id = ?').run(id);
     } catch (e) { console.error(`   (cleanup warning: sale ${id}: ${e.message})`); }
   }
+  for (const id of [...created.registerIds, ...h.createdRegisterIds]) {
+    try { await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'cash_register' AND entity_id = ?").run(id); } catch (e) { console.error(`   (cleanup warning: register audit ${id}: ${e.message})`); }
+  }
   for (const id of created.registerIds) {
     try { await db.prepare('DELETE FROM cash_registers WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: register ${id}: ${e.message})`); }
   }
   for (const id of created.locationIds) {
     try { await db.prepare('DELETE FROM locations WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: shop ${id}: ${e.message})`); }
   }
-  if (savedCounters) {
-    await db.prepare("DELETE FROM invoice_counters WHERE series_key LIKE 'bill:%' OR series_key LIKE 'credit_bill:%' RETURNING 1 AS ok").run();
-    for (const c of savedCounters) {
-      await db.prepare('INSERT INTO invoice_counters (series_key, fy, last_no) VALUES (?, ?, ?) RETURNING 1 AS ok').run(c.series_key, c.fy, c.last_no);
-    }
+  for (const [key, rows] of savedCounters) {
+    try {
+      await db.prepare('DELETE FROM invoice_counters WHERE series_key = ? RETURNING 1 AS ok').run(key);
+      for (const c of rows) {
+        await db.prepare('INSERT INTO invoice_counters (series_key, fy, last_no) VALUES (?, ?, ?) RETURNING 1 AS ok').run(c.series_key, c.fy, c.last_no);
+      }
+    } catch (e) { console.error(`   (cleanup warning: counter ${key}: ${e.message})`); }
   }
   if (savedSettings) await restoreSettings();
 }

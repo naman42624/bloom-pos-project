@@ -8,6 +8,7 @@ const { sumCollectionsByMethod } = require('./settlement-math');
 // Card/UPI taken while this shop's register was shut (after the previous
 // session closed and before this one opened). No session counts it, so it is
 // shown on its own beside this session. Cash can't be taken while shut.
+// Payments kept outside the register (paper bills) are left out here too.
 async function computeShutTimePayments(db, register, location_id) {
   const sessionStart = register.opening_time || register.opened_at;
   const prev = await db.prepare(
@@ -23,6 +24,7 @@ async function computeShutTimePayments(db, register, location_id) {
     WHERE s.location_id = ? AND (s.status != 'cancelled' OR EXISTS (SELECT 1 FROM refunds kr WHERE kr.sale_id = s.id AND COALESCE(kr.status, 'processed') = 'processed')) AND p.created_at < ?
       AND (? IS NULL OR p.created_at >= ?)
       AND (p.reference_number IS NULL OR (p.reference_number NOT LIKE 'Credit-%' AND p.reference_number != 'COD' AND p.reference_number NOT LIKE 'COD-%'))
+      AND COALESCE(p.outside_register, 0) = 0
   `).get(location_id, sessionStart, from, from);
   const dues = await db.prepare(`
     SELECT
@@ -46,6 +48,8 @@ async function computeRegisterClose(db, register, location_id, { until = null } 
   // 1. Get totals from direct sale payments (excluding auto-allocated credit payments).
   // Cash held by a helper (payments.held_by, bag mode) never entered the
   // drawer, so it is left out here; it arrives through handovers below.
+  // A paper bill filled in later (payments.outside_register) was paid to the
+  // owner or already counted that day, so no register sum takes it.
   const directPaymentTotals = await db.prepare(`
     SELECT
       COALESCE(SUM(CASE WHEN p.method = 'cash' AND p.held_by IS NULL THEN p.amount ELSE 0 END), 0) as cash_total,
@@ -56,6 +60,7 @@ async function computeRegisterClose(db, register, location_id, { until = null } 
     WHERE s.location_id = ? AND p.created_at >= ?${endSql('p.created_at')}
       AND (s.status != 'cancelled' OR EXISTS (SELECT 1 FROM refunds kr WHERE kr.sale_id = s.id AND COALESCE(kr.status, 'processed') = 'processed'))
       AND (p.reference_number IS NULL OR (p.reference_number NOT LIKE 'Credit-%' AND p.reference_number != 'COD' AND p.reference_number NOT LIKE 'COD-%'))
+      AND COALESCE(p.outside_register, 0) = 0
   `).get(location_id, sessionStart);
 
   // 2. Get totals from credit payments collected at this location
