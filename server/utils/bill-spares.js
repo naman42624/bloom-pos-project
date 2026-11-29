@@ -114,6 +114,54 @@ async function runSpareReminders(db, today = todayStr()) { // eslint-disable-lin
   return 0;
 }
 
+const SPARE_TAKEN_MESSAGE = 'This spare bill was already used. Refresh the list.';
+
+// A shop day as "27 Nov" (shop timezone)
+function dayMon(day) {
+  const { localMidnightUtc } = require('./time');
+  const tz = getTimezone();
+  const noon = new Date(localMidnightUtc(asDay(day), tz).getTime() + 12 * 3600 * 1000);
+  return new Intl.DateTimeFormat('en-IN', { timeZone: tz, day: 'numeric', month: 'short' }).format(noon);
+}
+
+// Gives a sale an open spare's number, dated the spare's day, and marks the
+// spare used. The caller holds the sale row lock, then the spare row lock,
+// and has checked both. buyer = { name, legalName, gstin, address } (blank
+// values leave the sale's own).
+async function billFromSpare(db, { sale, spare, userId, buyer = {} }) {
+  const { nowLocal } = require('./time');
+  const at = nowLocal();
+  await db.prepare(`
+    UPDATE sales SET
+      invoice_number = ?, invoice_fy = ?, bill_date = ?, billed_at = ?, billed_by = ?,
+      buyer_gstin = COALESCE(?, buyer_gstin),
+      buyer_legal_name = COALESCE(?, buyer_legal_name),
+      buyer_address = COALESCE(?, buyer_address),
+      customer_name = CASE WHEN COALESCE(customer_name, '') = '' AND ? <> '' THEN ? ELSE customer_name END
+    WHERE id = ?
+  `).run(spare.invoice_number, spare.fy, spare.for_date, at, userId,
+    buyer.gstin || null, buyer.legalName || null, buyer.address || null, buyer.name || '', buyer.name || '', sale.id);
+  await db.prepare(`
+    UPDATE bill_spares SET status = 'used', sale_id = ?, filled_by = ?, filled_at = ? WHERE id = ?
+  `).run(sale.id, userId, at, spare.id);
+  return { invoice_number: spare.invoice_number, bill_date: spare.for_date };
+}
+
+const SPARE_COLS = "id, location_id, series_key, fy, invoice_number, to_char(for_date, 'YYYY-MM-DD') AS for_date, status, sale_id, note";
+
+// Locks and returns the first open spare of a shop day (by number), or null.
+// A spare another call takes meanwhile is skipped.
+async function lockFirstOpenSpare(db, locationId, day) {
+  const open = await db.prepare(`
+    SELECT id FROM bill_spares WHERE location_id = ? AND for_date = ? AND status = 'open' ORDER BY invoice_number
+  `).all(locationId, day);
+  for (const { id } of open) {
+    const row = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
+    if (row && row.status === 'open') return row;
+  }
+  return null;
+}
+
 const RESERVE_AFTER = '00:30';
 const REMIND_AFTER = '09:00';
 
@@ -138,4 +186,7 @@ function scheduleBillSpares(getDb) {
   return setInterval(tick, 30 * 60 * 1000);
 }
 
-module.exports = { seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares, SERIES_LOCK_NS };
+module.exports = {
+  seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares,
+  dayMon, billFromSpare, lockFirstOpenSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
+};

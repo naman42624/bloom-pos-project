@@ -30,6 +30,7 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
+const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -1666,7 +1667,8 @@ router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee
 // Bills on request (2026-11-29): gives a sale its bill number. Safe to repeat:
 // a sale that already has one answers with it. Staff may only bill a sale
 // whose bill day (the day it was fully paid) is today; the owner may bill any
-// day and the bill is dated today.
+// day: the bill takes that day's first open spare number and is dated that
+// day, or, when none is left, a new number dated today.
 router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
   try {
     const saleId = Number(req.params.id);
@@ -1692,7 +1694,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
             buyer_address = COALESCE(buyer_address, ?)
           WHERE id = ?
         `).run(gstin || null, legalName || null, address || null, saleId);
-        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true } } };
+        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true, from_spare: false } } };
       }
 
       // A refunded sale could never get its credit note, so it gets no bill
@@ -1702,9 +1704,26 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
       if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
 
       const today = localToday();
-      if (req.user.role !== 'owner') {
-        const day = await billDayFor(db, saleId);
-        if (day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+      const day = await billDayFor(db, saleId);
+      if (req.user.role !== 'owner' && day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+
+      // Bills PR 2: the owner billing an earlier day takes that day's first
+      // open spare number, so the bill sits in its own day. Reserving first
+      // makes sure that day has its spares (ruling R1).
+      if (req.user.role === 'owner' && day < today) {
+        await reserveDueSpares(db, { locationId: sale.location_id });
+        const spare = await lockFirstOpenSpare(db, sale.location_id, day);
+        if (spare) {
+          const bill = await billFromSpare(db, {
+            sale, spare, userId: req.user.id,
+            buyer: { name: buyerName, legalName, gstin, address },
+          });
+          await db.prepare(`
+            INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+            VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
+          `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null, spare_id: spare.id }), JSON.stringify({ invoice_number: bill.invoice_number, bill_date: bill.bill_date, spare_id: spare.id }));
+          return { status: 200, body: { success: true, data: { invoice_number: bill.invoice_number, bill_date: bill.bill_date, already: false, from_spare: true } } };
+        }
       }
 
       const invoice = await nextInvoiceNumber(db, sale.location_id, 'invoice', today, { series: 'bill' });
@@ -1724,7 +1743,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
         VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
       `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null }), JSON.stringify({ invoice_number: invoice.number, bill_date: today }));
 
-      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false } } };
+      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false, from_spare: false } } };
     });
 
     res.status(outcome.status).json(outcome.body);

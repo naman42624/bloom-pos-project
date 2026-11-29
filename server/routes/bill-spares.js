@@ -1,0 +1,283 @@
+/* Spare bills (bills PR 2, 2026-11-29). Owner only.
+ *
+ * Each shop day keeps a few bill numbers free (utils/bill-spares.js). Here
+ * the owner sees them by day, links one to a sale of that day, takes a link
+ * back, marks one Not used, and corrects the buyer on any bill.
+ * Lock order: sale row, then spare row.
+ */
+const express = require('express');
+const { getDb, withMoneyTx } = require('../config/database-async');
+const { authenticate, authorize } = require('../middleware/auth');
+const { todayStr, shopDayRangeUtc } = require('../utils/time');
+const { billDayFromRows, hasProcessedRefund, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
+const { GSTIN_RE } = require('../utils/gst-settings');
+const { dayMon, billFromSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE } = require('../utils/bill-spares');
+
+const router = express.Router();
+router.use(authenticate, authorize('owner'));
+
+const GSTIN_MESSAGE = "That GSTIN doesn't look right. Check it with the customer, or leave it blank.";
+const CANCELLED_MESSAGE = "This sale was cancelled, so it can't get a bill.";
+const BILLED_MESSAGE = 'That sale already has a bill.';
+const REFUND_BACK_MESSAGE = "This bill has a refund, so it can't be taken back.";
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
+const fail = (status, message) => ({ status, body: { success: false, message } });
+
+function addDays(day, n) {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+function spareId(req) {
+  const id = Number(req.params.id);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+// ─── GET /api/bill-spares?location_id=&from=&to= ─────────────────────
+// Spares by shop day, newest day first. Default: the last 31 days.
+router.get('/', async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const today = todayStr();
+    const to = DAY_RE.test(String(req.query.to || '')) ? req.query.to : today;
+    const from = DAY_RE.test(String(req.query.from || '')) ? req.query.from : addDays(to, -30);
+    const params = [from, to];
+    let where = 'b.for_date >= ? AND b.for_date <= ?';
+    const loc = Number(req.query.location_id);
+    if (Number.isInteger(loc) && loc > 0) { where += ' AND b.location_id = ?'; params.push(loc); }
+    const rows = await db.prepare(`
+      SELECT b.id, b.location_id, l.name AS location_name, b.invoice_number, b.status, b.note, b.sale_id,
+             to_char(b.for_date, 'YYYY-MM-DD') AS for_date,
+             s.sale_number, s.customer_name, s.grand_total, s.entry_mode
+      FROM bill_spares b
+      LEFT JOIN locations l ON l.id = b.location_id
+      LEFT JOIN sales s ON s.id = b.sale_id
+      WHERE ${where}
+      ORDER BY b.for_date DESC, b.location_id, b.invoice_number
+    `).all(...params);
+    const days = [];
+    const byKey = new Map();
+    for (const r of rows) {
+      const key = `${r.for_date}|${r.location_id}`;
+      let day = byKey.get(key);
+      if (!day) {
+        day = { for_date: r.for_date, location_id: Number(r.location_id), location_name: r.location_name || '', spares: [] };
+        byKey.set(key, day);
+        days.push(day);
+      }
+      day.spares.push({
+        id: Number(r.id), invoice_number: r.invoice_number, status: r.status, note: r.note || '',
+        sale_id: r.sale_id == null ? null : Number(r.sale_id), sale_number: r.sale_number || null,
+        customer_name: r.customer_name || null, grand_total: r.grand_total == null ? null : Number(r.grand_total),
+        entry_mode: r.entry_mode || null,
+      });
+    }
+    res.json({ success: true, days });
+  } catch (err) { next(err); }
+});
+
+// ─── GET /api/bill-spares/summary ────────────────────────────────────
+// Open spares from days before today, all shops.
+router.get('/summary', async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const r = await db.prepare(`
+      SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest
+      FROM bill_spares WHERE status = 'open' AND for_date < ?
+    `).get(todayStr());
+    res.json({ success: true, data: { open_older: Number(r.n) || 0, oldest: r.oldest || null } });
+  } catch (err) { next(err); }
+});
+
+// ─── GET /api/bill-spares/:id/candidates?q= ──────────────────────────
+// Sales at the spare's shop that could take it: no bill, not cancelled, no
+// refund, and their bill day (the day fully paid) is the spare's day.
+router.get('/:id(\\d+)/candidates', async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ?`).get(spareId(req));
+    if (!spare) return res.status(404).json({ success: false, message: 'Spare bill not found' });
+    const { start, end } = shopDayRangeUtc(spare.for_date);
+    const params = [spare.location_id, start, end, start, end];
+    let match = '';
+    const q = clean(req.query.q, 60);
+    if (q) {
+      match = ' AND (s.sale_number ILIKE ? OR s.customer_name ILIKE ? OR s.customer_phone ILIKE ?)';
+      const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      params.push(like, like, like);
+    }
+    const sales = await db.prepare(`
+      SELECT s.id, s.sale_number, s.customer_name, s.customer_phone, s.grand_total, s.order_type, s.status,
+             s.created_at
+      FROM sales s
+      WHERE s.location_id = ? AND s.invoice_number IS NULL AND s.status <> 'cancelled'
+        AND ((s.created_at >= ? AND s.created_at < ?)
+          OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.created_at >= ? AND p.created_at < ?))
+        AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.sale_id = s.id AND COALESCE(r.status, 'processed') = 'processed')
+        ${match}
+      ORDER BY s.created_at DESC, s.id DESC
+    `).all(...params);
+    const out = [];
+    if (sales.length) {
+      const ids = sales.map((s) => Number(s.id));
+      const pays = await db.prepare(`
+        SELECT sale_id, id, amount, method, created_at FROM payments WHERE sale_id IN (${ids.map(() => '?').join(', ')}) ORDER BY created_at, id
+      `).all(...ids);
+      const bySale = new Map();
+      for (const p of pays) {
+        const k = Number(p.sale_id);
+        if (!bySale.has(k)) bySale.set(k, []);
+        bySale.get(k).push(p);
+      }
+      for (const s of sales) {
+        if (billDayFromRows(s, bySale.get(Number(s.id)) || []) !== spare.for_date) continue;
+        out.push({
+          id: Number(s.id), sale_number: s.sale_number, customer_name: s.customer_name || '', customer_phone: s.customer_phone || '',
+          grand_total: Number(s.grand_total) || 0, order_type: s.order_type, status: s.status, created_at: s.created_at,
+        });
+        if (out.length >= 50) break;
+      }
+    }
+    res.json({ success: true, data: out });
+  } catch (err) { next(err); }
+});
+
+// ─── POST /api/bill-spares/:id/link { sale_id, buyer_* } ─────────────
+router.post('/:id(\\d+)/link', async (req, res, next) => {
+  try {
+    const id = spareId(req);
+    const saleId = Number(req.body && req.body.sale_id);
+    if (!Number.isInteger(saleId) || saleId <= 0) return res.status(400).json({ success: false, message: 'Pick a sale first.' });
+    const buyer = {
+      name: clean(req.body.buyer_name, 150),
+      legalName: clean(req.body.buyer_legal_name, 150),
+      gstin: clean(req.body.buyer_gstin, 15).toUpperCase(),
+      address: clean(req.body.buyer_address, 500),
+    };
+    if (buyer.gstin && !GSTIN_RE.test(buyer.gstin)) return res.status(400).json({ success: false, message: GSTIN_MESSAGE });
+
+    const outcome = await withMoneyTx(async (db) => {
+      const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      if (!sale) return fail(404, 'Sale not found');
+      const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
+      if (!spare) return fail(404, 'Spare bill not found');
+      if (spare.status !== 'open') return fail(409, SPARE_TAKEN_MESSAGE);
+      if (sale.status === 'cancelled') return fail(409, CANCELLED_MESSAGE);
+      if (sale.invoice_number) return fail(409, BILLED_MESSAGE);
+      if (await hasProcessedRefund(db, saleId)) return fail(409, REFUNDED_NO_BILL_MESSAGE);
+      const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(sale.location_id);
+      if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
+      const wrongDay = `That sale isn't from ${dayMon(spare.for_date)}. Pick a sale from that day.`;
+      if (Number(sale.location_id) !== Number(spare.location_id)) return fail(409, wrongDay);
+      const payments = await db.prepare('SELECT id, amount, method, created_at FROM payments WHERE sale_id = ? ORDER BY created_at, id').all(saleId);
+      if (billDayFromRows(sale, payments) !== spare.for_date) return fail(409, wrongDay);
+
+      const bill = await billFromSpare(db, { sale, spare, userId: req.user.id, buyer });
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_spare_linked', ?, ?, CURRENT_TIMESTAMP)
+      `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null, spare_id: spare.id, spare_status: 'open' }),
+        JSON.stringify({ invoice_number: bill.invoice_number, bill_date: bill.bill_date, spare_id: spare.id }));
+      return { status: 200, body: { success: true, data: { ...bill, sale_id: saleId, spare_id: spare.id } } };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
+// ─── POST /api/bill-spares/:id/unlink ────────────────────────────────
+// Takes a spare back from a sale it was linked to (not a paper bill).
+router.post('/:id(\\d+)/unlink', async (req, res, next) => {
+  try {
+    const id = spareId(req);
+    const db0 = await getDb();
+    const peek = await db0.prepare('SELECT sale_id FROM bill_spares WHERE id = ?').get(id);
+    if (!peek) return res.status(404).json({ success: false, message: 'Spare bill not found' });
+    if (peek.sale_id == null) return res.status(409).json({ success: false, message: 'This spare bill has no sale on it. Refresh the list.' });
+    const saleId = Number(peek.sale_id);
+
+    const outcome = await withMoneyTx(async (db) => {
+      const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
+      if (!spare) return fail(404, 'Spare bill not found');
+      if (!sale || spare.status !== 'used' || Number(spare.sale_id) !== saleId) {
+        return fail(409, 'This spare bill changed. Refresh the list.');
+      }
+      if (sale.entry_mode === 'spare') return fail(409, "This paper bill is its own sale, so it can't be taken back. Mark it Not used instead.");
+      if (await db.prepare('SELECT 1 AS ok FROM refunds WHERE sale_id = ? LIMIT 1').get(saleId)) return fail(409, REFUND_BACK_MESSAGE);
+
+      const before = { invoice_number: sale.invoice_number, invoice_fy: sale.invoice_fy, bill_date: spare.for_date, billed_at: sale.billed_at, billed_by: sale.billed_by, spare_id: spare.id };
+      await db.prepare(`
+        UPDATE sales SET invoice_number = NULL, invoice_fy = NULL, bill_date = NULL, billed_at = NULL, billed_by = NULL
+        WHERE id = ? AND invoice_number = ?
+      `).run(saleId, spare.invoice_number);
+      await db.prepare("UPDATE bill_spares SET status = 'open', sale_id = NULL, filled_by = NULL, filled_at = NULL WHERE id = ?").run(spare.id);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_spare_unlinked', ?, ?, CURRENT_TIMESTAMP)
+      `).run(saleId, req.user.id, JSON.stringify(before), JSON.stringify({ invoice_number: null, spare_id: spare.id, spare_status: 'open' }));
+      return { status: 200, body: { success: true, data: { spare_id: spare.id, sale_id: saleId } } };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
+// ─── POST /api/bill-spares/:id/not-used { note? } ────────────────────
+// An open spare that will never be filled. (A used paper bill: Task 4.)
+router.post('/:id(\\d+)/not-used', async (req, res, next) => {
+  try {
+    const id = spareId(req);
+    const note = clean(req.body && req.body.note, 500);
+    const outcome = await withMoneyTx(async (db) => {
+      const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
+      if (!spare) return fail(404, 'Spare bill not found');
+      if (spare.status === 'not_used') return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: true } } };
+      if (spare.status !== 'open') return fail(409, SPARE_TAKEN_MESSAGE);
+      await db.prepare("UPDATE bill_spares SET status = 'not_used', note = ? WHERE id = ?").run(note || null, spare.id);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('bill_spare', ?, ?, 'bill_spare_not_used', ?, ?, CURRENT_TIMESTAMP)
+      `).run(spare.id, req.user.id, JSON.stringify({ status: 'open' }), JSON.stringify({ status: 'not_used', note: note || null, invoice_number: spare.invoice_number }));
+      return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: false } } };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
+// ─── PUT /api/bill-spares/sales/:saleId/buyer ────────────────────────
+// Corrects who a bill is made out to, on any billed sale. A field left out
+// stays as it is; a field sent blank is cleared (the name stays).
+router.put('/sales/:saleId(\\d+)/buyer', async (req, res, next) => {
+  try {
+    const saleId = Number(req.params.saleId);
+    const body = req.body || {};
+    const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
+    const gstin = clean(body.buyer_gstin, 15).toUpperCase();
+    if (has('buyer_gstin') && gstin && !GSTIN_RE.test(gstin)) return res.status(400).json({ success: false, message: GSTIN_MESSAGE });
+
+    const outcome = await withMoneyTx(async (db) => {
+      const sale = await db.prepare('SELECT id, billed_at, customer_name, buyer_legal_name, buyer_gstin, buyer_address FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      if (!sale) return fail(404, 'Sale not found');
+      if (!sale.billed_at) return fail(409, 'This sale has no bill yet. Make the bill first.');
+      const before = { customer_name: sale.customer_name, buyer_legal_name: sale.buyer_legal_name, buyer_gstin: sale.buyer_gstin, buyer_address: sale.buyer_address };
+      const after = { ...before };
+      const name = clean(body.customer_name, 150);
+      if (has('customer_name') && name) after.customer_name = name;
+      if (has('buyer_legal_name')) after.buyer_legal_name = clean(body.buyer_legal_name, 150) || null;
+      if (has('buyer_gstin')) after.buyer_gstin = gstin || null;
+      if (has('buyer_address')) after.buyer_address = clean(body.buyer_address, 500) || null;
+      await db.prepare(`
+        UPDATE sales SET customer_name = ?, buyer_legal_name = ?, buyer_gstin = ?, buyer_address = ? WHERE id = ?
+      `).run(after.customer_name, after.buyer_legal_name, after.buyer_gstin, after.buyer_address, saleId);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_buyer_edited', ?, ?, CURRENT_TIMESTAMP)
+      `).run(saleId, req.user.id, JSON.stringify(before), JSON.stringify(after));
+      return { status: 200, body: { success: true, data: { sale_id: saleId, ...after } } };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
+module.exports = router;

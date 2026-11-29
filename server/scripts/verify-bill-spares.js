@@ -493,11 +493,267 @@ check('Edit Sale refuses a hand-bill sale', async () => {
   assert(after.customer_notes !== 'changed' && Number(after.n) === 6, `sale changed: ${JSON.stringify(after)}`);
 });
 
+// ─── Task 3: list, link, take back, Not used, buyer edit, owner bill ─
+
+const jwt = require('jsonwebtoken');
+const mint = (id) => jwt.sign({ id }, process.env.JWT_SECRET);
+const MANAGER_ID = 8117;
+const MSG_TAKEN = 'This spare bill was already used. Refresh the list.';
+const MSG_BILLED = 'That sale already has a bill.';
+const MSG_REFUND_BACK = "This bill has a refund, so it can't be taken back.";
+const MSG_GSTIN = "That GSTIN doesn't look right. Check it with the customer, or leave it blank.";
+const GOOD_GSTIN = '27AAPFU0939F1ZV';
+const dayMon = (day) => new Intl.DateTimeFormat('en-IN', { timeZone: 'UTC', day: 'numeric', month: 'short' }).format(new Date(`${day}T12:00:00Z`));
+const t3 = { d: null, e: null, spD: [], spE: [], sA: null, sB: null, sH: null, sC: null, sG: null, refundIds: [] };
+
+async function spareRow(id) {
+  const db = await getDb();
+  return db.prepare("SELECT id, status, sale_id, note, filled_by, filled_at, invoice_number, fy, to_char(for_date, 'YYYY-MM-DD') AS for_date FROM bill_spares WHERE id = ?").get(id);
+}
+async function saleBill(id) {
+  const db = await getDb();
+  return db.prepare("SELECT invoice_number, invoice_fy, to_char(bill_date, 'YYYY-MM-DD') AS bill_date, billed_at, billed_by, customer_name, buyer_legal_name, buyer_gstin, buyer_address FROM sales WHERE id = ?").get(id);
+}
+async function auditRows(entity, id, action) {
+  const db = await getDb();
+  return db.prepare('SELECT * FROM audit_logs WHERE entity_type = ? AND entity_id = ? AND action = ? ORDER BY id').all(entity, id, action);
+}
+
+check('list shows day D\'s spares newest day first; manager gets 403', async () => {
+  const owner = await loginOwner();
+  const [d, e] = await takeFreeDays(2, { consecutive: true });
+  Object.assign(t3, { d, e });
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  t3.sA = await saleOn(owner.token, d);
+  t3.sB = await saleOn(owner.token, d);
+  t3.sH = await saleOn(owner.token, d);
+  t3.sC = await saleOn(owner.token, e);
+  // Made on D, paid on E: its bill day is E
+  t3.sG = await saleOn(owner.token, d);
+  const db = await getDb();
+  await db.prepare('UPDATE payments SET created_at = ? WHERE sale_id = ?').run(noonUtc(e), t3.sG);
+  const r = await reserve({ locationId: LOC, today: addDays(e, 1) });
+  assert(r.made === 6, `made ${r.made}`);
+  t3.spD = r.rows.filter((x) => x.for_date === d).map((x) => x.id);
+  t3.spE = r.rows.filter((x) => x.for_date === e).map((x) => x.id);
+  // Nothing else is due from here on
+  await setSetting('bill_spares_from', todayStr());
+
+  const list = await api('GET', `/bill-spares?location_id=${LOC}&from=${d}&to=${e}`, owner.token);
+  assert(list.status === 200, `list ${list.status} ${JSON.stringify(list.body)}`);
+  const days = list.body.days || (list.body.data && list.body.data.days);
+  assert(Array.isArray(days) && days.length === 2, `days ${JSON.stringify(list.body)}`);
+  assert(days[0].for_date === e && days[1].for_date === d, `order ${days.map((x) => x.for_date)}`);
+  assert(days.every((x) => Number(x.location_id) === LOC && x.location_name && x.spares.length === 3), JSON.stringify(days));
+  assert(JSON.stringify(days[1].spares.map((s) => s.id)) === JSON.stringify(t3.spD), `D spares ${JSON.stringify(days[1].spares)}`);
+  assert(days[1].spares.every((s) => s.status === 'open' && s.sale_id == null && s.invoice_number), JSON.stringify(days[1].spares));
+
+  const sum = await api('GET', '/bill-spares/summary', owner.token);
+  const sd = sum.body.data || sum.body;
+  assert(sum.status === 200 && Number(sd.open_older) >= 6 && sd.oldest && sd.oldest <= d, `summary ${sum.status} ${JSON.stringify(sum.body)}`);
+
+  const mgr = mint(MANAGER_ID);
+  for (const [m, p] of [['GET', `/bill-spares?location_id=${LOC}`], ['GET', '/bill-spares/summary'], ['POST', `/bill-spares/${t3.spD[0]}/link`], ['POST', `/bill-spares/${t3.spD[0]}/not-used`]]) {
+    const x = await api(m, p, mgr, m === 'POST' ? { sale_id: t3.sA } : undefined);
+    assert(x.status === 403, `manager ${m} ${p}: ${x.status}`);
+  }
+});
+
+check('candidates show only sales whose bill day is D', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const r = await api('GET', `/bill-spares/${t3.spD[0]}/candidates`, owner.token);
+  assert(r.status === 200, `candidates ${r.status} ${JSON.stringify(r.body)}`);
+  const ids = (r.body.data || r.body.sales || []).map((s) => s.id);
+  for (const id of [t3.sA, t3.sB, t3.sH]) assert(ids.includes(id), `missing ${id}: ${ids}`);
+  for (const id of [t3.sC, t3.sG]) assert(!ids.includes(id), `has ${id}: ${ids}`);
+  const rE = await api('GET', `/bill-spares/${t3.spE[0]}/candidates`, owner.token);
+  const idsE = (rE.body.data || []).map((s) => s.id);
+  assert(idsE.includes(t3.sC) && idsE.includes(t3.sG) && !idsE.includes(t3.sA), `E candidates ${idsE}`);
+  const db = await getDb();
+  const num = (await db.prepare('SELECT sale_number FROM sales WHERE id = ?').get(t3.sB)).sale_number;
+  const q = await api('GET', `/bill-spares/${t3.spD[0]}/candidates?q=${encodeURIComponent(num)}`, owner.token);
+  const qIds = (q.body.data || []).map((s) => s.id);
+  assert(qIds.length === 1 && qIds[0] === t3.sB, `q ${num}: ${qIds}`);
+});
+
+check('link gives the sale the spare\'s number, bill_date D, spare used', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const bad = await api('POST', `/bill-spares/${t3.spD[0]}/link`, owner.token, { sale_id: t3.sA, buyer_gstin: 'NOTAGSTIN' });
+  assert(bad.status === 400 && bad.body.message === MSG_GSTIN, `bad gstin ${bad.status} ${JSON.stringify(bad.body)}`);
+  assert((await spareRow(t3.spD[0])).status === 'open', 'spare changed by a refused link');
+  const r = await api('POST', `/bill-spares/${t3.spD[0]}/link`, owner.token, { sale_id: t3.sA, buyer_gstin: GOOD_GSTIN, buyer_legal_name: 'Test Legal' });
+  assert(r.status === 200 && r.body.success, `link ${r.status} ${JSON.stringify(r.body)}`);
+  const sp = await spareRow(t3.spD[0]);
+  const s = await saleBill(t3.sA);
+  assert(s.invoice_number === sp.invoice_number && s.invoice_fy === sp.fy && s.bill_date === t3.d, `sale ${JSON.stringify(s)} spare ${JSON.stringify(sp)}`);
+  assert(s.billed_at && Number(s.billed_by) === 7777 && s.buyer_gstin === GOOD_GSTIN && s.buyer_legal_name === 'Test Legal', `sale ${JSON.stringify(s)}`);
+  assert(sp.status === 'used' && Number(sp.sale_id) === t3.sA && Number(sp.filled_by) === 7777 && sp.filled_at, `spare ${JSON.stringify(sp)}`);
+  assert((await auditRows('sale', t3.sA, 'bill_spare_linked')).length === 1, 'no bill_spare_linked audit');
+  const inv = await api('GET', `/sales/${t3.sA}/invoice`, owner.token);
+  assert(inv.status === 200 && inv.body.data.bill_date === t3.d && !inv.body.data.for_sale_on, `invoice ${JSON.stringify(inv.body.data && { b: inv.body.data.bill_date, f: inv.body.data.for_sale_on })}`);
+});
+
+check('link refuses a sale from another day with the exact copy', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const r = await api('POST', `/bill-spares/${t3.spD[1]}/link`, owner.token, { sale_id: t3.sC });
+  const want = `That sale isn't from ${dayMon(t3.d)}. Pick a sale from that day.`;
+  assert(r.status === 409 && r.body.message === want, `${r.status} ${JSON.stringify(r.body)} want ${want}`);
+  const g = await api('POST', `/bill-spares/${t3.spD[1]}/link`, owner.token, { sale_id: t3.sG });
+  assert(g.status === 409 && g.body.message === want, `paid later: ${g.status} ${JSON.stringify(g.body)}`);
+  const billed = await api('POST', `/bill-spares/${t3.spD[1]}/link`, owner.token, { sale_id: t3.sA });
+  assert(billed.status === 409 && billed.body.message === MSG_BILLED, `billed: ${billed.status} ${JSON.stringify(billed.body)}`);
+  const sp = await spareRow(t3.spD[1]);
+  assert(sp.status === 'open' && sp.sale_id == null, `spare ${JSON.stringify(sp)}`);
+  assert(!(await saleBill(t3.sC)).invoice_number, 'sale C got a number');
+});
+
+check('two links on one spare at once: one wins, the other gets the exact copy', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const [a, b] = await Promise.all([
+    api('POST', `/bill-spares/${t3.spD[1]}/link`, owner.token, { sale_id: t3.sB }),
+    api('POST', `/bill-spares/${t3.spD[1]}/link`, owner.token, { sale_id: t3.sH }),
+  ]);
+  const ok = [a, b].filter((x) => x.status === 200);
+  const no = [a, b].filter((x) => x.status === 409 && x.body.message === MSG_TAKEN);
+  assert(ok.length === 1 && no.length === 1, `${a.status} ${JSON.stringify(a.body)} / ${b.status} ${JSON.stringify(b.body)}`);
+  const sp = await spareRow(t3.spD[1]);
+  const winner = sp.sale_id;
+  const loser = Number(winner) === t3.sB ? t3.sH : t3.sB;
+  assert([t3.sB, t3.sH].includes(Number(winner)), `spare sale ${winner}`);
+  assert((await saleBill(winner)).invoice_number === sp.invoice_number, 'winner number');
+  assert(!(await saleBill(loser)).invoice_number, 'loser got a number');
+  t3.loser = loser;
+});
+
+check('unlink puts the spare back to open and clears the sale\'s number', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const r = await api('POST', `/bill-spares/${t3.spD[0]}/unlink`, owner.token, {});
+  assert(r.status === 200 && r.body.success, `unlink ${r.status} ${JSON.stringify(r.body)}`);
+  const sp = await spareRow(t3.spD[0]);
+  assert(sp.status === 'open' && sp.sale_id == null, `spare ${JSON.stringify(sp)}`);
+  const s = await saleBill(t3.sA);
+  assert(!s.invoice_number && !s.invoice_fy && !s.bill_date && !s.billed_at && s.billed_by == null, `sale ${JSON.stringify(s)}`);
+  assert((await auditRows('sale', t3.sA, 'bill_spare_unlinked')).length === 1, 'no bill_spare_unlinked audit');
+  const again = await api('POST', `/bill-spares/${t3.spD[0]}/unlink`, owner.token, {});
+  assert(again.status === 409, `second unlink ${again.status}`);
+});
+
+check('unlink refuses a refunded bill', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const l = await api('POST', `/bill-spares/${t3.spD[0]}/link`, owner.token, { sale_id: t3.sA });
+  assert(l.status === 200, `relink ${l.status} ${JSON.stringify(l.body)}`);
+  const db = await getDb();
+  const ref = await db.prepare("INSERT INTO refunds (sale_id, amount, reason, status, requested_by, refund_method) VALUES (?, 10, 'spare bills test', 'requested', ?, 'cash') RETURNING id").get(t3.sA, owner.id);
+  t3.refundIds.push(ref.id);
+  const r = await api('POST', `/bill-spares/${t3.spD[0]}/unlink`, owner.token, {});
+  assert(r.status === 409 && r.body.message === MSG_REFUND_BACK, `${r.status} ${JSON.stringify(r.body)}`);
+  const sp = await spareRow(t3.spD[0]);
+  assert(sp.status === 'used' && Number(sp.sale_id) === t3.sA, `spare ${JSON.stringify(sp)}`);
+  assert((await saleBill(t3.sA)).invoice_number === sp.invoice_number, 'sale lost its number');
+});
+
+check('Not used on an open spare', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const r = await api('POST', `/bill-spares/${t3.spD[2]}/not-used`, owner.token, { note: 'Page torn' });
+  assert(r.status === 200 && r.body.success, `not used ${r.status} ${JSON.stringify(r.body)}`);
+  const sp = await spareRow(t3.spD[2]);
+  assert(sp.status === 'not_used' && sp.note === 'Page torn' && sp.sale_id == null, `spare ${JSON.stringify(sp)}`);
+  assert((await auditRows('bill_spare', t3.spD[2], 'bill_spare_not_used')).length === 1, 'no bill_spare_not_used audit');
+  const used = await api('POST', `/bill-spares/${t3.spD[1]}/not-used`, owner.token, {});
+  assert(used.status === 409 && used.body.message === MSG_TAKEN, `used: ${used.status} ${JSON.stringify(used.body)}`);
+  const link = await api('POST', `/bill-spares/${t3.spD[2]}/link`, owner.token, { sale_id: t3.loser });
+  assert(link.status === 409 && link.body.message === MSG_TAKEN, `link a not-used spare: ${link.status} ${JSON.stringify(link.body)}`);
+});
+
+check('owner earlier-day Generate bill takes D\'s first open spare, bill_date D, no For sale on line', async () => {
+  assert(t3.spE.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const b = await api('POST', `/sales/${t3.sC}/bill`, owner.token, {});
+  assert(b.status === 200 && b.body.data.from_spare === true, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const first = await spareRow(t3.spE[0]);
+  assert(b.body.data.invoice_number === first.invoice_number && b.body.data.bill_date === t3.e, `bill ${JSON.stringify(b.body.data)} spare ${JSON.stringify(first)}`);
+  assert(first.status === 'used' && Number(first.sale_id) === t3.sC && Number(first.filled_by) === 7777 && first.filled_at, `spare ${JSON.stringify(first)}`);
+  const s = await saleBill(t3.sC);
+  assert(s.invoice_number === first.invoice_number && s.invoice_fy === first.fy && s.bill_date === t3.e, `sale ${JSON.stringify(s)}`);
+  const inv = await api('GET', `/sales/${t3.sC}/invoice`, owner.token);
+  assert(inv.status === 200 && inv.body.data.bill_date === t3.e && !inv.body.data.for_sale_on, `invoice ${JSON.stringify(inv.body.data && { b: inv.body.data.bill_date, f: inv.body.data.for_sale_on })}`);
+
+  // Day F was never reserved: the bill reserves it first (ruling R1)
+  const db = await getDb();
+  const f = freeDays.pop();
+  const sF = await saleOn(owner.token, f);
+  await setSetting('bill_spares_from', f);
+  const snap = await spareSnapshot(db);
+  let bf; let made;
+  try {
+    bf = await api('POST', `/sales/${sF}/bill`, owner.token, {});
+  } finally {
+    made = await recordNewSpares(db, snap.beforeId, snap.hadDays);
+    await setSetting('bill_spares_from', todayStr());
+  }
+  const fRows = made.rows.filter((x) => x.for_date === f);
+  assert(bf.status === 200 && bf.body.data.from_spare === true && bf.body.data.bill_date === f, `bill F ${bf.status} ${JSON.stringify(bf.body)}`);
+  assert(fRows.length === 3 && bf.body.data.invoice_number === fRows[0].invoice_number, `F spares ${JSON.stringify(fRows)} bill ${bf.body.data.invoice_number}`);
+
+  // Staff still can't bill an earlier day
+  const mgr = await api('POST', `/sales/${t3.sG}/bill`, mint(MANAGER_ID), {});
+  assert(mgr.status === 403, `manager earlier-day bill ${mgr.status}`);
+});
+
+check('owner earlier-day bill with no open spare keeps PR 1 behaviour', async () => {
+  assert(t3.loser, 'needs the unbilled day D sale above');
+  const owner = await loginOwner();
+  const open = (await getDb()).prepare("SELECT COUNT(*) AS n FROM bill_spares WHERE location_id = ? AND for_date = ? AND status = 'open'");
+  assert(Number((await open.get(LOC, t3.d)).n) === 0, 'day D still has an open spare');
+  const b = await api('POST', `/sales/${t3.loser}/bill`, owner.token, {});
+  assert(b.status === 200 && b.body.data.from_spare === false && b.body.data.bill_date === todayStr(), `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const usedNums = [];
+  for (const id of t3.spD) usedNums.push((await spareRow(id)).invoice_number);
+  assert(!usedNums.includes(b.body.data.invoice_number), 'took a spare number');
+  const inv = await api('GET', `/sales/${t3.loser}/invoice`, owner.token);
+  assert(inv.body.data.for_sale_on === t3.d, `for_sale_on ${inv.body.data.for_sale_on}`);
+});
+
+check('buyer edit changes the buyer and is audited', async () => {
+  assert(t3.sC, 'needs the billed sale above');
+  const owner = await loginOwner();
+  const before = await saleBill(t3.sC);
+  const bad = await api('PUT', `/bill-spares/sales/${t3.sC}/buyer`, owner.token, { buyer_gstin: 'NOPE' });
+  assert(bad.status === 400 && bad.body.message === MSG_GSTIN, `bad ${bad.status} ${JSON.stringify(bad.body)}`);
+  const body = { customer_name: 'Spare Buyer', buyer_legal_name: 'Spare Buyer Pvt Ltd', buyer_gstin: GOOD_GSTIN.toLowerCase(), buyer_address: '1 Test Road' };
+  const r = await api('PUT', `/bill-spares/sales/${t3.sC}/buyer`, owner.token, body);
+  assert(r.status === 200 && r.body.success, `edit ${r.status} ${JSON.stringify(r.body)}`);
+  const s = await saleBill(t3.sC);
+  assert(s.customer_name === 'Spare Buyer' && s.buyer_legal_name === 'Spare Buyer Pvt Ltd' && s.buyer_gstin === GOOD_GSTIN && s.buyer_address === '1 Test Road', `sale ${JSON.stringify(s)}`);
+  assert(s.invoice_number === before.invoice_number, 'number changed');
+  const a = await auditRows('sale', t3.sC, 'bill_buyer_edited');
+  assert(a.length === 1, `audit ${a.length}`);
+  const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
+  const prev = asObj(a[0].previous_state); const next = asObj(a[0].new_state);
+  assert(prev.customer_name === before.customer_name && (prev.buyer_gstin || null) === (before.buyer_gstin || null) && next.buyer_gstin === GOOD_GSTIN && next.customer_name === 'Spare Buyer', `audit ${JSON.stringify(prev)} ${JSON.stringify(next)}`);
+  const unbilled = await api('PUT', `/bill-spares/sales/${t3.sG}/buyer`, owner.token, { customer_name: 'X' });
+  assert(unbilled.status === 409, `unbilled ${unbilled.status} ${JSON.stringify(unbilled.body)}`);
+  const mgr = await api('PUT', `/bill-spares/sales/${t3.sC}/buyer`, mint(MANAGER_ID), { customer_name: 'X' });
+  assert(mgr.status === 403, `manager ${mgr.status}`);
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {
   const db = await getDb();
+  for (const id of t3.refundIds) {
+    try { await db.prepare('DELETE FROM refunds WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: refund ${id}: ${e.message})`); }
+  }
   for (const id of created.spareIds) {
+    try { await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'bill_spare' AND entity_id = ?").run(id); } catch (e) { console.error(`   (cleanup warning: spare audit ${id}: ${e.message})`); }
     try { await db.prepare('DELETE FROM bill_spares WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: spare ${id}: ${e.message})`); }
   }
   for (const k of created.spareDays) {
