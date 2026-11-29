@@ -153,6 +153,153 @@ check('PUT /settings saves a free bill_prefix and blank clears it', async () => 
   }
 });
 
+// ─── Task 2: no automatic numbers, bill day, receipt view, credit notes ───
+
+const createdSaleIds = [];
+const createdRecurringIds = [];
+const createdUserIds = [];
+let savedCounters = null;
+
+async function saveCounters() {
+  if (savedCounters) return;
+  const db = await getDb();
+  savedCounters = await db.prepare("SELECT series_key, fy, last_no FROM invoice_counters WHERE series_key IN ('bill:loc:4', 'credit_bill:loc:4')").all();
+}
+
+async function newSale(token, body) {
+  await saveCounters();
+  const res = await api('POST', '/sales', token, {
+    location_id: LOC, order_type: 'walk_in', channel: 'walk_in', skip_assignment: true,
+    items: [{ product_name: 'Bills test roses', quantity: 1, unit_price: 100, tax_rate: 0 }],
+    payments: [{ method: 'upi', amount: 100 }],
+    ...body,
+  });
+  if (res.body && res.body.data && res.body.data.id) createdSaleIds.push(res.body.data.id);
+  return res;
+}
+
+async function getSale(token, id) {
+  const r = await api('GET', `/sales/${id}`, token);
+  assert(r.status === 200, `GET sale ${r.status}`);
+  return r.body.data;
+}
+
+let billedSaleId = null;
+
+check('a counter sale has no bill number', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  assert(r.status === 201, `${r.status} ${JSON.stringify(r.body)}`);
+  const s = await getSale(owner.token, r.body.data.id);
+  assert(s.invoice_number === null, `invoice_number ${s.invoice_number}`);
+  assert(s.has_bill === false, `has_bill ${s.has_bill}`);
+  assert(s.billed_at == null && s.bill_date == null, 'billed fields set');
+  assert(typeof s.bill_day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.bill_day), `bill_day ${s.bill_day}`);
+});
+
+check('a sale with a buyer GSTIN is billed at creation', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, { buyer_gstin: '27AAPFU0939F1ZV' });
+  assert(r.status === 201, `${r.status} ${JSON.stringify(r.body)}`);
+  billedSaleId = r.body.data.id;
+  const s = await getSale(owner.token, billedSaleId);
+  const prefix = await inv.billPrefixFor(db, LOC, 'invoice');
+  assert(s.invoice_number && s.invoice_number.startsWith(`${prefix}/`), `invoice_number ${s.invoice_number}`);
+  const today = require('../utils/time').todayStr();
+  assert(String(s.bill_date).slice(0, 10) === today, `bill_date ${s.bill_date}`);
+  assert(s.billed_at, 'billed_at empty');
+  assert(s.has_bill === true, 'has_bill');
+  assert(Number(s.billed_by) === owner.id, `billed_by ${s.billed_by}`);
+  const list = await api('GET', `/sales?location_id=${LOC}&limit=50`, owner.token);
+  const row = list.body.data.sales.find((x) => x.id === billedSaleId);
+  assert(row && row.has_bill === true && row.billed_at, `list row ${JSON.stringify(row && { h: row.has_bill, b: row.billed_at })}`);
+});
+
+check('buyer GSTIN takes no number when the shop has no GSTIN (R2)', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const loc = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(LOC);
+  try {
+    await db.prepare("UPDATE locations SET gst_number = '' WHERE id = ?").run(LOC);
+    const r = await newSale(owner.token, { buyer_gstin: '27AAPFU0939F1ZV' });
+    assert(r.status === 201, `${r.status} ${JSON.stringify(r.body)}`);
+    const row = await db.prepare('SELECT invoice_number, buyer_gstin, billed_at FROM sales WHERE id = ?').get(r.body.data.id);
+    assert(row.invoice_number === null && row.billed_at === null, `numbered: ${JSON.stringify(row)}`);
+    assert(row.buyer_gstin === '27AAPFU0939F1ZV', 'buyer GSTIN not saved');
+  } finally {
+    await db.prepare('UPDATE locations SET gst_number = ? WHERE id = ?').run(loc.gst_number, LOC);
+  }
+});
+
+check('unbilled invoice view is a receipt', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const v = (await api('GET', `/sales/${r.body.data.id}/invoice`, owner.token)).body.data;
+  assert(v.kind === 'receipt' && v.title === 'RECEIPT', `${v.kind} ${v.title}`);
+  assert(v.invoice_number === '', `invoice_number ${v.invoice_number}`);
+  assert(Array.isArray(v.tax_by_rate) && v.tax_by_rate.length === 0, 'tax table shown');
+  assert(v.show && v.show.gst_table === false, `show ${JSON.stringify(v.show)}`);
+  assert(v.for_sale_on === '', `for_sale_on ${v.for_sale_on}`);
+});
+
+check('billed invoice view carries bill_date and is not a receipt', async () => {
+  const owner = await loginOwner();
+  const v = (await api('GET', `/sales/${billedSaleId}/invoice`, owner.token)).body.data;
+  assert(v.kind !== 'receipt' && v.title !== 'RECEIPT', `${v.kind}`);
+  assert(v.invoice_number, 'no number');
+  assert(String(v.bill_date).slice(0, 10) === require('../utils/time').todayStr(), `bill_date ${v.bill_date}`);
+  assert(v.for_sale_on === '', `for_sale_on ${v.for_sale_on}`);
+});
+
+check('bill day is the day it was fully paid', async () => {
+  const { billDayFromRows } = require('../utils/bill-day');
+  const sale = { created_at: '2026-11-23T05:00:00.000Z', grand_total: 1000 };
+  const p300 = { id: 1, amount: 300, method: 'cash', created_at: '2026-11-23T05:00:00Z' };
+  const p700 = { id: 2, amount: 700, method: 'upi', created_at: '2026-11-25T06:00:00Z' };
+  assert(billDayFromRows(sale, [p300, p700]) === '2026-11-25', 'fully paid on the 25th');
+  assert(billDayFromRows(sale, [p300]) === '2026-11-23', 'part paid');
+  assert(billDayFromRows(sale, [p300, { ...p700, method: 'write_off' }]) === '2026-11-23', 'write off ignored');
+  assert(billDayFromRows(sale, [p700, p300]) === '2026-11-25', 'order of rows does not matter');
+});
+
+check('refund on unbilled sale has no credit note number', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const rf = await api('POST', `/sales/${r.body.data.id}/refund`, owner.token, { amount: 50, reason: 'Bills test refund', refund_method: 'upi' });
+  assert(rf.status === 201, `${rf.status} ${JSON.stringify(rf.body)}`);
+  assert(!rf.body.data.credit_note_number, `credit note ${rf.body.data.credit_note_number}`);
+});
+
+check('refund on billed sale takes a credit_bill number', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const rf = await api('POST', `/sales/${billedSaleId}/refund`, owner.token, { amount: 50, reason: 'Bills test refund', refund_method: 'upi' });
+  assert(rf.status === 201, `${rf.status} ${JSON.stringify(rf.body)}`);
+  const prefix = await inv.billPrefixFor(db, LOC, 'credit_note');
+  assert(String(rf.body.data.credit_note_number || '').startsWith(`${prefix}/`), `credit note ${rf.body.data.credit_note_number}, want ${prefix}`);
+});
+
+check('recurring order sale has no number (R3)', async () => {
+  const db = await getDb();
+  const owner = await loginOwner();
+  const phone = '7' + String(Date.now()).slice(-9);
+  const u = await db.prepare("INSERT INTO users (name, phone, password, role, is_active) VALUES ('Bills test buyer', ?, 'x', 'customer', 1)").run(phone);
+  createdUserIds.push(u.lastInsertRowid);
+  const today = require('../utils/time').todayStr();
+  const items = JSON.stringify([{ product_name: 'Bills recurring roses', quantity: 1, unit_price: 100, tax_rate: 0 }]);
+  const ro = await db.prepare("INSERT INTO recurring_orders (customer_id, location_id, order_type, frequency, items, is_active, next_run_date, created_by) VALUES (?, ?, 'pickup', 'weekly', ?, 1, ?, ?)")
+    .run(u.lastInsertRowid, LOC, items, today, owner.id);
+  createdRecurringIds.push(ro.lastInsertRowid);
+  require('../config/database').getDb();
+  const { processRecurringOrders } = require('../routes/recurring-orders');
+  await processRecurringOrders();
+  const sales = await db.prepare("SELECT id, invoice_number, invoice_fy, billed_at FROM sales WHERE customer_id = ? AND source = 'recurring'").all(u.lastInsertRowid);
+  sales.forEach((x) => createdSaleIds.push(x.id));
+  assert(sales.length === 1, `sales ${sales.length}`);
+  assert(sales[0].invoice_number === null && sales[0].invoice_fy === null, `numbered: ${JSON.stringify(sales[0])}`);
+});
+
 // Restore what was there before this run (saved at first use below)
 let savedLocPrefix; let savedSetting; let saved = false;
 async function saveOriginals() {
@@ -165,6 +312,31 @@ async function saveOriginals() {
 }
 async function cleanup() {
   const db = await getDb();
+  for (const id of createdSaleIds) {
+    try {
+      await db.prepare('DELETE FROM production_tasks WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM deliveries WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM refunds WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM payments WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(id);
+      await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'sale' AND entity_id = ?").run(id);
+      await db.prepare('DELETE FROM sales WHERE id = ?').run(id);
+    } catch (e) { console.error(`   (cleanup warning: sale ${id}: ${e.message})`); }
+  }
+  for (const id of createdRecurringIds) {
+    try { await db.prepare('DELETE FROM recurring_orders WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: recurring ${id}: ${e.message})`); }
+  }
+  for (const id of createdUserIds) {
+    try { await db.prepare('DELETE FROM users WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: user ${id}: ${e.message})`); }
+  }
+  if (savedCounters) {
+    for (const key of ['bill:loc:4', 'credit_bill:loc:4']) {
+      await db.prepare('DELETE FROM invoice_counters WHERE series_key = ?').run(key);
+      for (const c of savedCounters.filter((x) => x.series_key === key)) {
+        await db.prepare('INSERT INTO invoice_counters (series_key, fy, last_no) VALUES (?, ?, ?) RETURNING 1 AS ok').run(c.series_key, c.fy, c.last_no);
+      }
+    }
+  }
   await db.prepare('UPDATE locations SET bill_prefix = ? WHERE id = ?').run(savedLocPrefix == null ? null : savedLocPrefix, LOC);
   await db.prepare("UPDATE settings SET value = ? WHERE key = 'bill_prefix'").run(savedSetting == null ? '' : savedSetting);
 }

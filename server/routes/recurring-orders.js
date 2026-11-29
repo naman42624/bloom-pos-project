@@ -10,7 +10,6 @@ const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
 const { computeBill } = require('../utils/gst');
 const { readGstSettings, cleanHsn } = require('../utils/gst-settings');
-const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { authenticate, authorize } = require('../middleware/auth');
 const { nowLocal, nowTimeStr, localToday } = require('../utils/time');
@@ -195,8 +194,8 @@ router.delete(
 // ═══════════════════════════════════════════════════════════════
 // One recurring order -> one sale, in one money transaction: the recurring
 // row is locked and re-checked, the sale is priced with utils/gst.js (shelf
-// prices include GST), gets a sale number and invoice number, and the next
-// run date moves in the same commit, so a crash can never make two sales.
+// prices include GST), gets a sale number (no bill number: bills are made
+// on request), and the next run date moves in the same commit, so a crash can never make two sales.
 async function createSaleForRecurring(roId, tomorrowStr, today) {
   return withMoneyTx(async (db) => {
     const ro = await db.prepare('SELECT * FROM recurring_orders WHERE id = ? FOR UPDATE').get(roId);
@@ -233,7 +232,6 @@ async function createSaleForRecurring(roId, tomorrowStr, today) {
     const grandTotal = bill.payableP / 100;
 
     const saleNumber = await generateSaleNumber(db, ro.location_id);
-    const invoice = await nextInvoiceNumber(db, ro.location_id, 'invoice');
     // The recurring order next_run_date is the pickup/delivery date
     const scheduledDate = ro.next_run_date;
 
@@ -242,15 +240,15 @@ async function createSaleForRecurring(roId, tomorrowStr, today) {
         subtotal, tax_total, discount_amount, delivery_charges, delivery_address,
         scheduled_date, scheduled_time, grand_total, payment_status, order_type, status,
         special_instructions, customer_notes, sender_message, sender_name, sender_phone, created_by, source, created_at,
-        bill_version, round_off, taxable_total, cgst_total, sgst_total, invoice_number, invoice_fy)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 'pending', ?, 'pending', ?, ?, ?, ?, ?, ?, 'recurring', ?, 2, ?, ?, ?, ?, ?, ?)
+        bill_version, round_off, taxable_total, cgst_total, sgst_total)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 'pending', ?, 'pending', ?, ?, ?, ?, ?, ?, 'recurring', ?, 2, ?, ?, ?, ?)
     `).run(
       saleNumber, ro.location_id, customer.id, customer.name, customer.phone,
       itemsTaxableP / 100, itemsTaxP / 100, ro.delivery_address || null,
       scheduledDate, ro.scheduled_time || null, grandTotal, ro.order_type,
       ro.notes || '', '', ro.sender_message || '', ro.sender_name || '', ro.sender_phone || '',
       ro.created_by, nowLocal(),
-      bill.roundOffP / 100, bill.taxableP / 100, bill.cgstP / 100, bill.sgstP / 100, invoice.number, invoice.fy
+      bill.roundOffP / 100, bill.taxableP / 100, bill.cgstP / 100, bill.sgstP / 100
     );
     const saleId = saleResult.lastInsertRowid;
 

@@ -30,6 +30,7 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
+const { billDayFor } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
 try {
@@ -340,6 +341,7 @@ router.get('/', authenticate, async (req, res, next) => {
       normalized.display_stage = computeOrderStage(normalized, req.user.role, stageFlags);
       if (req.user.role !== 'owner') delete normalized.vendor_name;
       normalized.tracking_url = buildTrackingUrl(normalized.id);
+      normalized.has_bill = !!normalized.invoice_number;
       return normalized;
     });
 
@@ -1878,6 +1880,11 @@ router.get('/:id', authenticate, async (req, res, next) => {
 
     sale.tracking_url = buildTrackingUrl(sale.id);
 
+    // Bills on request: has_bill, billed_at and bill_date say whether a bill
+    // number was made; bill_day is the day the sale was fully paid
+    sale.has_bill = !!sale.invoice_number;
+    sale.bill_day = await billDayFor(db, sale.id);
+
     // Slip QR (spec 2026-10-28 §3.4): every role that can print the shop copy
     // gets it, riders included. Customers get neither field.
     if (req.user.role !== 'customer') {
@@ -2393,9 +2400,24 @@ router.post(
           needsProduction = true;
         }
 
-        // Invoice number: taken last, inside this transaction, so a refused
-        // or failed sale never uses one up
-        const invoice = await nextInvoiceNumber(db, location_id, 'invoice');
+        // Bill number (bills on request, 2026-11-29): no sale is numbered
+        // automatically. Only a sale made with a buyer GSTIN at a shop that
+        // has its own GSTIN is billed here, taken last inside this
+        // transaction so a refused or failed sale never uses one up. The
+        // buyer GSTIN is still saved when no number is taken.
+        let invoice = { number: null, fy: null };
+        let billedAt = null;
+        let billedBy = null;
+        let billDate = null;
+        if (buyerGstin) {
+          const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(location_id);
+          if (shop && String(shop.gst_number || '').trim()) {
+            invoice = await nextInvoiceNumber(db, location_id, 'invoice', localToday(), { series: 'bill' });
+            billedAt = nowLocal();
+            billedBy = req.user.id;
+            billDate = localToday();
+          }
+        }
 
         // Insert sale
         const saleResult = await db.prepare(`
@@ -2408,8 +2430,9 @@ router.post(
             sender_name, sender_phone, receiver_name, receiver_phone, sender_message,
             created_by, created_at, is_credit_sale, vendor_name, entry_mode, sold_by, client_ref,
             bill_version, round_off, delivery_tax, delivery_tax_rate, taxable_total, cgst_total, sgst_total,
-            invoice_number, invoice_fy, buyer_gstin, buyer_legal_name, channel_detail)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            invoice_number, invoice_fy, buyer_gstin, buyer_legal_name, channel_detail,
+            billed_at, billed_by, bill_date)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           saleNumber, location_id, customer_id || null, saleCustomerName || null, saleCustomerPhone || null,
           subtotal, taxTotal, discountAmount, discount_type || null, discountPercentage, discountApprovedBy,
@@ -2425,7 +2448,8 @@ router.post(
           2, bill.roundOffP / 100, bill.delivery.taxP / 100, bill.delivery.amountP > 0 ? bill.delivery.taxRate : null,
           bill.taxableP / 100, bill.cgstP / 100, bill.sgstP / 100,
           invoice.number, invoice.fy, buyerGstin, buyerGstin ? (String(req.body.buyer_legal_name || '').trim().slice(0, 150) || null) : null,
-          channel === 'other_app' ? (String(channel_detail || '').trim().slice(0, 60) || null) : null
+          channel === 'other_app' ? (String(channel_detail || '').trim().slice(0, 60) || null) : null,
+          billedAt, billedBy, billDate
         );
         const saleId = saleResult.lastInsertRowid;
 
@@ -3644,9 +3668,10 @@ router.post(
         const register = refund_method === 'cash' ? await lockOpenRegister(db, sale.location_id) : null;
         if (refund_method === 'cash' && !register) throw registerClosedError();
 
-        // A GST bill refund gets a credit note number (own series, taken in
-        // this transaction so a failed refund never uses one up)
-        const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note') : null;
+        // A refund on a sale that has a bill gets a credit note number (new
+        // bill series, old bills too; taken in this transaction so a failed
+        // refund never uses one up). An unbilled sale gets none.
+        const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
           `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)
            VALUES (?, ?, ?, 'processed', ?, ?, ?, ?)`
