@@ -25,6 +25,15 @@ function formatWhen(value) {
   return `${esc(date)} ${esc(time)}`;
 }
 
+// 'YYYY-MM-DD' -> '29 Nov 2026' (no time zone shift: it is a plain date)
+function plainDate(ymd) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || ''));
+  if (!m) return '';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+const forSaleOn = (v) => (v.for_sale_on ? `For sale on ${plainDate(v.for_sale_on)}` : '');
+
 const row = (left, right, cls = '') => `<div class="row ${cls}"><span>${left}</span><span>${right}</span></div>`;
 
 function lineBlock(l, isTax) {
@@ -51,6 +60,7 @@ export function buildInvoiceHtml(v) {
     `<div class="title">${esc(v.title)}${v.cancelled ? ' (CANCELLED)' : ''}</div>`,
     v.invoice_number ? row('Bill No', esc(v.invoice_number)) : '',
     row('Date', formatWhen(v.date)),
+    forSaleOn(v) ? `<div>${esc(forSaleOn(v))}</div>` : '',
     v.order_number ? row('Order', esc(v.order_number)) : '',
     v.place_of_supply ? row('Place of supply', esc(v.place_of_supply)) : '',
     v.bill_to ? `<div>Bill to: ${esc(v.bill_to.name)}${v.bill_to.phone ? `&nbsp;&nbsp;${esc(v.bill_to.phone)}` : ''}</div>` : '',
@@ -144,6 +154,7 @@ export function buildInvoiceA4Html(v) {
   const meta = `<table class="meta">${[
     kv('Bill No', esc(v.invoice_number)),
     kv('Date', formatWhen(v.date)),
+    kv('For sale on', esc(plainDate(v.for_sale_on))),
     kv('Order', esc(v.order_number)),
     kv('Place of supply', esc(v.place_of_supply)),
   ].join('')}</table>`;

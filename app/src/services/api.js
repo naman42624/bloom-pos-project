@@ -583,6 +583,11 @@ class ApiService {
     return this.request(`/sales/${id}/invoice`);
   }
 
+  // Gives a sale its bill number. body: { buyer_name, buyer_legal_name, buyer_gstin, buyer_address }
+  generateBill(saleId, body = {}) {
+    return this.request(`/sales/${saleId}/bill`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
   getCreditNote(id) {
     return this.request(`/sales/${id}/credit-note`);
   }
