@@ -1062,10 +1062,360 @@ check('a hand-bill sale appears in that day\'s sales report', async () => {
     `report ${JSON.stringify(totals)} want ${JSON.stringify(want)}`);
 });
 
+// ─── Task 4 carry-overs ──────────────────────────────────────────────
+
+const MSG_CHANGED = 'This spare bill changed. Refresh the list.';
+const MSG_TOPUP_CHANGED = "The amount booked at close for this paper bill was changed, so it can't be changed here.";
+
+check('a hand bill with an unknown money place: Edit and Not used say refresh, nothing changes', async () => {
+  assert(t4.hbOwner, 'needs the owner hand bill above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [p] = await payRows(t4.hbOwner);
+  try {
+    for (const ref of ['paper:bogus', 'paper:topup:x', 'UPI-123']) {
+      await db.prepare('UPDATE payments SET reference_number = ? WHERE id = ?').run(ref, p.id);
+      const e = await handBill(owner.token, t4.sp[0], { customer_name: 'X', items: HB_LINES, method: 'cash', money_place: 'owner' }, 'PUT');
+      assert(e.status === 409 && e.body.message === MSG_CHANGED, `${ref} edit ${e.status} ${JSON.stringify(e.body)}`);
+      const n = await api('POST', `/bill-spares/${t4.sp[0]}/not-used`, owner.token, {});
+      assert(n.status === 409 && n.body.message === MSG_CHANGED, `${ref} not used ${n.status} ${JSON.stringify(n.body)}`);
+      assert((await saleRow(t4.hbOwner)).status === 'completed' && (await spareRow(t4.sp[0])).status === 'used', `${ref}: something changed`);
+    }
+  } finally {
+    await db.prepare('UPDATE payments SET reference_number = ? WHERE id = ?').run(p.reference_number, p.id);
+  }
+});
+
+check('top-ups list leaves out a top-up a paper bill could not come from', async () => {
+  assert(t4.top, 'needs the set-up above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [p] = await payRows(t4.top);
+  const listed = async () => {
+    const r = await api('GET', `/bill-spares/${t4.sp[3]}/topups`, owner.token);
+    assert(r.status === 200 && Array.isArray(r.body.data), `topups ${r.status} ${JSON.stringify(r.body)}`);
+    return r.body.data.map((x) => Number(x.sale_id));
+  };
+  assert((await listed()).includes(t4.top), 'top-up not listed to start with');
+  const tweaks = [
+    ['old bill version', 'UPDATE sales SET bill_version = 1 WHERE id = ?', 'UPDATE sales SET bill_version = 2 WHERE id = ?', t4.top],
+    ['payment outside the register', 'UPDATE payments SET outside_register = 1 WHERE id = ?', 'UPDATE payments SET outside_register = 0 WHERE id = ?', p.id],
+    ['payment held by a helper', 'UPDATE payments SET held_by = 7777 WHERE id = ?', 'UPDATE payments SET held_by = NULL WHERE id = ?', p.id],
+    ['invoice number only', "UPDATE sales SET invoice_number = 'T5-NOPE' WHERE id = ?", 'UPDATE sales SET invoice_number = NULL WHERE id = ?', t4.top],
+  ];
+  for (const [label, on, off, id] of tweaks) {
+    await db.prepare(on).run(id);
+    try {
+      assert(!(await listed()).includes(t4.top), `${label}: still listed`);
+    } finally {
+      await db.prepare(off).run(id);
+    }
+  }
+  assert((await listed()).includes(t4.top), 'top-up not listed again');
+});
+
+check('a paper bill whose top-up was billed or undone since: Edit and Not used give the exact copy', async () => {
+  assert(t4.top && t4.sp[5], 'needs the set-up above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await handBill(owner.token, t4.sp[5], {
+    customer_name: 'Top-up Hand Bill 2', items: [{ product_name: 'Hand bill test stem', quantity: 1, price: 100, tax_rate: 0 }],
+    method: 'cash', money_place: 'topup', topup_sale_id: t4.top,
+  });
+  assert(r.status === 200 && r.body.data && r.body.data.sale_id, `hand bill ${r.status} ${JSON.stringify(r.body)}`);
+  const hbId = r.body.data.sale_id;
+  const tweaks = [
+    ['billed', 'UPDATE sales SET billed_at = CURRENT_TIMESTAMP WHERE id = ?', 'UPDATE sales SET billed_at = NULL WHERE id = ?'],
+    ['undone', "UPDATE sales SET status = 'cancelled' WHERE id = ?", "UPDATE sales SET status = 'completed' WHERE id = ?"],
+  ];
+  for (const [label, on, off] of tweaks) {
+    await db.prepare(on).run(t4.top);
+    try {
+      const e = await handBill(owner.token, t4.sp[5], { customer_name: 'X', items: HB_LINES, method: 'upi', money_place: 'owner' }, 'PUT');
+      assert(e.status === 409 && e.body.message === MSG_TOPUP_CHANGED, `${label} edit ${e.status} ${JSON.stringify(e.body)}`);
+      const n = await api('POST', `/bill-spares/${t4.sp[5]}/not-used`, owner.token, {});
+      assert(n.status === 409 && n.body.message === MSG_TOPUP_CHANGED, `${label} not used ${n.status} ${JSON.stringify(n.body)}`);
+      assert((await saleRow(hbId)).status === 'completed' && (await spareRow(t4.sp[5])).status === 'used', `${label}: something changed`);
+    } finally {
+      await db.prepare(off).run(t4.top);
+    }
+  }
+  const back = await api('POST', `/bill-spares/${t4.sp[5]}/not-used`, owner.token, {});
+  assert(back.status === 200, `not used ${back.status} ${JSON.stringify(back.body)}`);
+  assert(Number((await saleRow(t4.top)).grand_total) === 500, 'top-up not given its amount back');
+  await assertReconciles('carry-over (c)');
+});
+
+// ─── Task 5: lock a month, reminders ─────────────────────────────────
+
+process.env.DISABLE_PUSH = '1'; // reminders run in this process
+const monthLong = (m) => new Date(`${m}-15T12:00:00Z`).toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Spare bills to change it.`;
+const msgOpenSpares = (n, m) => `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`;
+const t5 = { d: null, e: null, m: null, sLink: null, sE: null, spD: [], spE: [], hb: null, lockIds: [], notifIds: [], claimIds: [], refundSales: [] };
+
+async function openSpareIds(month, locationId) {
+  const db = await getDb();
+  const { from, before } = require('../utils/bill-locks').monthRange(month);
+  const rows = locationId == null
+    ? await db.prepare("SELECT id FROM bill_spares WHERE status = 'open' AND for_date >= ? AND for_date < ? ORDER BY id").all(from, before)
+    : await db.prepare("SELECT id FROM bill_spares WHERE status = 'open' AND for_date >= ? AND for_date < ? AND location_id = ? ORDER BY id").all(from, before, locationId);
+  return rows.map((r) => Number(r.id));
+}
+function assertAllMine(ids, label) {
+  const mine = new Set(created.spareIds.map(Number));
+  const other = ids.filter((id) => !mine.has(id));
+  assert(!other.length, `${label}: open spares not made by this run ${other} (would be closed by a lock)`);
+}
+async function lockMonth(token, body) {
+  const r = await api('POST', '/bill-spares/locks', token, body);
+  if (r.status === 200 && r.body.data && r.body.data.id && !t5.lockIds.includes(r.body.data.id)) t5.lockIds.push(r.body.data.id);
+  return r;
+}
+
+check('lock asks first when empty spares exist (OPEN_SPARES, count)', async () => {
+  const owner = await loginOwner();
+  const cur = todayStr().slice(0, 7);
+  let pair = null;
+  for (let i = 0; i < 40 && !pair; i++) {
+    const [a, b] = await takeFreeDays(2, { consecutive: true });
+    if (a.slice(0, 7) === b.slice(0, 7) && a.slice(0, 7) !== cur) pair = [a, b];
+  }
+  assert(pair, 'no two free days in one past month');
+  [t5.d, t5.e] = pair;
+  t5.m = t5.d.slice(0, 7);
+  await setSetting('bill_spares_from', t5.d);
+  await setSetting('bill_spares_per_day', '3');
+  t5.sLink = await saleOn(owner.token, t5.d);
+  const r = await reserve({ locationId: LOC, today: addDays(t5.d, 1) });
+  await setSetting('bill_spares_from', todayStr());
+  assert(r.made === 3, `made ${r.made}`);
+  t5.spD = r.rows.map((x) => x.id);
+  const l = await api('POST', `/bill-spares/${t5.spD[0]}/link`, owner.token, { sale_id: t5.sLink });
+  assert(l.status === 200, `link ${l.status} ${JSON.stringify(l.body)}`);
+  const hb = await handBill(owner.token, t5.spD[1], { customer_name: 'Locked month buyer', items: HB_LINES, method: 'upi', money_place: 'owner' });
+  assert(hb.status === 200, `hand bill ${hb.status} ${JSON.stringify(hb.body)}`);
+  t5.hb = hb.body.data.sale_id;
+
+  const open = await openSpareIds(t5.m, LOC);
+  assert(open.includes(t5.spD[2]), `open ${open}`);
+  assertAllMine(open, 'shop');
+  const db = await getDb();
+  const locksBefore = Number((await db.prepare('SELECT COUNT(*) AS n FROM bill_locks').get()).n);
+  const ask = await lockMonth(owner.token, { location_id: LOC, month: t5.m });
+  assert(ask.status === 409 && ask.body.code === 'OPEN_SPARES' && Number(ask.body.count) === open.length && ask.body.message === msgOpenSpares(open.length, t5.m),
+    `ask ${ask.status} ${JSON.stringify(ask.body)} want ${msgOpenSpares(open.length, t5.m)}`);
+  const all = await openSpareIds(t5.m, null);
+  const askAll = await lockMonth(owner.token, { location_id: null, month: t5.m });
+  assert(askAll.status === 409 && askAll.body.code === 'OPEN_SPARES' && Number(askAll.body.count) === all.length, `all shops ${askAll.status} ${JSON.stringify(askAll.body)} want ${all.length}`);
+  assert(Number((await db.prepare('SELECT COUNT(*) AS n FROM bill_locks').get()).n) === locksBefore, 'a lock was saved without confirm');
+  assert((await spareRow(t5.spD[2])).status === 'open', 'spare changed without confirm');
+  const bad = await lockMonth(owner.token, { location_id: LOC, month: '2026-13' });
+  assert(bad.status === 400, `bad month ${bad.status}`);
+  const mgr = await api('POST', '/bill-spares/locks', mint(MANAGER_ID), { location_id: LOC, month: t5.m, confirm: true });
+  assert(mgr.status === 403, `manager ${mgr.status}`);
+});
+
+check('lock with confirm marks them Not used', async () => {
+  assert(t5.m, 'needs the set-up above');
+  const owner = await loginOwner();
+  const open = await openSpareIds(t5.m, LOC);
+  assertAllMine(open, 'shop');
+  const r = await lockMonth(owner.token, { location_id: LOC, month: t5.m, confirm: true });
+  assert(r.status === 200 && r.body.success === true && r.body.data && r.body.data.id && r.body.data.month === t5.m && Number(r.body.data.location_id) === LOC,
+    `lock ${r.status} ${JSON.stringify(r.body)}`);
+  for (const id of open) {
+    const sp = await spareRow(id);
+    assert(sp.status === 'not_used' && sp.note === 'Month locked', `spare ${JSON.stringify(sp)}`);
+  }
+  assert((await spareRow(t5.spD[0])).status === 'used' && (await spareRow(t5.spD[1])).status === 'used', 'a used spare changed');
+  assert((await auditRows('bill_lock', r.body.data.id, 'bill_month_locked')).length === 1, 'no bill_month_locked audit');
+  const list = await api('GET', '/bill-spares/locks', owner.token);
+  const row = list.status === 200 && Array.isArray(list.body.data) && list.body.data.find((x) => x.id === r.body.data.id);
+  assert(row && row.month === t5.m && Number(row.location_id) === LOC && row.locked_by_name === 'E2E Owner' && row.locked_at, `list ${list.status} ${JSON.stringify(list.body)}`);
+  const again = await lockMonth(owner.token, { location_id: LOC, month: t5.m, confirm: true });
+  assert(again.status === 200 && again.body.data.id === r.body.data.id && again.body.data.already === true, `repeat ${again.status} ${JSON.stringify(again.body)}`);
+});
+
+check('a locked month refuses link, hand bill, buyer edit and Generate bill with the exact copy', async () => {
+  assert(t5.lockIds.length, 'needs the lock above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  // A later day of the locked month gets its spares after the lock
+  t5.sE = await saleOn(owner.token, t5.e);
+  await setSetting('bill_spares_from', t5.e);
+  const r = await reserve({ locationId: LOC, today: addDays(t5.e, 1) });
+  await setSetting('bill_spares_from', todayStr());
+  assert(r.made === 3, `made ${r.made}`);
+  t5.spE = r.rows.map((x) => x.id);
+  const want = msgLocked(t5.m);
+  const no = (x, label) => assert(x.status === 409 && x.body.message === want, `${label}: ${x.status} ${JSON.stringify(x.body)} want ${want}`);
+  const audits0 = Number((await db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE entity_type IN ('sale', 'bill_spare') AND entity_id = ANY(?::int[])").get(`{${[t5.sLink, t5.sE, t5.hb, ...t5.spD, ...t5.spE].join(',')}}`)).n);
+
+  no(await api('POST', `/bill-spares/${t5.spE[0]}/link`, owner.token, { sale_id: t5.sE }), 'link');
+  no(await api('POST', `/bill-spares/${t5.spD[0]}/unlink`, owner.token, {}), 'unlink');
+  no(await api('POST', `/bill-spares/${t5.spE[0]}/not-used`, owner.token, {}), 'not used (open)');
+  no(await api('POST', `/bill-spares/${t5.spD[1]}/not-used`, owner.token, {}), 'not used (paper bill)');
+  no(await handBill(owner.token, t5.spE[1], { customer_name: 'Locked', items: HB_LINES, method: 'cash', money_place: 'owner' }), 'hand bill create');
+  no(await handBill(owner.token, t5.spD[1], { customer_name: 'Locked edit', items: HB_LINES, method: 'upi', money_place: 'owner' }, 'PUT'), 'hand bill edit');
+  no(await api('PUT', `/bill-spares/sales/${t5.sLink}/buyer`, owner.token, { buyer_legal_name: 'Locked Ltd' }), 'buyer edit');
+  no(await api('POST', `/sales/${t5.sE}/bill`, owner.token, {}), 'Generate bill');
+
+  for (const id of t5.spE) assert((await spareRow(id)).status === 'open', `spare ${id} changed`);
+  assert((await spareRow(t5.spD[0])).status === 'used' && (await spareRow(t5.spD[1])).status === 'used', 'used spares changed');
+  assert(!(await saleBill(t5.sE)).invoice_number, 'sale E got a number');
+  assert((await saleBill(t5.sLink)).buyer_legal_name !== 'Locked Ltd', 'buyer changed');
+  assert((await saleRow(t5.hb)).customer_name === 'Locked month buyer' && (await saleRow(t5.hb)).status === 'completed', 'paper bill changed');
+  const audits1 = Number((await db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE entity_type IN ('sale', 'bill_spare') AND entity_id = ANY(?::int[])").get(`{${[t5.sLink, t5.sE, t5.hb, ...t5.spD, ...t5.spE].join(',')}}`)).n);
+  assert(audits1 === audits0, `audit rows ${audits0} -> ${audits1}`);
+});
+
+check('unlock lets them through again', async () => {
+  assert(t5.lockIds.length && t5.spE.length, 'needs the lock above');
+  const owner = await loginOwner();
+  const lockId = t5.lockIds[0];
+  const del = await api('DELETE', `/bill-spares/locks/${lockId}`, owner.token);
+  assert(del.status === 200 && del.body.success === true, `unlock ${del.status} ${JSON.stringify(del.body)}`);
+  assert((await auditRows('bill_lock', lockId, 'bill_month_unlocked')).length === 1, 'no bill_month_unlocked audit');
+  const list = await api('GET', '/bill-spares/locks', owner.token);
+  assert(list.status === 200 && !list.body.data.some((x) => x.id === lockId), `still listed ${JSON.stringify(list.body)}`);
+  const gone = await api('DELETE', `/bill-spares/locks/${lockId}`, owner.token);
+  assert(gone.status === 404, `second unlock ${gone.status}`);
+
+  const b = await api('POST', `/sales/${t5.sE}/bill`, owner.token, {});
+  assert(b.status === 200 && b.body.data.from_spare === true && b.body.data.bill_date === t5.e, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const be = await api('PUT', `/bill-spares/sales/${t5.sLink}/buyer`, owner.token, { buyer_legal_name: 'Unlocked Ltd' });
+  assert(be.status === 200, `buyer ${be.status} ${JSON.stringify(be.body)}`);
+  const ul = await api('POST', `/bill-spares/${t5.spD[0]}/unlink`, owner.token, {});
+  assert(ul.status === 200, `unlink ${ul.status} ${JSON.stringify(ul.body)}`);
+  const hb = await handBill(owner.token, t5.spE[1], { customer_name: 'Unlocked', items: HB_LINES, method: 'cash', money_place: 'owner' });
+  assert(hb.status === 200, `hand bill ${hb.status} ${JSON.stringify(hb.body)}`);
+  const ed = await handBill(owner.token, t5.spD[1], { customer_name: 'Unlocked edit', items: HB_LINES, method: 'upi', money_place: 'owner' }, 'PUT');
+  assert(ed.status === 200, `hand bill edit ${ed.status} ${JSON.stringify(ed.body)}`);
+
+  // A lock on all shops covers this shop too
+  const open = await openSpareIds(t5.m, null);
+  assertAllMine(open, 'all shops');
+  const all = await lockMonth(owner.token, { location_id: null, month: t5.m, confirm: true });
+  assert(all.status === 200 && all.body.data.location_id === null, `all-shops lock ${all.status} ${JSON.stringify(all.body)}`);
+  for (const id of open) assert((await spareRow(id)).status === 'not_used', `spare ${id} still open`);
+  const l = await api('POST', `/bill-spares/${t5.spD[0]}/link`, owner.token, { sale_id: t5.sLink });
+  assert(l.status === 409 && l.body.message === msgLocked(t5.m), `link under all-shops lock ${l.status} ${JSON.stringify(l.body)}`);
+  const del2 = await api('DELETE', `/bill-spares/locks/${all.body.data.id}`, owner.token);
+  assert(del2.status === 200, `unlock all ${del2.status}`);
+});
+
+check('a lock on this month refuses Generate bill and a credit note today, not a refund without a bill', async () => {
+  const owner = await loginOwner();
+  const cur = todayStr().slice(0, 7);
+  const sToday = await newSale(owner.token, {});
+  const sBilled = await newSale(owner.token, {});
+  const sPlain = await newSale(owner.token, {});
+  t5.refundSales.push(sBilled, sPlain);
+  const b0 = await api('POST', `/sales/${sBilled}/bill`, owner.token, {});
+  assert(b0.status === 200, `bill ${b0.status} ${JSON.stringify(b0.body)}`);
+  const open = await openSpareIds(cur, LOC);
+  assertAllMine(open, 'this month');
+  const lk = await lockMonth(owner.token, { location_id: LOC, month: cur, confirm: true });
+  assert(lk.status === 200, `lock ${lk.status} ${JSON.stringify(lk.body)}`);
+  const db = await getDb();
+  try {
+    const want = msgLocked(cur);
+    const b = await api('POST', `/sales/${sToday}/bill`, owner.token, {});
+    assert(b.status === 409 && b.body.message === want, `bill today ${b.status} ${JSON.stringify(b.body)}`);
+    assert(!(await saleBill(sToday)).invoice_number, 'got a number');
+    const rf = await api('POST', `/sales/${sBilled}/refund`, owner.token, { amount: 10, reason: 'spare bills test', refund_method: 'upi' });
+    assert(rf.status === 409 && rf.body.message === want, `credit note ${rf.status} ${JSON.stringify(rf.body)}`);
+    assert(!(await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(sBilled)), 'refund row saved');
+    const plain = await api('POST', `/sales/${sPlain}/refund`, owner.token, { amount: 10, reason: 'spare bills test', refund_method: 'upi' });
+    assert(plain.status === 201 && !plain.body.data.credit_note_number, `refund without a bill ${plain.status} ${JSON.stringify(plain.body)}`);
+  } finally {
+    await api('DELETE', `/bill-spares/locks/${lk.body.data.id}`, owner.token);
+  }
+  const b = await api('POST', `/sales/${sToday}/bill`, owner.token, {});
+  assert(b.status === 200, `bill after unlock ${b.status} ${JSON.stringify(b.body)}`);
+  const rf = await api('POST', `/sales/${sBilled}/refund`, owner.token, { amount: 10, reason: 'spare bills test', refund_method: 'upi' });
+  assert(rf.status === 201 && rf.body.data.credit_note_number, `credit note after unlock ${rf.status} ${JSON.stringify(rf.body)}`);
+});
+
+check('reminder sent once a day to owners only, with the exact body', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  // An open spare from an earlier day, whatever else this run left
+  const [f] = await takeFreeDays(1);
+  await setSetting('bill_spares_from', f);
+  await saleOn(owner.token, f);
+  const r = await reserve({ locationId: LOC, today: addDays(f, 1) });
+  await setSetting('bill_spares_from', todayStr());
+  assert(r.made === 3, `made ${r.made}`);
+  let today = todayStr();
+  if (await db.prepare("SELECT 1 AS ok FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").get(today)) today = addDays(today, 3650);
+  const stat = await db.prepare("SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest FROM bill_spares WHERE status = 'open' AND for_date < ?").get(today);
+  const n = Number(stat.n);
+  const body = n === 1
+    ? `1 spare bill is still empty, from ${dayMon(stat.oldest)}. Fill it or mark it Not used.`
+    : `${n} spare bills are still empty, the oldest from ${dayMon(stat.oldest)}. Fill them or mark them Not used.`;
+  const owners = (await db.prepare("SELECT id FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id").all()).map((x) => Number(x.id));
+  const maxN = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM notifications').get()).m);
+  const maxA = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM audit_logs').get()).m);
+  try {
+    const sent = await bs().runSpareReminders(db, today);
+    const rows = await db.prepare("SELECT id, user_id, title, body, type, data FROM notifications WHERE id > ? AND type = 'bill_spares' ORDER BY user_id").all(maxN);
+    t5.notifIds.push(...rows.map((x) => x.id));
+    const claims = await db.prepare("SELECT id FROM audit_logs WHERE id > ? AND entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").all(maxA, today);
+    t5.claimIds.push(...claims.map((x) => x.id));
+    assert(sent === 1, `sent ${sent}`);
+    assert(JSON.stringify(rows.map((x) => Number(x.user_id))) === JSON.stringify(owners), `to ${rows.map((x) => x.user_id)} want owners ${owners}`);
+    for (const x of rows) {
+      assert(x.title === 'Spare bills still empty' && x.body === body, `copy ${JSON.stringify(x)} want ${body}`);
+      assert(JSON.stringify(JSON.parse(x.data)) === JSON.stringify({ screen: 'SpareBills' }), `data ${x.data}`);
+    }
+    assert(claims.length === 1, `claims ${claims.length}`);
+    const again = await bs().runSpareReminders(db, today);
+    const rows2 = await db.prepare("SELECT id FROM notifications WHERE id > ? AND type = 'bill_spares'").all(maxN);
+    t5.notifIds.push(...rows2.map((x) => x.id).filter((id) => !t5.notifIds.includes(id)));
+    assert(again === 0 && rows2.length === rows.length, `second run sent ${again}, rows ${rows2.length}`);
+  } finally {
+    for (const id of t5.notifIds) await db.prepare('DELETE FROM notifications WHERE id = ?').run(id);
+    for (const id of t5.claimIds) await db.prepare('DELETE FROM audit_logs WHERE id = ?').run(id);
+  }
+  const t = bs().spareReminderText;
+  assert(typeof t === 'function', 'spareReminderText not exported');
+  assert(t(1, '2026-11-27') === '1 spare bill is still empty, from 27 Nov. Fill it or mark it Not used.', `one: ${t(1, '2026-11-27')}`);
+  assert(t(4, '2026-11-03') === '4 spare bills are still empty, the oldest from 3 Nov. Fill them or mark them Not used.', `four: ${t(4, '2026-11-03')}`);
+});
+
+check('no reminder when no open spare is older than today', async () => {
+  const db = await getDb();
+  const day = '2000-01-01';
+  const maxN = Number((await db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM notifications').get()).m);
+  const sent = await bs().runSpareReminders(db, day);
+  const rows = await db.prepare("SELECT id FROM notifications WHERE id > ? AND type = 'bill_spares'").all(maxN);
+  const claim = await db.prepare("SELECT id FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND action = ?").all(day);
+  for (const x of rows) await db.prepare('DELETE FROM notifications WHERE id = ?').run(x.id);
+  for (const x of claim) await db.prepare('DELETE FROM audit_logs WHERE id = ?').run(x.id);
+  assert(sent === 0 && rows.length === 0 && claim.length === 0, `sent ${sent} rows ${rows.length} claims ${claim.length}`);
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {
   const db = await getDb();
+  for (const id of t5.lockIds) {
+    try {
+      await db.prepare('DELETE FROM bill_locks WHERE id = ?').run(id);
+      await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'bill_lock' AND entity_id = ?").run(id);
+    } catch (e) { console.error(`   (cleanup warning: lock ${id}: ${e.message})`); }
+  }
+  for (const id of t5.notifIds) {
+    try { await db.prepare('DELETE FROM notifications WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: notification ${id}: ${e.message})`); }
+  }
+  for (const id of t5.claimIds) {
+    try { await db.prepare('DELETE FROM audit_logs WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: reminder claim ${id}: ${e.message})`); }
+  }
+  for (const id of t5.refundSales) {
+    try { await db.prepare('DELETE FROM refunds WHERE sale_id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: refund of ${id}: ${e.message})`); }
+  }
   for (const id of t3.refundIds) {
     try { await db.prepare('DELETE FROM refunds WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: refund ${id}: ${e.message})`); }
   }

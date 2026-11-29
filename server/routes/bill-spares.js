@@ -5,15 +5,18 @@
  * back, types a paper bill into one (utils/hand-bill.js), marks one Not
  * used, and corrects the buyer on any bill.
  * Lock order: sale row(s), ascending id, then the spare row.
+ * A locked month (utils/bill-locks.js) refuses every change to a bill dated
+ * in it; each check runs in the route's transaction before any write.
  */
 const express = require('express');
 const { getDb, withMoneyTx } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { todayStr, shopDayRangeUtc } = require('../utils/time');
+const { todayStr, shopDayRangeUtc, nowLocal, parseServerDate } = require('../utils/time');
 const { billDayFromRows, hasProcessedRefund, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 const { GSTIN_RE } = require('../utils/gst-settings');
 const { dayMon, billFromSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE } = require('../utils/bill-spares');
 const hb = require('../utils/hand-bill');
+const bl = require('../utils/bill-locks');
 
 const router = express.Router();
 router.use(authenticate, authorize('owner'));
@@ -30,6 +33,15 @@ const fail = (status, message) => ({ status, body: { success: false, message } }
 function addDays(day, n) {
   const [y, m, d] = day.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+// A refusal thrown from a helper (hand bill, locked month) as its own answer
+function known(res, err) {
+  if (err && (err.handBill || err.monthLocked)) {
+    res.status(err.statusCode).json({ success: false, message: err.message, ...(err.monthLocked ? { code: 'MONTH_LOCKED' } : {}) });
+    return true;
+  }
+  return false;
 }
 
 function spareId(req) {
@@ -90,6 +102,100 @@ router.get('/summary', async (req, res, next) => {
       FROM bill_spares WHERE status = 'open' AND for_date < ?
     `).get(todayStr());
     res.json({ success: true, data: { open_older: Number(r.n) || 0, oldest: r.oldest || null } });
+  } catch (err) { next(err); }
+});
+
+// ─── Locked months ───────────────────────────────────────────────────
+// GET    /api/bill-spares/locks
+// POST   /api/bill-spares/locks { location_id|null, month: 'YYYY-MM', confirm? }
+// DELETE /api/bill-spares/locks/:id
+// location_id null locks the month for every shop. Empty spares in that
+// month (that shop, or every shop) are counted first: without confirm the
+// answer is 409 OPEN_SPARES; with it they are marked Not used, then locked.
+
+function lockOut(r) {
+  return {
+    id: Number(r.id), location_id: r.location_id == null ? null : Number(r.location_id), location_name: r.location_name || null,
+    month: String(r.month).trim(), locked_by_name: r.locked_by_name || null, locked_at: r.locked_at || null,
+  };
+}
+const LOCK_COLS = `k.id, k.location_id, l.name AS location_name, k.month, k.locked_at, u.name AS locked_by_name
+  FROM bill_locks k LEFT JOIN users u ON u.id = k.locked_by LEFT JOIN locations l ON l.id = k.location_id`;
+
+router.get('/locks', async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const rows = await db.prepare(`SELECT ${LOCK_COLS} ORDER BY k.month DESC, k.location_id NULLS FIRST, k.id DESC`).all();
+    res.json({ success: true, data: rows.map(lockOut) });
+  } catch (err) { next(err); }
+});
+
+router.post('/locks', async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const month = String(body.month || '').trim();
+    if (!bl.MONTH_RE.test(month)) return res.status(400).json({ success: false, message: 'Pick a month.' });
+    const raw = body.location_id;
+    const locationId = raw == null || raw === '' ? null : Number(raw);
+    if (locationId !== null && !(Number.isInteger(locationId) && locationId > 0)) return res.status(400).json({ success: false, message: 'Pick a shop.' });
+    const confirm = body.confirm === true;
+
+    const outcome = await withMoneyTx(async (db) => {
+      if (locationId !== null && !(await db.prepare('SELECT id FROM locations WHERE id = ?').get(locationId))) return fail(404, 'Shop not found');
+      const existing = await db.prepare(`SELECT ${LOCK_COLS} WHERE COALESCE(k.location_id, 0) = ? AND k.month = ?`).get(locationId || 0, month);
+      if (existing) return { status: 200, body: { success: true, data: { ...lockOut(existing), closed: 0, already: true } } };
+
+      const { from, before } = bl.monthRange(month);
+      const params = [from, before];
+      let scope = '';
+      if (locationId !== null) { scope = ' AND location_id = ?'; params.push(locationId); }
+      const open = await db.prepare(`
+        SELECT id FROM bill_spares WHERE status = 'open' AND for_date >= ? AND for_date < ?${scope} ORDER BY id FOR UPDATE
+      `).all(...params);
+      const ids = open.map((r) => Number(r.id));
+      if (ids.length && !confirm) {
+        return { status: 409, body: { success: false, code: 'OPEN_SPARES', count: ids.length, message: bl.openSparesMessage(ids.length, month) } };
+      }
+      if (ids.length) {
+        await db.prepare(`UPDATE bill_spares SET status = 'not_used', note = 'Month locked' WHERE status = 'open' AND id IN (${ids.map(() => '?').join(', ')})`).run(...ids);
+      }
+      const ins = await db.prepare(`
+        INSERT INTO bill_locks (location_id, month, locked_by, locked_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING
+      `).run(locationId, month, req.user.id, nowLocal());
+      if (!ins.changes) {
+        // Locked by another tap meanwhile: undo this one and answer with that lock
+        const e = new Error('lock raced'); e.lockRaced = true; throw e;
+      }
+      const lock = await db.prepare(`SELECT ${LOCK_COLS} WHERE k.id = ?`).get(ins.lastInsertRowid);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('bill_lock', ?, ?, 'bill_month_locked', NULL, ?, CURRENT_TIMESTAMP)
+      `).run(lock.id, req.user.id, JSON.stringify({ location_id: locationId, month, spares_marked_not_used: ids }));
+      return { status: 200, body: { success: true, data: { ...lockOut(lock), closed: ids.length, already: false } } };
+    }).catch(async (err) => {
+      if (!(err && err.lockRaced)) throw err;
+      const db = await getDb();
+      const row = await db.prepare(`SELECT ${LOCK_COLS} WHERE COALESCE(k.location_id, 0) = ? AND k.month = ?`).get(locationId || 0, month);
+      return { status: 200, body: { success: true, data: { ...lockOut(row), closed: 0, already: true } } };
+    });
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
+router.delete('/locks/:id(\\d+)', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const outcome = await withMoneyTx(async (db) => {
+      const lock = await db.prepare(`SELECT ${LOCK_COLS} WHERE k.id = ? FOR UPDATE OF k`).get(id);
+      if (!lock) return fail(404, 'This month is not locked. Refresh the list.');
+      await db.prepare('DELETE FROM bill_locks WHERE id = ?').run(id);
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('bill_lock', ?, ?, 'bill_month_unlocked', ?, NULL, CURRENT_TIMESTAMP)
+      `).run(id, req.user.id, JSON.stringify(lockOut(lock)));
+      return { status: 200, body: { success: true, data: { id, unlocked: true } } };
+    });
+    res.status(outcome.status).json(outcome.body);
   } catch (err) { next(err); }
 });
 
@@ -165,6 +271,7 @@ router.post('/:id(\\d+)/link', async (req, res, next) => {
       if (!sale) return fail(404, 'Sale not found');
       const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
       if (!spare) return fail(404, 'Spare bill not found');
+      await bl.assertMonthOpen(db, spare.location_id, spare.for_date);
       if (spare.status !== 'open') return fail(409, SPARE_TAKEN_MESSAGE);
       if (sale.status === 'cancelled') return fail(409, CANCELLED_MESSAGE);
       if (sale.invoice_number) return fail(409, BILLED_MESSAGE);
@@ -185,7 +292,10 @@ router.post('/:id(\\d+)/link', async (req, res, next) => {
       return { status: 200, body: { success: true, data: { ...bill, sale_id: saleId, spare_id: spare.id } } };
     });
     res.status(outcome.status).json(outcome.body);
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (known(res, err)) return;
+    next(err);
+  }
 });
 
 // ─── POST /api/bill-spares/:id/unlink ────────────────────────────────
@@ -203,6 +313,7 @@ router.post('/:id(\\d+)/unlink', async (req, res, next) => {
       const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
       const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(id);
       if (!spare) return fail(404, 'Spare bill not found');
+      await bl.assertMonthOpen(db, spare.location_id, spare.for_date);
       if (!sale || spare.status !== 'used' || Number(spare.sale_id) !== saleId) {
         return fail(409, 'This spare bill changed. Refresh the list.');
       }
@@ -223,7 +334,10 @@ router.post('/:id(\\d+)/unlink', async (req, res, next) => {
       return { status: 200, body: { success: true, data: { spare_id: spare.id, sale_id: saleId } } };
     });
     res.status(outcome.status).json(outcome.body);
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (known(res, err)) return;
+    next(err);
+  }
 });
 
 // ─── POST /api/bill-spares/:id/not-used { note? } ────────────────────
@@ -244,6 +358,7 @@ router.post('/:id(\\d+)/not-used', async (req, res, next) => {
     const outcome = await withMoneyTx(async (db) => {
       const { sales, spare } = await hb.lockSalesThenSpare(db, [saleId, topId], id);
       if (!spare) return fail(404, 'Spare bill not found');
+      await bl.assertMonthOpen(db, spare.location_id, spare.for_date);
       if (spare.status === 'not_used') return { status: 200, body: { success: true, data: { spare_id: spare.id, status: 'not_used', already: true } } };
       if (spare.status === 'open') {
         await db.prepare("UPDATE bill_spares SET status = 'not_used', note = ? WHERE id = ?").run(note || null, spare.id);
@@ -267,7 +382,7 @@ router.post('/:id(\\d+)/not-used', async (req, res, next) => {
     });
     res.status(outcome.status).json(outcome.body);
   } catch (err) {
-    if (err && err.handBill) return res.status(err.statusCode).json({ success: false, message: err.message });
+    if (known(res, err)) return;
     next(err);
   }
 });
@@ -299,6 +414,7 @@ async function handBillRoute(req, res, next, editing) {
     const outcome = await withMoneyTx(async (db) => {
       const { sales, spare } = await hb.lockSalesThenSpare(db, [saleId, oldTop, body.topup_sale_id], id);
       if (!spare) return fail(404, 'Spare bill not found');
+      await bl.assertMonthOpen(db, spare.location_id, spare.for_date);
       let existing = null;
       if (editing) {
         existing = sales.get(Number(spare.sale_id));
@@ -325,7 +441,7 @@ async function handBillRoute(req, res, next, editing) {
     });
     res.status(outcome.status).json(outcome.body);
   } catch (err) {
-    if (err && err.handBill) return res.status(err.statusCode).json({ success: false, message: err.message });
+    if (known(res, err)) return;
     next(err);
   }
 }
@@ -344,9 +460,14 @@ router.put('/sales/:saleId(\\d+)/buyer', async (req, res, next) => {
     if (has('buyer_gstin') && gstin && !GSTIN_RE.test(gstin)) return res.status(400).json({ success: false, message: GSTIN_MESSAGE });
 
     const outcome = await withMoneyTx(async (db) => {
-      const sale = await db.prepare('SELECT id, billed_at, customer_name, buyer_legal_name, buyer_gstin, buyer_address FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      const sale = await db.prepare(`
+        SELECT id, location_id, billed_at, to_char(bill_date, 'YYYY-MM-DD') AS bill_date, customer_name, buyer_legal_name, buyer_gstin, buyer_address
+        FROM sales WHERE id = ? FOR UPDATE
+      `).get(saleId);
       if (!sale) return fail(404, 'Sale not found');
       if (!sale.billed_at) return fail(409, 'This sale has no bill yet. Make the bill first.');
+      // An old bill with no bill_date is dated the shop day it was made
+      await bl.assertMonthOpen(db, sale.location_id, sale.bill_date || todayStr(parseServerDate(sale.billed_at)));
       const before = { customer_name: sale.customer_name, buyer_legal_name: sale.buyer_legal_name, buyer_gstin: sale.buyer_gstin, buyer_address: sale.buyer_address };
       const after = { ...before };
       const name = clean(body.customer_name, 150);
@@ -364,7 +485,10 @@ router.put('/sales/:saleId(\\d+)/buyer', async (req, res, next) => {
       return { status: 200, body: { success: true, data: { sale_id: saleId, ...after } } };
     });
     res.status(outcome.status).json(outcome.body);
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (known(res, err)) return;
+    next(err);
+  }
 });
 
 module.exports = router;

@@ -31,6 +31,7 @@ const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
 const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
+const { assertMonthOpen } = require('../utils/bill-locks');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -1687,6 +1688,12 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
 
       if (sale.invoice_number) {
         // Already billed: fill only the buyer details the sale does not have
+        // (a change to the bill, so not in a locked month)
+        const fills = (gstin && !sale.buyer_gstin) || (legalName && !sale.buyer_legal_name) || (address && !sale.buyer_address);
+        if (fills) {
+          const billDay = sale.bill_date ? String(sale.bill_date).slice(0, 10) : (sale.billed_at ? localToday(parseServerDate(sale.billed_at)) : localToday());
+          await assertMonthOpen(db, sale.location_id, billDay);
+        }
         await db.prepare(`
           UPDATE sales SET
             buyer_gstin = COALESCE(buyer_gstin, ?),
@@ -1715,6 +1722,8 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
         await reserveDueSpares(db, { locationId: sale.location_id });
         const spare = await lockFirstOpenSpare(db, sale.location_id, day);
         if (spare) {
+          // A locked month refuses (and rolls the reservation back with it)
+          await assertMonthOpen(db, sale.location_id, day);
           const bill = await billFromSpare(db, {
             sale, spare, userId: req.user.id,
             buyer: { name: buyerName, legalName, gstin, address },
@@ -1727,6 +1736,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
         }
       }
 
+      await assertMonthOpen(db, sale.location_id, today);
       const invoice = await nextInvoiceNumber(db, sale.location_id, 'invoice', today, { series: 'bill' });
       await db.prepare(`
         UPDATE sales SET
@@ -3787,6 +3797,8 @@ router.post(
         // A refund on a sale that has a bill gets a credit note number (new
         // bill series, old bills too; taken in this transaction so a failed
         // refund never uses one up). An unbilled sale gets none.
+        // Dated today, so not while this month is locked
+        if (sale.invoice_number) await assertMonthOpen(db, sale.location_id, localToday());
         const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
           `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)

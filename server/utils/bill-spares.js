@@ -109,9 +109,48 @@ async function reserveDueSpares(db, { locationId = null, today } = {}) {
   return made;
 }
 
-// Morning reminder about spares still empty (filled in by Task 5).
-async function runSpareReminders(db, today = todayStr()) { // eslint-disable-line no-unused-vars
-  return 0;
+const REMINDER_LOCK_NS = 41011;
+
+// The reminder's text for n empty spares, the oldest from day `oldest`
+function spareReminderText(n, oldest) {
+  return n === 1
+    ? `1 spare bill is still empty, from ${dayMon(oldest)}. Fill it or mark it Not used.`
+    : `${n} spare bills are still empty, the oldest from ${dayMon(oldest)}. Fill them or mark them Not used.`;
+}
+
+// Morning reminder to the active owners when spares of earlier days are still
+// empty, at most once a shop day: the day is claimed in audit_logs under an
+// advisory lock first, so two runs (or a restart) send one. Returns 1 when
+// sent, else 0.
+async function runSpareReminders(db, today = todayStr()) {
+  const day = asDay(today);
+  const stat = await db.prepare(`
+    SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest FROM bill_spares WHERE status = 'open' AND for_date < ?
+  `).get(day);
+  const n = Number(stat && stat.n) || 0;
+  if (!n) return 0;
+  const { withMoneyTx } = require('../config/database-async');
+  const claimed = await withMoneyTx(async (tx) => {
+    await tx.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, 0)) x').get(REMINDER_LOCK_NS);
+    const done = await tx.prepare("SELECT 1 AS x FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").get(day);
+    if (done) return false;
+    await tx.prepare(`
+      INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+      VALUES ('bill_spare_reminder', 0, NULL, ?, NULL, ?, CURRENT_TIMESTAMP)
+    `).run(day, JSON.stringify({ open_older: n, oldest: stat.oldest }));
+    return true;
+  });
+  if (!claimed) return 0;
+  const { createNotification } = require('../routes/notifications');
+  const owners = await db.prepare("SELECT id FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id").all();
+  const ids = owners.map((o) => Number(o.id));
+  if (ids.length) {
+    await createNotification({
+      userIds: ids, title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest),
+      type: 'bill_spares', data: { screen: 'SpareBills' },
+    });
+  }
+  return 1;
 }
 
 const SPARE_TAKEN_MESSAGE = 'This spare bill was already used. Refresh the list.';
@@ -188,5 +227,5 @@ function scheduleBillSpares(getDb) {
 
 module.exports = {
   seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares,
-  dayMon, billFromSpare, lockFirstOpenSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
+  dayMon, billFromSpare, lockFirstOpenSpare, spareReminderText, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
 };

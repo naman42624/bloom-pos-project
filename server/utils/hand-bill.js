@@ -44,6 +44,7 @@ const MSG = {
   time: 'Type the time like 14:30, or leave it blank.',
   line: 'Each item needs a name, a quantity above 0 and a price.',
   changed: 'This spare bill changed. Refresh the list.',
+  oldTopupChanged: "The amount booked at close for this paper bill was changed, so it can't be changed here.",
   shopGstin: 'Add the shop GSTIN in Settings → Bill first',
 };
 
@@ -108,18 +109,37 @@ function parseHandBill(raw) {
   };
 }
 
-// The money place a hand-bill sale's payment records.
+// The money place a hand-bill sale's payment records. Anything else (a
+// payment with no marker, or an unknown 'paper:' one) is refused rather than
+// guessed, so a hand bill is never moved by a wrong reading.
 function placeOf(payment) {
   const ref = String((payment && payment.reference_number) || '');
-  const m = /^paper:topup:(\d+)$/.exec(ref);
+  const m = /^paper:topup:([1-9]\d*)$/.exec(ref);
   if (m) return { money_place: 'topup', topup_sale_id: Number(m[1]) };
   if (ref === 'paper:register') return { money_place: 'register', topup_sale_id: null };
-  return { money_place: 'owner', topup_sale_id: null };
+  if (ref === 'paper:owner') return { money_place: 'owner', topup_sale_id: null };
+  throw refuse(409, MSG.changed);
 }
 
+// The top-up a hand-bill sale's money came from, or null. A sale that is not
+// a hand bill (a spare linked to a normal sale) has none.
 async function oldTopupId(db, saleId) {
+  const sale = await db.prepare('SELECT entry_mode FROM sales WHERE id = ?').get(saleId);
+  if (!sale || sale.entry_mode !== 'spare') return null;
   const p = await db.prepare('SELECT reference_number FROM payments WHERE sale_id = ? ORDER BY id LIMIT 1').get(saleId);
   return placeOf(p).topup_sale_id;
+}
+
+// The top-up an existing hand bill took its amount from, checked. When that
+// top-up was billed, undone or changed since, the hand bill can no longer
+// give the amount back, so Edit and Not used stop with one plain answer.
+async function oldTopupParts(db, top, spare) {
+  try {
+    return await topupParts(db, top, spare);
+  } catch (err) {
+    if (err && err.handBill && err.statusCode === 409) throw refuse(409, MSG.oldTopupChanged);
+    throw err;
+  }
 }
 
 // Locks sale rows (ascending id), then the spare row. Returns { sales, spare }.
@@ -138,7 +158,8 @@ async function lockSalesThenSpare(db, saleIds, spareId) {
 // from, checked. Returns { sale, item, payment, leftP }.
 async function topupParts(db, sale, spare) {
   const { start, end } = shopDayRangeUtc(spare.for_date);
-  const created = String(sale.created_at || '').replace('T', ' ').slice(0, 19);
+  // A pool read gives a Date (UTC); a money-transaction read gives text
+  const created = sale.created_at instanceof Date ? toSqlUtc(sale.created_at) : String(sale.created_at || '').replace('T', ' ').slice(0, 19);
   if (sale.entry_mode !== 'close_topup' || sale.status === 'cancelled' || Number(sale.location_id) !== Number(spare.location_id)
     || !(created >= start && created < end)) {
     throw refuse(409, MSG.topupGone);
@@ -229,7 +250,7 @@ async function writeHandBill(db, { spare, existingSale = null, body, user, locke
     if (old.money_place === 'topup') {
       const top = lockedSales.get(old.topup_sale_id);
       if (!top) throw refuse(409, MSG.changed);
-      const parts = await topupParts(db, top, spare);
+      const parts = await oldTopupParts(db, top, spare);
       await moveTopup(db, parts, oldPay.reduce((t, p) => t + paise(p.amount), 0));
     }
   }
@@ -324,7 +345,7 @@ async function undoHandBill(db, { spare, sale, user, lockedSales = new Map(), no
   if (place.money_place === 'topup') {
     const top = lockedSales.get(place.topup_sale_id);
     if (!top) throw refuse(409, MSG.changed);
-    await moveTopup(db, await topupParts(db, top, spare), paidP);
+    await moveTopup(db, await oldTopupParts(db, top, spare), paidP);
   }
   await db.prepare("UPDATE sales SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(sale.id);
   await reverseSaleEffects(db, sale, { paymentTotal: paidP / 100, userId: user.id });
@@ -332,17 +353,26 @@ async function undoHandBill(db, { spare, sale, user, lockedSales = new Map(), no
   return place;
 }
 
-// Close top-ups of the spare's shop and day that a hand bill can come from.
+// Close top-ups of the spare's shop and day that a hand bill can come from:
+// the same test topupParts makes, so nothing listed is then refused.
 async function listTopups(db, spare) {
   const { start, end } = shopDayRangeUtc(spare.for_date);
   const rows = await db.prepare(`
-    SELECT s.id, s.grand_total FROM sales s
+    SELECT s.* FROM sales s
     WHERE s.location_id = ? AND s.entry_mode = 'close_topup' AND s.status <> 'cancelled' AND s.billed_at IS NULL
-      AND s.grand_total > 0 AND s.created_at >= ? AND s.created_at < ?
-      AND (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) = 1
+      AND s.invoice_number IS NULL AND s.grand_total > 0 AND s.created_at >= ? AND s.created_at < ?
     ORDER BY s.created_at, s.id
   `).all(spare.location_id, start, end);
-  return rows.map((r) => ({ sale_id: Number(r.id), amount_left: Number(r.grand_total) }));
+  const out = [];
+  for (const sale of rows) {
+    try {
+      const parts = await topupParts(db, sale, spare);
+      out.push({ sale_id: Number(sale.id), amount_left: parts.leftP / 100 });
+    } catch (err) {
+      if (!(err && err.handBill)) throw err;
+    }
+  }
+  return out;
 }
 
 module.exports = {
