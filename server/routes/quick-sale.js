@@ -8,6 +8,7 @@ const { readQuickSaleBill } = require('../utils/gst-settings');
 
 const router = express.Router();
 
+const { isFullyRefunded, BILLED_SALE_MESSAGE } = require('../utils/bill-day');
 const REFUNDED_MESSAGE = 'This sale already has a refund. Use Refund on the sale instead.';
 
 const HELPER_NOT_YOURS_MESSAGE = 'Ask the counter to undo this sale.';
@@ -45,6 +46,7 @@ router.post(
           return { code: 400, message: NOT_QUICK_MESSAGE };
         }
         if (sale.status === 'cancelled') return { code: 400, message: 'Already undone' };
+        if (sale.invoice_number && !(await isFullyRefunded(tx, sale))) return { code: 409, message: BILLED_SALE_MESSAGE };
 
         const refunded = Number((await tx.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE sale_id = ?').get(sale.id)).total);
         if (refunded > 0) return { code: 409, message: req.user.role === 'helper' ? HELPER_NOT_YOURS_MESSAGE : REFUNDED_MESSAGE };

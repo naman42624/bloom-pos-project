@@ -33,4 +33,13 @@ async function billDayFor(db, saleId) {
   return billDayFromRows(sale, payments);
 }
 
-module.exports = { billDayFor, billDayFromRows };
+// True when the processed refunds on a sale add up to at least its grand
+// total (in paise). A refund with no status counts as processed.
+async function isFullyRefunded(db, sale) {
+  const row = await db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed'").get(sale.id);
+  return toPaise(row && row.total) >= toPaise(sale.grand_total);
+}
+
+const BILLED_SALE_MESSAGE = "This sale has a bill, so its items can't change. Refund it instead.";
+
+module.exports = { billDayFor, billDayFromRows, isFullyRefunded, BILLED_SALE_MESSAGE };

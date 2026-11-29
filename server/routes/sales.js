@@ -30,7 +30,7 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
-const { billDayFor } = require('../utils/bill-day');
+const { billDayFor, isFullyRefunded, BILLED_SALE_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
 try {
@@ -1266,6 +1266,15 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     if (!oldSale) return res.status(404).json({ success: false, message: 'Sale not found' });
     if (oldSale.status === 'cancelled') {
       return res.status(400).json({ success: false, message: "This sale was undone or cancelled — it can't be changed." });
+    }
+
+    // A billed sale keeps its items and amounts: only the payment method
+    // and the customer or note text may still change. Refund it instead.
+    if (oldSale.invoice_number) {
+      const BILLED_EDIT_KEYS = ['payments', 'payment_status', 'customer_name', 'customer_phone', 'order_notes', 'customer_notes', 'delivery_address'];
+      if (Object.keys(req.body || {}).some((k) => !BILLED_EDIT_KEYS.includes(k))) {
+        return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
+      }
     }
 
     // 1. Permission Check. Staff edit their own sales. A coworker's quick
@@ -2978,6 +2987,11 @@ router.put(
       const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(req.params.id);
       if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
       if (sale.status === 'cancelled') return res.status(400).json({ success: false, message: 'Sale already cancelled' });
+
+      // A billed sale can only be cancelled once it is fully refunded.
+      if (sale.invoice_number && !(await isFullyRefunded(db, sale))) {
+        return res.status(409).json({ success: false, message: BILLED_SALE_MESSAGE });
+      }
 
       // A paid sale must be refunded, not silently cancelled. The old logic
       // here reversed cash_registers totals for whatever payments existed,

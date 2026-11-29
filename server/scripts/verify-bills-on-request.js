@@ -10,8 +10,9 @@
 const h = require('./lib/verify-harness');
 const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
 const inv = require('../utils/invoice-number');
+const { isFullyRefunded } = require('../utils/bill-day');
 
-const { check, api, loginOwner, assert, getDb, TEST_LOCATION_ID } = h;
+const { check, api, loginOwner, assert, getDb, TEST_LOCATION_ID, openRegister, ensureClosed } = h;
 const LOC = TEST_LOCATION_ID; // 4
 
 // Runs fn inside withMoneyTx and rolls back by throwing a sentinel, so no
@@ -454,6 +455,82 @@ check('unknown sale gives 404', async () => {
   const owner = await loginOwner();
   const b = await postBill(owner.token, 999999999);
   assert(b.status === 404, `${b.status}`);
+});
+
+// ─── Task 4: a billed sale is fixed ──────────────────────────────────
+
+const MSG_BILLED = "This sale has a bill, so its items can't change. Refund it instead.";
+let t4Sale = null;
+
+async function billedSale(owner, body) {
+  const r = await newSale(owner.token, body || {});
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  const b = await postBill(owner.token, id);
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  return id;
+}
+
+check('payment method change still allowed on a billed sale', async () => {
+  const owner = await loginOwner();
+  await ensureClosed(owner.token, LOC);
+  await openRegister(owner.token, LOC, 100);
+  t4Sale = await billedSale(owner);
+  const r = await api('PUT', `/sales/${t4Sale}`, owner.token, { payments: [{ method: 'card', amount: 100 }] });
+  assert(r.status === 200, `${r.status} ${JSON.stringify(r.body)}`);
+});
+
+check('item change refused on a billed sale', async () => {
+  assert(t4Sale, 'needs the billed sale from the check above');
+  const owner = await loginOwner();
+  const items = [{ product_name: 'Other', quantity: 2, unit_price: 50, tax_rate: 0 }];
+  const r = await api('PUT', `/sales/${t4Sale}`, owner.token, { items });
+  assert(r.status === 409 && r.body.message === MSG_BILLED, `${r.status} ${JSON.stringify(r.body)}`);
+  for (const extra of [{ discount_amount: 10 }, { delivery_charges: 20 }, { discount_value: 5 }]) {
+    const x = await api('PUT', `/sales/${t4Sale}`, owner.token, extra);
+    assert(x.status === 409 && x.body.message === MSG_BILLED, `${JSON.stringify(extra)} ${x.status} ${JSON.stringify(x.body)}`);
+  }
+  const ok = await api('PUT', `/sales/${t4Sale}`, owner.token, { customer_notes: 'still fine' });
+  assert(ok.status === 200, `notes ${ok.status} ${JSON.stringify(ok.body)}`);
+});
+
+check('cancel refused on a billed sale', async () => {
+  assert(t4Sale, 'needs the billed sale');
+  const owner = await loginOwner();
+  const r = await api('PUT', `/sales/${t4Sale}/cancel`, owner.token, {});
+  assert(r.status === 409 && r.body.message === MSG_BILLED, `${r.status} ${JSON.stringify(r.body)}`);
+});
+
+check('quick sale undo refused once billed', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, { entry_mode: 'quick', items: [{ product_name: 'Quick', quantity: 1, unit_price: 80, tax_rate: 0 }], payments: [{ method: 'upi', amount: 80 }] });
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  const b = await postBill(owner.token, id);
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const u = await api('POST', `/quick-sale/${id}/undo`, owner.token, {});
+  assert(u.status === 409 && u.body.message === MSG_BILLED, `${u.status} ${JSON.stringify(u.body)}`);
+});
+
+check('cancel allowed after full refund', async () => {
+  const owner = await loginOwner();
+  const id = await billedSale(owner);
+  const ref = await api('POST', `/sales/${id}/refund`, owner.token, { amount: 100, reason: 'verify', refund_method: 'upi' });
+  assert(ref.status === 200 || ref.status === 201, `refund ${ref.status} ${JSON.stringify(ref.body)}`);
+  const r = await api('PUT', `/sales/${id}/cancel`, owner.token, {});
+  assert(r.body.message !== MSG_BILLED, `still refused as billed: ${r.status} ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  assert(await isFullyRefunded(db, await db.prepare('SELECT id, grand_total FROM sales WHERE id = ?').get(id)), 'isFullyRefunded false');
+  assert(!(await isFullyRefunded(db, await db.prepare('SELECT id, grand_total FROM sales WHERE id = ?').get(t4Sale))), 'isFullyRefunded true for unrefunded');
+});
+
+check('unbilled sale edits unchanged', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  assert(r.status === 201, `create ${r.status}`);
+  const items = [{ product_name: 'Other', quantity: 2, unit_price: 50, tax_rate: 0 }];
+  const e = await api('PUT', `/sales/${r.body.data.id}`, owner.token, { items });
+  assert(e.status === 200, `${e.status} ${JSON.stringify(e.body)}`);
 });
 
 // Restore what was there before this run (saved at first use below)
