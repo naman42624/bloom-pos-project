@@ -35,11 +35,12 @@ async function counter(db, key, fy) {
 // ─── Task 1: new series numbering and the bill prefix ────────────────
 
 check('bill series starts at 0001 with the B prefix for shop 4', async () => {
+  await saveOriginals();
   const db = await getDb();
   const { fy } = inv.financialYear();
   const before = await counter(db, 'bill:loc:4', fy);
   const prefix = await inv.billPrefixFor(db, LOC, 'invoice');
-  assert(prefix.startsWith('B4'), `prefix: ${prefix}`);
+  assert(savedLocPrefix ? prefix === savedLocPrefix : prefix.startsWith('B4'), `prefix: ${prefix}`);
   const r = await rolledBack((tx) => inv.nextNumber(tx, LOC, 'invoice', undefined, { series: 'bill' }));
   assert(r.number.startsWith(`${prefix}/`), `number: ${r.number}`);
   assert(r.number.endsWith(`/${String(before + 1).padStart(4, '0')}`), `number: ${r.number}, counter before ${before}`);
@@ -107,9 +108,9 @@ check('PUT /locations/4 saves a free bill_prefix and a blank clears it', async (
     assert(r.status === 200, `status ${r.status}: ${JSON.stringify(r.body)}`);
     const row = await db.prepare('SELECT bill_prefix FROM locations WHERE id = ?').get(LOC);
     assert(row.bill_prefix === 'ZQ4', `stored: ${row.bill_prefix}`);
-    assert(await inv.billPrefixFor(db, LOC, 'invoice') === 'ZQ4', 'billPrefixFor ignores custom prefix');
+    assert(await inv.billPrefixFor(db, LOC, 'invoice') === 'ZQ4', 'billPrefixFor does not use the custom prefix');
   } finally {
-    await db.prepare('UPDATE locations SET bill_prefix = NULL WHERE id = ?').run(LOC);
+    await db.prepare('UPDATE locations SET bill_prefix = ? WHERE id = ?').run(savedLocPrefix == null ? null : savedLocPrefix, LOC);
   }
 });
 
@@ -148,14 +149,24 @@ check('PUT /settings saves a free bill_prefix and blank clears it', async () => 
     const row = await db.prepare("SELECT value FROM settings WHERE key = 'bill_prefix'").get();
     assert(row.value === 'ZQ9', `stored: ${row.value}`);
   } finally {
-    await db.prepare("UPDATE settings SET value = '' WHERE key = 'bill_prefix'").run();
+    await db.prepare("UPDATE settings SET value = ? WHERE key = 'bill_prefix'").run(savedSetting == null ? '' : savedSetting);
   }
 });
 
+// Restore what was there before this run (saved at first use below)
+let savedLocPrefix; let savedSetting; let saved = false;
+async function saveOriginals() {
+  if (saved) return;
+  const db = await getDb();
+  savedLocPrefix = (await db.prepare('SELECT bill_prefix FROM locations WHERE id = ?').get(LOC)).bill_prefix;
+  const row = await db.prepare("SELECT value FROM settings WHERE key = 'bill_prefix'").get();
+  savedSetting = row ? row.value : '';
+  saved = true;
+}
 async function cleanup() {
   const db = await getDb();
-  await db.prepare('UPDATE locations SET bill_prefix = NULL WHERE id = ?').run(LOC);
-  await db.prepare("UPDATE settings SET value = '' WHERE key = 'bill_prefix'").run();
+  await db.prepare('UPDATE locations SET bill_prefix = ? WHERE id = ?').run(savedLocPrefix == null ? null : savedLocPrefix, LOC);
+  await db.prepare("UPDATE settings SET value = ? WHERE key = 'bill_prefix'").run(savedSetting == null ? '' : savedSetting);
 }
 
 h.run({ cleanup });
