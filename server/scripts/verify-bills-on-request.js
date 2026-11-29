@@ -300,6 +300,162 @@ check('recurring order sale has no number (R3)', async () => {
   assert(sales[0].invoice_number === null && sales[0].invoice_fy === null, `numbered: ${JSON.stringify(sales[0])}`);
 });
 
+// ─── Task 3: Generate bill route ─────────────────────────────────────
+
+const jwt = require('jsonwebtoken');
+const mint = (id) => jwt.sign({ id }, process.env.JWT_SECRET);
+const COUNTER_ID = 7778; const FLORIST_ID = 8447;
+const MSG_EARLIER = 'Only the owner can make a bill for an earlier day.';
+const MSG_CANCELLED = "This sale was cancelled, so it can't get a bill.";
+const MSG_GSTIN = "That GSTIN doesn't look right. Check it with the customer, or leave it blank.";
+const MSG_NO_SHOP_GSTIN = 'Add the shop GSTIN in Settings → Bill first';
+const hoursAgoIso = (hrs) => new Date(Date.now() - hrs * 3600 * 1000).toISOString();
+const billCounter = async () => counter(await getDb(), 'bill:loc:4', inv.financialYear().fy);
+const postBill = (token, id, body) => api('POST', `/sales/${id}/bill`, token, body || {});
+
+let t3Sale = null; let t3Number = null; let yesterdaySale = null;
+
+check('counter staff bills a sale from today', async () => {
+  const counterTok = mint(COUNTER_ID);
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, {});
+  assert(r.status === 201, `create ${r.status}`);
+  t3Sale = r.body.data.id;
+  const before = await billCounter();
+  const b = await postBill(counterTok, t3Sale);
+  assert(b.status === 200, `${b.status} ${JSON.stringify(b.body)}`);
+  const prefix = await inv.billPrefixFor(db, LOC, 'invoice');
+  assert(b.body.data.invoice_number.startsWith(`${prefix}/`), `number ${b.body.data.invoice_number}`);
+  assert(String(b.body.data.bill_date).slice(0, 10) === require('../utils/time').todayStr(), `bill_date ${b.body.data.bill_date}`);
+  assert(b.body.data.already === false, 'already');
+  t3Number = b.body.data.invoice_number;
+  assert(await billCounter() === before + 1, 'counter did not go up by 1');
+  const row = await db.prepare('SELECT billed_by, billed_at, invoice_fy FROM sales WHERE id = ?').get(t3Sale);
+  assert(Number(row.billed_by) === COUNTER_ID && row.billed_at && row.invoice_fy, `row ${JSON.stringify(row)}`);
+  const v = (await api('GET', `/sales/${t3Sale}/invoice`, owner.token)).body.data;
+  assert(v.kind !== 'receipt', `kind ${v.kind}`);
+  const aud = await db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE entity_type = 'sale' AND entity_id = ? AND action = 'bill_generated'").get(t3Sale);
+  assert(Number(aud.c) === 1, 'no audit row');
+});
+
+check('second call returns the same number', async () => {
+  assert(t3Sale && t3Number, 'guard: needs the sale from the previous check');
+  const before = await billCounter();
+  const b = await postBill(mint(COUNTER_ID), t3Sale);
+  assert(b.status === 200, `${b.status} ${JSON.stringify(b.body)}`);
+  assert(b.body.data.invoice_number === t3Number && b.body.data.already === true, JSON.stringify(b.body.data));
+  assert(await billCounter() === before, 'counter moved on a repeat call');
+});
+
+check('two calls at once use one number', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const id = r.body.data.id;
+  const before = await billCounter();
+  const [a, b] = await Promise.all([postBill(mint(COUNTER_ID), id), postBill(owner.token, id)]);
+  assert(a.status === 200 && b.status === 200, `${a.status} ${b.status}`);
+  assert(a.body.data.invoice_number === b.body.data.invoice_number, `${a.body.data.invoice_number} vs ${b.body.data.invoice_number}`);
+  assert([a, b].filter((x) => x.body.data.already).length === 1, 'exactly one should be already');
+  assert(await billCounter() === before + 1, 'counter did not go up by exactly 1');
+});
+
+check('counter staff refused on a sale whose bill day is yesterday', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, {});
+  yesterdaySale = r.body.data.id;
+  const y = hoursAgoIso(24);
+  await db.prepare('UPDATE sales SET created_at = ? WHERE id = ?').run(y, yesterdaySale);
+  await db.prepare('UPDATE payments SET created_at = ? WHERE sale_id = ?').run(y, yesterdaySale);
+  const before = await billCounter();
+  const b = await postBill(mint(COUNTER_ID), yesterdaySale);
+  assert(b.status === 403 && b.body.message === MSG_EARLIER, `${b.status} ${JSON.stringify(b.body)}`);
+  assert(await billCounter() === before, 'counter moved');
+});
+
+check('owner bills an earlier-day sale with today as bill date', async () => {
+  assert(yesterdaySale, 'guard: needs the sale from the previous check');
+  const owner = await loginOwner();
+  const b = await postBill(owner.token, yesterdaySale);
+  assert(b.status === 200, `${b.status} ${JSON.stringify(b.body)}`);
+  const { todayStr, parseServerDate } = require('../utils/time');
+  assert(String(b.body.data.bill_date).slice(0, 10) === todayStr(), `bill_date ${b.body.data.bill_date}`);
+  const v = (await api('GET', `/sales/${yesterdaySale}/invoice`, owner.token)).body.data;
+  assert(v.for_sale_on && v.for_sale_on !== todayStr() && String(v.for_sale_on).length > 0, `for_sale_on ${v.for_sale_on}`);
+  assert(v.kind !== 'receipt', 'still a receipt');
+});
+
+check('pre-order paid off today can be billed by counter staff', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, { payments: [{ method: 'upi', amount: 40 }] });
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  const y = hoursAgoIso(24);
+  await db.prepare('UPDATE sales SET created_at = ? WHERE id = ?').run(y, id);
+  await db.prepare('UPDATE payments SET created_at = ? WHERE sale_id = ?').run(y, id);
+  const pay = await api('POST', `/sales/${id}/payments`, owner.token, { method: 'upi', amount: 60 });
+  assert(pay.status === 200 || pay.status === 201, `pay ${pay.status} ${JSON.stringify(pay.body)}`);
+  const b = await postBill(mint(COUNTER_ID), id);
+  assert(b.status === 200, `${b.status} ${JSON.stringify(b.body)}`);
+});
+
+check('cancelled sale refused', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, {});
+  const id = r.body.data.id;
+  await db.prepare("UPDATE sales SET status = 'cancelled' WHERE id = ?").run(id);
+  const before = await billCounter();
+  const b = await postBill(owner.token, id);
+  assert(b.status === 409 && b.body.message === MSG_CANCELLED, `${b.status} ${JSON.stringify(b.body)}`);
+  assert(await billCounter() === before, 'counter moved');
+});
+
+check('bad GSTIN refused and uses no number', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const before = await billCounter();
+  const b = await postBill(owner.token, r.body.data.id, { buyer_gstin: 'NOT-A-GSTIN' });
+  assert(b.status === 400 && b.body.message === MSG_GSTIN, `${b.status} ${JSON.stringify(b.body)}`);
+  assert(await billCounter() === before, 'counter moved');
+  const good = await postBill(owner.token, r.body.data.id, { buyer_gstin: '27aapfu0939f1zv', buyer_legal_name: 'Bills Co', buyer_address: '1 Test Road' });
+  assert(good.status === 200, `${good.status} ${JSON.stringify(good.body)}`);
+  const db = await getDb();
+  const row = await db.prepare('SELECT buyer_gstin, buyer_legal_name, buyer_address FROM sales WHERE id = ?').get(r.body.data.id);
+  assert(row.buyer_gstin === '27AAPFU0939F1ZV' && row.buyer_legal_name === 'Bills Co' && row.buyer_address === '1 Test Road', JSON.stringify(row));
+});
+
+check('shop without GSTIN refused', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const loc = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(LOC);
+  const r = await newSale(owner.token, {});
+  const before = await billCounter();
+  try {
+    await db.prepare("UPDATE locations SET gst_number = '' WHERE id = ?").run(LOC);
+    const b = await postBill(owner.token, r.body.data.id);
+    assert(b.status === 409 && b.body.message === MSG_NO_SHOP_GSTIN, `${b.status} ${JSON.stringify(b.body)}`);
+  } finally {
+    await db.prepare('UPDATE locations SET gst_number = ? WHERE id = ?').run(loc.gst_number, LOC);
+  }
+  assert(await billCounter() === before, 'counter moved');
+});
+
+check('florist refused', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const b = await postBill(mint(FLORIST_ID), r.body.data.id);
+  assert(b.status === 403, `${b.status} ${JSON.stringify(b.body)}`);
+});
+
+check('unknown sale gives 404', async () => {
+  const owner = await loginOwner();
+  const b = await postBill(owner.token, 999999999);
+  assert(b.status === 404, `${b.status}`);
+});
+
 // Restore what was there before this run (saved at first use below)
 let savedLocPrefix; let savedSetting; let saved = false;
 async function saveOriginals() {

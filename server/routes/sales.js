@@ -1646,6 +1646,72 @@ router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee
   } catch (err) { next(err); }
 });
 
+// ─── POST /api/sales/:id/bill ────────────────────────────────
+// Bills on request (2026-11-29): gives a sale its bill number. Safe to repeat:
+// a sale that already has one answers with it. Staff may only bill a sale
+// whose bill day (the day it was fully paid) is today; the owner may bill any
+// day and the bill is dated today.
+router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
+  try {
+    const saleId = Number(req.params.id);
+    const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
+    const buyerName = clean(req.body.buyer_name, 150);
+    const legalName = clean(req.body.buyer_legal_name, 150);
+    const gstin = clean(req.body.buyer_gstin, 15).toUpperCase();
+    const address = clean(req.body.buyer_address, 500);
+    const fail = (status, message) => ({ status, body: { success: false, message } });
+
+    const outcome = await withMoneyTx(async (db) => {
+      const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+      if (!sale) return fail(404, 'Sale not found');
+      if (sale.status === 'cancelled') return fail(409, "This sale was cancelled, so it can't get a bill.");
+
+      if (sale.invoice_number) {
+        // Already billed: fill only the buyer details the sale does not have
+        await db.prepare(`
+          UPDATE sales SET
+            buyer_gstin = COALESCE(buyer_gstin, ?),
+            buyer_legal_name = COALESCE(buyer_legal_name, ?),
+            buyer_address = COALESCE(buyer_address, ?)
+          WHERE id = ?
+        `).run(GSTIN_RE.test(gstin) ? gstin : null, legalName || null, address || null, saleId);
+        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true } } };
+      }
+
+      const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(sale.location_id);
+      if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
+      if (gstin && !GSTIN_RE.test(gstin)) return fail(400, "That GSTIN doesn't look right. Check it with the customer, or leave it blank.");
+
+      const today = localToday();
+      if (req.user.role !== 'owner') {
+        const day = await billDayFor(db, saleId);
+        if (day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+      }
+
+      const invoice = await nextInvoiceNumber(db, sale.location_id, 'invoice', today, { series: 'bill' });
+      await db.prepare(`
+        UPDATE sales SET
+          invoice_number = ?, invoice_fy = ?, bill_date = ?, billed_at = ?, billed_by = ?,
+          buyer_gstin = COALESCE(?, buyer_gstin),
+          buyer_legal_name = COALESCE(?, buyer_legal_name),
+          buyer_address = COALESCE(?, buyer_address),
+          customer_name = CASE WHEN COALESCE(customer_name, '') = '' AND ? <> '' THEN ? ELSE customer_name END
+        WHERE id = ?
+      `).run(invoice.number, invoice.fy, today, nowLocal(), req.user.id,
+        gstin || null, legalName || null, address || null, buyerName, buyerName, saleId);
+
+      await db.prepare(`
+        INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+        VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
+      `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null }), JSON.stringify({ invoice_number: invoice.number, bill_date: today }));
+
+      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false } } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) { next(err); }
+});
+
 // ─── GET /api/sales/:id/credit-note ──────────────────────────
 // The printed credit note for this sale's refund (utils/invoice-view.js)
 router.get('/:id/credit-note', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
