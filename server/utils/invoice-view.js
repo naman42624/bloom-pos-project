@@ -53,7 +53,9 @@ async function buildInvoiceView(db, saleId) {
   const kind = !sale.invoice_number ? 'receipt' : (isGst && gstin ? 'tax_invoice' : 'bill');
   const billDate = sale.bill_date ? String(sale.bill_date instanceof Date ? todayStr(sale.bill_date) : sale.bill_date).slice(0, 10) : '';
   const billDay = billDayFromRows(sale, payments);
-  const forSaleOn = billDate && billDate !== billDay ? billDay : '';
+  // Only a sale from a day before its bill says so; a bill made before the
+  // sale was paid off never shows a later day
+  const forSaleOn = billDate && billDay < billDate ? billDay : '';
   const stateCode = sale.loc_state_code || (/^\d{2}/.test(gstin) ? gstin.slice(0, 2) : '');
 
   const lines = items.map((it) => {
@@ -136,7 +138,8 @@ async function buildInvoiceView(db, saleId) {
     bill_date: billDate,
     for_sale_on: forSaleOn,
     order_number: cfg.show.order_number ? sale.sale_number : '',
-    date: sale.created_at,
+    // A billed sale prints the day its bill was made; others the sale day
+    date: sale.billed_at || sale.created_at,
     place_of_supply: kind === 'tax_invoice' ? [sale.loc_state, stateCode ? `(${stateCode})` : ''].filter(Boolean).join(' ') : '',
     bill_to: billToName || billToPhone ? { name: billToName, phone: cfg.show.customer_phone ? billToPhone : '' } : null,
     buyer_gstin: sale.buyer_gstin || '',
