@@ -10,7 +10,7 @@
 const h = require('./lib/verify-harness');
 const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
 const inv = require('../utils/invoice-number');
-const { isFullyRefunded } = require('../utils/bill-day');
+const { allPaidRefunded } = require('../utils/bill-day');
 
 const { check, api, loginOwner, assert, getDb, TEST_LOCATION_ID, openRegister, ensureClosed } = h;
 const LOC = TEST_LOCATION_ID; // 4
@@ -101,7 +101,20 @@ check('PUT /locations/4 refuses a bill_prefix used by another shop', async () =>
   assert(r.body.message === inv.CLASH_MESSAGE, `message: ${r.body.message}`);
 });
 
-check('PUT /locations/4 saves a free bill_prefix and a blank clears it', async () => {
+// Moves this year's bill:loc:4 counter row aside for fn and puts it back
+// exactly as it was, so a check does not depend on bills already made (M2).
+async function withoutBillCounter(fn) {
+  const db = await getDb();
+  const { fy } = inv.financialYear();
+  const row = await db.prepare("SELECT last_no FROM invoice_counters WHERE series_key = 'bill:loc:4' AND fy = ?").get(fy);
+  if (row) await db.prepare("DELETE FROM invoice_counters WHERE series_key = 'bill:loc:4' AND fy = ?").run(fy);
+  try { return await fn(); } finally {
+    await db.prepare("DELETE FROM invoice_counters WHERE series_key = 'bill:loc:4' AND fy = ?").run(fy);
+    if (row) await db.prepare("INSERT INTO invoice_counters (series_key, fy, last_no) VALUES ('bill:loc:4', ?, ?) RETURNING 1 AS ok").run(fy, row.last_no);
+  }
+}
+
+check('PUT /locations/4 saves a free bill_prefix and a blank clears it', () => withoutBillCounter(async () => {
   const owner = await loginOwner();
   const db = await getDb();
   try {
@@ -113,7 +126,7 @@ check('PUT /locations/4 saves a free bill_prefix and a blank clears it', async (
   } finally {
     await db.prepare('UPDATE locations SET bill_prefix = ? WHERE id = ?').run(savedLocPrefix == null ? null : savedLocPrefix, LOC);
   }
-});
+}));
 
 check('PUT /locations/4 refuses a bill_prefix change once the bill series has a number this year', async () => {
   const owner = await loginOwner();
@@ -121,7 +134,7 @@ check('PUT /locations/4 refuses a bill_prefix change once the bill series has a 
   const { fy } = inv.financialYear();
   const had = await db.prepare('SELECT last_no FROM invoice_counters WHERE series_key = ? AND fy = ?').get('bill:loc:4', fy);
   if (!had) await db.prepare("INSERT INTO invoice_counters (series_key, fy, last_no) VALUES ('bill:loc:4', ?, 1) RETURNING 1 AS ok").run(fy);
-  else await db.prepare("UPDATE invoice_counters SET last_no = GREATEST(last_no, 1) WHERE series_key = 'bill:loc:4' AND fy = ?").run(fy);
+  else if (Number(had.last_no) < 1) await db.prepare("UPDATE invoice_counters SET last_no = 1 WHERE series_key = 'bill:loc:4' AND fy = ?").run(fy);
   try {
     const r = await putLocation(owner.token, LOC, { bill_prefix: 'ZQ4' });
     assert(r.status === 400, `status ${r.status}: ${JSON.stringify(r.body)}`);
@@ -131,6 +144,7 @@ check('PUT /locations/4 refuses a bill_prefix change once the bill series has a 
     assert(blank.status === 200, `blank status ${blank.status}: ${JSON.stringify(blank.body)}`);
   } finally {
     if (!had) await db.prepare("DELETE FROM invoice_counters WHERE series_key = 'bill:loc:4' AND fy = ?").run(fy);
+    else await db.prepare("UPDATE invoice_counters SET last_no = ? WHERE series_key = 'bill:loc:4' AND fy = ?").run(had.last_no, fy);
   }
 });
 
@@ -293,8 +307,13 @@ check('recurring order sale has no number (R3)', async () => {
     .run(u.lastInsertRowid, LOC, items, today, owner.id);
   createdRecurringIds.push(ro.lastInsertRowid);
   require('../config/database').getDb();
-  const { processRecurringOrders } = require('../routes/recurring-orders');
-  await processRecurringOrders();
+  // Only this check's own recurring order is processed (M3): never the
+  // other due orders in the database.
+  const { createSaleForRecurring } = require('../routes/recurring-orders');
+  assert(typeof createSaleForRecurring === 'function', 'createSaleForRecurring is not exported');
+  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
+  const made = await createSaleForRecurring(ro.lastInsertRowid, require('../utils/time').todayStr(tomorrow), today);
+  assert(made && made.saleId, `no sale made: ${JSON.stringify(made)}`);
   const sales = await db.prepare("SELECT id, invoice_number, invoice_fy, billed_at FROM sales WHERE customer_id = ? AND source = 'recurring'").all(u.lastInsertRowid);
   sales.forEach((x) => createdSaleIds.push(x.id));
   assert(sales.length === 1, `sales ${sales.length}`);
@@ -385,6 +404,8 @@ check('owner bills an earlier-day sale with today as bill date', async () => {
   const v = (await api('GET', `/sales/${yesterdaySale}/invoice`, owner.token)).body.data;
   assert(v.for_sale_on && v.for_sale_on !== todayStr() && String(v.for_sale_on).length > 0, `for_sale_on ${v.for_sale_on}`);
   assert(v.kind !== 'receipt', 'still a receipt');
+  // F3: the printed date is the day the bill was made, not the sale day
+  assert(todayStr(parseServerDate(v.date)) === todayStr(), `printed date ${v.date} is not the bill date`);
 });
 
 check('pre-order paid off today can be billed by counter staff', async () => {
@@ -520,8 +541,8 @@ check('cancel allowed after full refund', async () => {
   const r = await api('PUT', `/sales/${id}/cancel`, owner.token, {});
   assert(r.body.message !== MSG_BILLED, `still refused as billed: ${r.status} ${JSON.stringify(r.body)}`);
   const db = await getDb();
-  assert(await isFullyRefunded(db, await db.prepare('SELECT id, grand_total FROM sales WHERE id = ?').get(id)), 'isFullyRefunded false');
-  assert(!(await isFullyRefunded(db, await db.prepare('SELECT id, grand_total FROM sales WHERE id = ?').get(t4Sale))), 'isFullyRefunded true for unrefunded');
+  assert(await allPaidRefunded(db, { id }), 'allPaidRefunded false');
+  assert(!(await allPaidRefunded(db, { id: t4Sale })), 'allPaidRefunded true for unrefunded');
 });
 
 check('unbilled sale edits unchanged', async () => {
@@ -531,6 +552,187 @@ check('unbilled sale edits unchanged', async () => {
   const items = [{ product_name: 'Other', quantity: 2, unit_price: 50, tax_rate: 0 }];
   const e = await api('PUT', `/sales/${r.body.data.id}`, owner.token, { items });
   assert(e.status === 200, `${e.status} ${JSON.stringify(e.body)}`);
+});
+
+// ─── Final review fix wave ───────────────────────────────────────────
+
+const MSG_REFUNDED_NO_BILL = "This sale was refunded, so it can't get a bill.";
+const oldSeriesNo = () => `ZZOLD/2627/${String(Date.now()).slice(-4)}`;
+const unpaidSale = (token, extra) => newSale(token, { payments: [], ...(extra || {}) });
+const tomorrowStr = () => require('../utils/time').todayStr(new Date(Date.now() + 86400000));
+const pickupSale = (token, paid) => newSale(token, {
+  order_type: 'pickup', scheduled_date: tomorrowStr(),
+  payments: paid ? [{ method: 'upi', amount: paid }] : [],
+});
+
+check('F1 old-series sale (number, no billed_at) can still be item-edited and cancelled', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await unpaidSale(owner.token);
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  await db.prepare("UPDATE sales SET invoice_number = ?, status = 'pending', billed_at = NULL WHERE id = ?").run(oldSeriesNo(), id);
+  const s = await getSale(owner.token, id);
+  assert(s.bill_locked === false, `bill_locked ${s.bill_locked}`);
+  const items = [{ product_name: 'Other', quantity: 2, unit_price: 50, tax_rate: 0 }];
+  const e = await api('PUT', `/sales/${id}`, owner.token, { items });
+  assert(e.status === 200, `edit ${e.status} ${JSON.stringify(e.body)}`);
+  const c = await api('PUT', `/sales/${id}/cancel`, owner.token, {});
+  assert(c.status === 200, `cancel ${c.status} ${JSON.stringify(c.body)}`);
+});
+
+check('F1 old-series quick sale can still be undone', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await newSale(owner.token, { entry_mode: 'quick', items: [{ product_name: 'Quick', quantity: 1, unit_price: 80, tax_rate: 0 }], payments: [{ method: 'upi', amount: 80 }] });
+  assert(r.status === 201, `create ${r.status}`);
+  await db.prepare('UPDATE sales SET invoice_number = ?, billed_at = NULL WHERE id = ?').run(oldSeriesNo(), r.body.data.id);
+  const u = await api('POST', `/quick-sale/${r.body.data.id}/undo`, owner.token, {});
+  assert(u.status === 200, `undo ${u.status} ${JSON.stringify(u.body)}`);
+});
+
+check('F1 old-series pickup can still change type', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await pickupSale(owner.token, 0);
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  await db.prepare('UPDATE sales SET invoice_number = ?, billed_at = NULL WHERE id = ?').run(oldSeriesNo(), r.body.data.id);
+  const c = await api('PUT', `/sales/${r.body.data.id}/convert-type`, owner.token, { new_order_type: 'delivery', delivery_address: '1 Test Road', delivery_charges: 0 });
+  assert(c.status === 200, `convert ${c.status} ${JSON.stringify(c.body)}`);
+});
+
+check('F2 billed unpaid sale can be cancelled (nothing paid)', async () => {
+  const owner = await loginOwner();
+  const r = await unpaidSale(owner.token);
+  assert(r.status === 201, `create ${r.status}`);
+  const b = await postBill(owner.token, r.body.data.id);
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const s = await getSale(owner.token, r.body.data.id);
+  assert(s.bill_locked === false, `bill_locked ${s.bill_locked}`);
+  const c = await api('PUT', `/sales/${r.body.data.id}/cancel`, owner.token, {});
+  assert(c.status === 200, `cancel ${c.status} ${JSON.stringify(c.body)}`);
+});
+
+check('F2 billed part-paid sale: refused until what was paid is refunded, then allowed', async () => {
+  const owner = await loginOwner();
+  const r = await pickupSale(owner.token, 40);
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  const b = await postBill(owner.token, id);
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const s = await getSale(owner.token, id);
+  assert(s.bill_locked === true, `bill_locked ${s.bill_locked}`);
+  const c1 = await api('PUT', `/sales/${id}/cancel`, owner.token, {});
+  assert(c1.status === 409 && c1.body.message === MSG_BILLED, `cancel before refund ${c1.status} ${JSON.stringify(c1.body)}`);
+  const rf = await api('POST', `/sales/${id}/refund`, owner.token, { amount: 40, reason: 'verify', refund_method: 'upi' });
+  assert(rf.status === 201, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  const s2 = await getSale(owner.token, id);
+  assert(s2.bill_locked === false, `bill_locked after refund ${s2.bill_locked}`);
+  const c2 = await api('PUT', `/sales/${id}/cancel`, owner.token, {});
+  assert(c2.status === 200, `cancel after refund ${c2.status} ${JSON.stringify(c2.body)}`);
+});
+
+check('F4 no "For sale on" when the bill was made before the sale was paid off', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const r = await unpaidSale(owner.token);
+  const id = r.body.data.id;
+  const b = await postBill(owner.token, id);
+  assert(b.status === 200, `bill ${b.status}`);
+  const pay = await api('POST', `/sales/${id}/payments`, owner.token, { method: 'upi', amount: 100 });
+  assert(pay.status === 200 || pay.status === 201, `pay ${pay.status} ${JSON.stringify(pay.body)}`);
+  // The bill was made yesterday, before the money came in today
+  const y = hoursAgoIso(24);
+  await db.prepare('UPDATE sales SET bill_date = ?, billed_at = ?, created_at = ? WHERE id = ?').run(require('../utils/time').todayStr(new Date(y)), y, y, id);
+  const v = (await api('GET', `/sales/${id}/invoice`, owner.token)).body.data;
+  assert(v.for_sale_on === '', `for_sale_on ${v.for_sale_on} (bill_date ${v.bill_date})`);
+});
+
+check('F5 can_bill on GET /sales/:id for each case', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const ctr = mint(COUNTER_ID);
+  const r = await newSale(owner.token, {});
+  const id = r.body.data.id;
+  let s = await getSale(ctr, id);
+  assert(JSON.stringify(s.can_bill) === JSON.stringify({ show: true, reason: '' }), `today counter ${JSON.stringify(s.can_bill)}`);
+  assert(s.bill_locked === false, `bill_locked ${s.bill_locked}`);
+  const loc = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(LOC);
+  try {
+    await db.prepare("UPDATE locations SET gst_number = '' WHERE id = ?").run(LOC);
+    s = await getSale(ctr, id);
+    assert(s.can_bill.show === false && s.can_bill.reason === 'no_gstin', `no gstin counter ${JSON.stringify(s.can_bill)}`);
+    s = await getSale(owner.token, id);
+    assert(s.can_bill.show === false && s.can_bill.reason === 'no_gstin', `no gstin owner ${JSON.stringify(s.can_bill)}`);
+  } finally {
+    await db.prepare('UPDATE locations SET gst_number = ? WHERE id = ?').run(loc.gst_number, LOC);
+  }
+  const y = hoursAgoIso(24);
+  await db.prepare('UPDATE sales SET created_at = ? WHERE id = ?').run(y, id);
+  await db.prepare('UPDATE payments SET created_at = ? WHERE sale_id = ?').run(y, id);
+  s = await getSale(ctr, id);
+  assert(s.can_bill.show === false && s.can_bill.reason === 'earlier_day', `yesterday counter ${JSON.stringify(s.can_bill)}`);
+  s = await getSale(owner.token, id);
+  assert(s.can_bill.show === true, `yesterday owner ${JSON.stringify(s.can_bill)}`);
+  s = await getSale(mint(FLORIST_ID), id);
+  assert(s.can_bill.show === false, `florist ${JSON.stringify(s.can_bill)}`);
+  assert((await postBill(owner.token, id)).status === 200, 'bill');
+  s = await getSale(ctr, id);
+  assert(s.can_bill.show === false && s.can_bill.reason === 'billed' && s.bill_locked === true, `billed ${JSON.stringify(s.can_bill)} ${s.bill_locked}`);
+  const r2 = await newSale(owner.token, {});
+  await db.prepare("UPDATE sales SET status = 'cancelled' WHERE id = ?").run(r2.body.data.id);
+  s = await getSale(owner.token, r2.body.data.id);
+  assert(s.can_bill.reason === 'cancelled', `cancelled ${JSON.stringify(s.can_bill)}`);
+});
+
+check('F5 quick-sale roll rows carry can_bill and bill_locked', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, { entry_mode: 'quick', items: [{ product_name: 'Quick', quantity: 1, unit_price: 80, tax_rate: 0 }], payments: [{ method: 'upi', amount: 80 }] });
+  const id = r.body.data.id;
+  const ctr = mint(COUNTER_ID);
+  let roll = await api('GET', `/quick-sale/roll?location_id=${LOC}`, ctr);
+  let row = roll.body.data.entries.find((e) => e.id === id);
+  assert(row && row.can_bill && row.can_bill.show === true && row.bill_locked === false, `unbilled row ${JSON.stringify(row)}`);
+  assert(roll.body.data.new_sale_can_bill && roll.body.data.new_sale_can_bill.show === true, `new_sale_can_bill ${JSON.stringify(roll.body.data.new_sale_can_bill)}`);
+  assert((await postBill(owner.token, id)).status === 200, 'bill');
+  roll = await api('GET', `/quick-sale/roll?location_id=${LOC}`, ctr);
+  row = roll.body.data.entries.find((e) => e.id === id);
+  assert(row && row.can_bill.show === false && row.can_bill.reason === 'billed' && row.bill_locked === true, `billed row ${JSON.stringify(row)}`);
+});
+
+check('F6 a refunded sale cannot get a bill and uses no number', async () => {
+  const owner = await loginOwner();
+  const r = await newSale(owner.token, {});
+  const id = r.body.data.id;
+  const rf = await api('POST', `/sales/${id}/refund`, owner.token, { amount: 30, reason: 'verify', refund_method: 'upi' });
+  assert(rf.status === 201, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  const s = await getSale(owner.token, id);
+  assert(s.can_bill.show === false && s.can_bill.reason === 'refunded', `can_bill ${JSON.stringify(s.can_bill)}`);
+  const before = await billCounter();
+  const b = await postBill(owner.token, id);
+  assert(b.status === 409 && b.body.message === MSG_REFUNDED_NO_BILL, `${b.status} ${JSON.stringify(b.body)}`);
+  assert(await billCounter() === before, 'counter moved');
+});
+
+check('F7 a billed pickup cannot change type until what was paid is refunded', async () => {
+  const owner = await loginOwner();
+  const r = await pickupSale(owner.token, 40);
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  assert((await postBill(owner.token, id)).status === 200, 'bill');
+  const body = { new_order_type: 'delivery', delivery_address: '1 Test Road', delivery_charges: 50 };
+  const c = await api('PUT', `/sales/${id}/convert-type`, owner.token, body);
+  assert(c.status === 409 && c.body.message === MSG_BILLED, `convert ${c.status} ${JSON.stringify(c.body)}`);
+  const db = await getDb();
+  const row = await db.prepare('SELECT order_type, grand_total FROM sales WHERE id = ?').get(id);
+  assert(row.order_type === 'pickup' && Number(row.grand_total) === 100, `changed: ${JSON.stringify(row)}`);
+});
+
+check('already-billed sale: a malformed buyer GSTIN is refused, not ignored', async () => {
+  const owner = await loginOwner();
+  const id = await billedSale(owner);
+  const b = await postBill(owner.token, id, { buyer_gstin: 'NOT-A-GSTIN' });
+  assert(b.status === 400 && b.body.message === MSG_GSTIN, `${b.status} ${JSON.stringify(b.body)}`);
 });
 
 // Restore what was there before this run (saved at first use below)
@@ -553,6 +755,8 @@ async function cleanup() {
       await db.prepare('DELETE FROM payments WHERE sale_id = ?').run(id);
       await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(id);
       await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'sale' AND entity_id = ?").run(id);
+      // New-order notices a pickup sends to staff inboxes
+      await db.prepare("DELETE FROM notifications WHERE data LIKE ? OR data LIKE ?").run(`%"saleId":${id},%`, `%"saleId":${id}}%`);
       await db.prepare('DELETE FROM sales WHERE id = ?').run(id);
     } catch (e) { console.error(`   (cleanup warning: sale ${id}: ${e.message})`); }
   }

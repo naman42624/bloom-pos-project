@@ -370,3 +370,4 @@ function calculateNextRunDate(frequency, customDaysJson, fromDate) {
 
 module.exports = router;
 module.exports.processRecurringOrders = processRecurringOrders;
+module.exports.createSaleForRecurring = createSaleForRecurring;
