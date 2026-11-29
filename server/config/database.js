@@ -741,6 +741,49 @@ function ensureCoreTables() {
   for (const [k, v, d] of gstSettings) {
     runPsql(`INSERT INTO settings (key, value, description) VALUES ('${k}', '${v}', '${d}') ON CONFLICT (key) DO NOTHING`);
   }
+  // Spare bills (2026-11-29, bills PR 2), all additive: numbers kept free
+  // at the end of each shop day for paper bills, one row per reserved day,
+  // month locks, and payments kept out of every register sum.
+  ensureColumn('payments', 'outside_register', 'INTEGER DEFAULT 0');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS bill_spares (
+      id SERIAL PRIMARY KEY,
+      location_id INTEGER NOT NULL,
+      series_key VARCHAR(40) NOT NULL,
+      fy VARCHAR(9) NOT NULL,
+      invoice_number VARCHAR(20) NOT NULL UNIQUE,
+      for_date DATE NOT NULL,
+      status VARCHAR(10) NOT NULL DEFAULT 'open',
+      sale_id INTEGER,
+      note TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      filled_by INTEGER,
+      filled_at TEXT
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_bill_spares_location_date ON bill_spares(location_id, for_date)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_bill_spares_status_date ON bill_spares(status, for_date)');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS bill_spare_days (
+      location_id INTEGER NOT NULL,
+      for_date DATE NOT NULL,
+      spares INTEGER NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (location_id, for_date)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS bill_locks (
+      id SERIAL PRIMARY KEY,
+      location_id INTEGER,
+      month CHAR(7) NOT NULL,
+      locked_by INTEGER,
+      locked_at TEXT
+    )
+  `);
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_bill_locks_location_month ON bill_locks((COALESCE(location_id, 0)), month)');
+  runPsql("INSERT INTO settings (key, value, description) VALUES ('bill_spares_per_day', '3', 'Spare bill numbers kept free at the end of each shop day (0-10)') ON CONFLICT (key) DO NOTHING");
+  runPsql("INSERT INTO settings (key, value, description) VALUES ('bill_spares_from', '', 'First shop day that gets spare bills; set once by the server') ON CONFLICT (key) DO NOTHING");
   // Quick sale typed amounts (2026-11-10): bill name and HSN, always 0% GST
   runPsql(`INSERT INTO settings (key, value, description) VALUES ('quick_sale_label', 'Fresh Flowers', 'Name on the bill for a Quick sale amount typed with no button picked') ON CONFLICT (key) DO NOTHING`);
   runPsql(`INSERT INTO settings (key, value, description) VALUES ('quick_sale_hsn', '0603', 'HSN code for Quick sale typed amounts and named-amount buttons (billed at 0% GST)') ON CONFLICT (key) DO NOTHING`);

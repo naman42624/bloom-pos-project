@@ -1,0 +1,141 @@
+/* Spare bill numbers (bills PR 2, 2026-11-29).
+ *
+ * When a shop day ends, that day keeps the next N numbers of the shop's bill
+ * series free for paper bills written by hand, right after its last bill and
+ * before the next day's first one, so the series stays in date order. A day
+ * counts if the shop had a sale (any status) or opened a register that day.
+ *
+ * Reserving runs inside the caller's money transaction (withMoneyTx): first
+ * from nextNumber, before it gives out a new bill number, and from a
+ * scheduler once a day after 00:30 shop time. The series advisory lock is
+ * taken before anything is read, so two shops or two taps never interleave.
+ * Days before bill_spares_from get none (no backfill); that setting is set to
+ * the first day the server reserves on.
+ */
+const { todayStr, getTimezone, nowTimeStr, shopDayRangeUtc } = require('./time');
+
+const SERIES_LOCK_NS = 41010;
+const DEFAULT_PER_DAY = 3;
+
+async function setting(db, key) {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row && row.value != null ? String(row.value) : '';
+}
+
+function asDay(when) {
+  if (typeof when === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(when)) return when;
+  return todayStr(when instanceof Date ? when : new Date());
+}
+
+// The bill series a shop's bills use (same rule as nextNumber, series 'bill').
+async function seriesKeyFor(db, locationId) {
+  return (await setting(db, 'invoice_series_mode')) === 'all' ? 'bill:all' : `bill:loc:${locationId}`;
+}
+
+function perDay(raw) {
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) return DEFAULT_PER_DAY;
+  return Math.min(10, Math.max(0, n));
+}
+
+// The first shop day that gets spares. Blank means the server has never
+// reserved: it becomes today, once.
+async function sparesStart(db) {
+  const today = todayStr();
+  await db.prepare("UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'bill_spares_from' AND value = ''").run(today);
+  return (await setting(db, 'bill_spares_from')) || today;
+}
+
+// Shop days in [fromDay, beforeDay) with a sale or a register opened, that
+// have no spares row yet, by day and then shop.
+async function countingDays(db, locationIds, fromDay, beforeDay) {
+  const ids = (locationIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  if (!ids.length || !(fromDay < beforeDay)) return [];
+  const tz = getTimezone();
+  const { start } = shopDayRangeUtc(fromDay);
+  const { start: end } = shopDayRangeUtc(beforeDay);
+  const marks = ids.map(() => '?').join(', ');
+  const rows = await db.prepare(`
+    SELECT x.location_id, to_char(x.d, 'YYYY-MM-DD') AS for_date FROM (
+      SELECT location_id, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date AS d
+      FROM sales WHERE location_id IN (${marks}) AND created_at >= ? AND created_at < ?
+      UNION
+      SELECT location_id, ((opened_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date AS d
+      FROM cash_registers WHERE location_id IN (${marks}) AND opened_at >= ? AND opened_at < ?
+    ) x
+    WHERE NOT EXISTS (SELECT 1 FROM bill_spare_days b WHERE b.location_id = x.location_id AND b.for_date = x.d)
+    ORDER BY x.d, x.location_id
+  `).all(tz, ...ids, start, end, tz, ...ids, start, end);
+  return rows.map((r) => ({ location_id: Number(r.location_id), for_date: r.for_date }));
+}
+
+// Reserves every due day before `today` for one shop's series (locationId),
+// or for every series (null). Returns how many spares it made.
+async function reserveDueSpares(db, { locationId = null, today } = {}) {
+  if (!db.isMoneyTx) throw new Error('reserveDueSpares must run inside withMoneyTx');
+  const { nextNumber } = require('./invoice-number');
+  const day = asDay(today);
+  const allMode = (await setting(db, 'invoice_series_mode')) === 'all';
+  let locIds;
+  if (allMode || locationId == null) {
+    locIds = (await db.prepare('SELECT id FROM locations ORDER BY id').all()).map((r) => Number(r.id));
+  } else {
+    locIds = [Number(locationId)];
+  }
+  const keys = allMode ? ['bill:all'] : locIds.map((id) => `bill:loc:${id}`).sort();
+  for (const key of keys) {
+    await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, hashtext(?))) x').get(SERIES_LOCK_NS, key);
+  }
+
+  const from = await sparesStart(db);
+  const days = await countingDays(db, locIds, from, day);
+  if (!days.length) return 0;
+  const n = perDay(await setting(db, 'bill_spares_per_day'));
+  let made = 0;
+  for (const d of days) {
+    for (let i = 0; i < n; i++) {
+      const num = await nextNumber(db, d.location_id, 'invoice', d.for_date, { series: 'bill', skipSpares: true });
+      await db.prepare(`
+        INSERT INTO bill_spares (location_id, series_key, fy, invoice_number, for_date, status)
+        VALUES (?, ?, ?, ?, ?, 'open')
+      `).run(d.location_id, num.seriesKey, num.fy, num.number, d.for_date);
+      made++;
+    }
+    await db.prepare(`
+      INSERT INTO bill_spare_days (location_id, for_date, spares) VALUES (?, ?, ?)
+      RETURNING 1 AS ok
+    `).run(d.location_id, d.for_date, n);
+  }
+  return made;
+}
+
+// Morning reminder about spares still empty (filled in by Task 5).
+async function runSpareReminders(db, today = todayStr()) { // eslint-disable-line no-unused-vars
+  return 0;
+}
+
+const RESERVE_AFTER = '00:30';
+const REMIND_AFTER = '09:00';
+
+// Once at boot and every 30 minutes: reserve due days after 00:30 shop time,
+// remind after 09:00. Both are safe to repeat. Off when
+// DISABLE_BILL_SPARES_SCHEDULER=1 (test servers).
+function scheduleBillSpares(getDb) {
+  if (process.env.DISABLE_BILL_SPARES_SCHEDULER === '1') return null;
+  const { withMoneyTx } = require('../config/database-async');
+  const tick = async () => {
+    const now = nowTimeStr().slice(0, 5);
+    if (now < RESERVE_AFTER) return;
+    try {
+      await withMoneyTx((tx) => reserveDueSpares(tx));
+    } catch (err) { console.error('bill spares failed:', err.message); }
+    if (now < REMIND_AFTER) return;
+    try {
+      await runSpareReminders(await getDb());
+    } catch (err) { console.error('bill spare reminders failed:', err.message); }
+  };
+  tick();
+  return setInterval(tick, 30 * 60 * 1000);
+}
+
+module.exports = { seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares, SERIES_LOCK_NS };
