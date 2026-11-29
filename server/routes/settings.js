@@ -6,7 +6,7 @@ const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { clearTimezoneCache } = require('../utils/time');
 const { readGstSettings, cleanHsn } = require('../utils/gst-settings');
-const { cleanPrefix } = require('../utils/invoice-number');
+const { cleanPrefix, assertBillPrefixFree, assertBillPrefixChangeAllowed } = require('../utils/invoice-number');
 const { SHOW_KEYS } = require('../utils/invoice-view');
 
 // Staff money limits (Settings -> Expenses). Same rule as the app: a whole
@@ -183,6 +183,29 @@ router.put(
 
       const billErr = normalizeBillSettings(settings);
       if (billErr) return res.status(400).json({ success: false, message: billErr });
+
+      // All-shops bill number start (used in one-series-for-all mode)
+      if (Object.prototype.hasOwnProperty.call(settings, 'bill_prefix')) {
+        const raw = String(settings.bill_prefix || '').trim();
+        const pre = cleanPrefix(raw);
+        if (raw && pre !== raw.toUpperCase()) {
+          return res.status(400).json({ success: false, message: 'A bill number start uses only letters and numbers, 1 to 5 of them, like INV.' });
+        }
+        if (pre) {
+          const adb = await getAsyncDb();
+          const current = await adb.prepare("SELECT value FROM settings WHERE key = 'bill_prefix'").get();
+          try {
+            if (cleanPrefix(current && current.value) !== pre) {
+              await assertBillPrefixFree(adb, pre, { locationId: null });
+              await assertBillPrefixChangeAllowed(adb, null, current && current.value, pre);
+            }
+          } catch (err) {
+            if (err.statusCode) return res.status(err.statusCode).json({ success: false, message: err.message });
+            throw err;
+          }
+        }
+        settings.bill_prefix = pre;
+      }
       const limitErr = normalizeStaffMoneyLimits(settings);
       if (limitErr) return res.status(400).json({ success: false, message: limitErr });
 

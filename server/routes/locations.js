@@ -7,7 +7,7 @@ const { safeParseJSON } = require('../utils/json');
 
 const router = express.Router();
 const { GSTIN_RE } = require('../utils/gst-settings');
-const { cleanPrefix } = require('../utils/invoice-number');
+const { cleanPrefix, assertBillPrefixFree, assertBillPrefixChangeAllowed } = require('../utils/invoice-number');
 
 // GSTIN, state code, FSSAI and invoice prefix for a shop's bills. Cleans the
 // values in place; returns a plain message when one is wrong.
@@ -267,7 +267,7 @@ router.put(
     body('operating_hours').optional(),
     body('is_active').optional().isIn([0, 1, true, false]),
   ],
-  (req, res, next) => {
+  async (req, res, next) => {
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
@@ -284,10 +284,35 @@ router.put(
         'name', 'address', 'city', 'state', 'pincode',
         'latitude', 'longitude', 'geofence_radius',
         'phone', 'email', 'gst_number', 'is_active',
-        'state_code', 'fssai_number', 'invoice_prefix',
+        'state_code', 'fssai_number', 'invoice_prefix', 'bill_prefix',
       ];
       const billErr = normalizeShopBillFields(db, req.body, Number(req.params.id));
       if (billErr) return res.status(400).json({ success: false, message: billErr });
+
+      // New-series bill number start: letters and numbers, free of any other
+      // shop, and fixed once this shop has made a bill this financial year.
+      // Blank is always allowed (the default is used).
+      if (req.body.bill_prefix !== undefined) {
+        const raw = String(req.body.bill_prefix || '').trim();
+        const pre = cleanPrefix(raw);
+        if (raw && pre !== raw.toUpperCase()) {
+          return res.status(400).json({ success: false, message: 'The bill number start can use only letters and numbers, up to 5, like FP1.' });
+        }
+        if (pre) {
+          const adb = await getAsyncDb();
+          const current = await adb.prepare('SELECT bill_prefix FROM locations WHERE id = ?').get(Number(req.params.id));
+          try {
+            if (cleanPrefix(current && current.bill_prefix) !== pre) {
+              await assertBillPrefixFree(adb, pre, { locationId: Number(req.params.id) });
+              await assertBillPrefixChangeAllowed(adb, Number(req.params.id), current && current.bill_prefix, pre);
+            }
+          } catch (err) {
+            if (err.statusCode) return res.status(err.statusCode).json({ success: false, message: err.message });
+            throw err;
+          }
+        }
+        req.body.bill_prefix = pre || null;
+      }
 
       const updates = [];
       const values = [];
