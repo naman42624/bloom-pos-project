@@ -117,6 +117,80 @@ test('Lock month needs one whole month', () => {
   assert.strictEqual(r.canLock(null), false);
 });
 
+// ─── numberLabel ─────────────────────────────────────────────
+const row = (o) => ({ kind: 'bill', number: 'B4/2627/0001', day: '2026-11-03', status: 'Issued', sale_id: 10, spare_id: null, paper: false, ...o });
+test('a bill: Bill, its status, issued or cancelled', () => {
+  assert.deepStrictEqual(r.numberLabel(row()), { title: 'Bill', status: 'Issued', tone: 'issued' });
+  assert.deepStrictEqual(r.numberLabel(row({ status: 'Cancelled' })), { title: 'Bill', status: 'Cancelled', tone: 'cancelled' });
+});
+test('a paper bill says Paper bill', () => {
+  assert.deepStrictEqual(r.numberLabel(row({ paper: true })), { title: 'Paper bill', status: 'Issued', tone: 'issued' });
+  assert.deepStrictEqual(r.numberLabel(row({ paper: true, status: 'Cancelled' })), { title: 'Paper bill', status: 'Cancelled', tone: 'cancelled' });
+});
+test('a credit note: against its bill, or its bill cancelled', () => {
+  assert.deepStrictEqual(r.numberLabel(row({ kind: 'credit_note', number: 'CN4/2627/0001', status: 'Credit note against B4/2627/0001' })), { title: 'Credit note', status: 'Against B4/2627/0001', tone: 'credit' });
+  assert.deepStrictEqual(r.numberLabel(row({ kind: 'credit_note', status: 'Credit note' })), { title: 'Credit note', status: 'Issued', tone: 'credit' });
+  assert.deepStrictEqual(r.numberLabel(row({ kind: 'credit_note', status: 'Bill cancelled — not in totals' })), { title: 'Credit note', status: 'Bill cancelled — not in totals', tone: 'cancelled' });
+});
+test('spares: Empty spare and Not used', () => {
+  assert.deepStrictEqual(r.numberLabel(row({ kind: 'spare', status: 'Empty spare', sale_id: null, spare_id: 5 })), { title: 'Spare bill', status: 'Empty', tone: 'empty' });
+  assert.deepStrictEqual(r.numberLabel(row({ kind: 'spare', status: 'Not used', sale_id: null, spare_id: 5 })), { title: 'Spare bill', status: 'Not used', tone: 'not_used' });
+});
+test('numberLabel never throws on odd input', () => {
+  assert.deepStrictEqual(r.numberLabel(null), { title: '', status: '', tone: 'not_used' });
+  assert.deepStrictEqual(r.numberLabel({ kind: 'what', status: 'Odd' }), { title: '', status: 'Odd', tone: 'not_used' });
+});
+
+// ─── numberAction ────────────────────────────────────────────
+test('tap: a bill or paper bill opens the bill, a credit note its note', () => {
+  assert.strictEqual(r.numberAction(row()), 'bill');
+  assert.strictEqual(r.numberAction(row({ paper: true })), 'bill');
+  assert.strictEqual(r.numberAction(row({ status: 'Cancelled' })), 'bill');
+  assert.strictEqual(r.numberAction(row({ kind: 'credit_note', status: 'Credit note against X' })), 'credit_note');
+});
+test('tap: an empty spare opens its sheet; Not used and rows with no sale do nothing', () => {
+  assert.strictEqual(r.numberAction(row({ kind: 'spare', status: 'Empty spare', sale_id: null, spare_id: 5 })), 'spare');
+  assert.strictEqual(r.numberAction(row({ kind: 'spare', status: 'Not used', sale_id: null, spare_id: 5 })), null);
+  assert.strictEqual(r.numberAction(row({ sale_id: null })), null);
+  assert.strictEqual(r.numberAction(row({ kind: 'credit_note', sale_id: null })), null);
+  assert.strictEqual(r.numberAction(row({ kind: 'spare', status: 'Empty spare', spare_id: null })), null);
+  assert.strictEqual(r.numberAction(null), null);
+});
+
+// ─── dayMoneyLines ───────────────────────────────────────────
+const D = { day: '2026-11-03', count: 2, cash: 100, upi: 50.5, other: 0, refunds: 0, net: 150.5, outside_cash: 0, outside_upi: 0, due: 0 };
+test('money by day: cash, UPI and other always; due and outside only when not 0', () => {
+  assert.deepStrictEqual(r.dayMoneyLines(D), [
+    { key: 'cash', label: 'Cash', amount: 100 },
+    { key: 'upi', label: 'UPI', amount: 50.5 },
+    { key: 'other', label: 'Other', amount: 0 },
+  ]);
+});
+test('money by day: refunds, due and Kept outside register (cash + UPI, in paise)', () => {
+  assert.deepStrictEqual(r.dayMoneyLines({ ...D, refunds: 20, due: 30, outside_cash: 0.1, outside_upi: 0.2 }), [
+    { key: 'cash', label: 'Cash', amount: 100 },
+    { key: 'upi', label: 'UPI', amount: 50.5 },
+    { key: 'other', label: 'Other', amount: 0 },
+    { key: 'refunds', label: 'Refunds', amount: 20 },
+    { key: 'due', label: 'Due', amount: 30 },
+    { key: 'outside', label: 'Kept outside register', amount: 0.3 },
+  ]);
+});
+test('money by day: newest first', () => {
+  const out = r.daysNewestFirst([{ day: '2026-11-01' }, { day: '2026-11-03' }, { day: '2026-11-02' }]).map((d) => d.day);
+  assert.deepStrictEqual(out, ['2026-11-03', '2026-11-02', '2026-11-01']);
+  assert.deepStrictEqual(r.daysNewestFirst(null), []);
+});
+
+// ─── b2bTotals ───────────────────────────────────────────────
+test('business bills add up in paise', () => {
+  assert.deepStrictEqual(r.b2bTotals([
+    { taxable: 0.1, cgst: 0.2, sgst: 0.2, total: 0.5 },
+    { taxable: 0.2, cgst: 0.01, sgst: 0.01, total: 0.22 },
+  ]), { count: 2, taxable: 0.3, cgst: 0.21, sgst: 0.21, total: 0.72 });
+  assert.deepStrictEqual(r.b2bTotals(null), { count: 0, taxable: 0, cgst: 0, sgst: 0, total: 0 });
+});
+
 let failed = 0;
 for (const t of tests) {
   try { t.fn(); console.log(`PASS ${t.name}`); } catch (e) { failed += 1; console.log(`FAIL ${t.name}\n     ${e.message}`); }

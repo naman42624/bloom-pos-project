@@ -16,7 +16,9 @@
  * (bumped after a lock change; the screen has already reloaded the locks),
  * onRefresh (reload the locks), onJump({ month, locationId }) for the
  * older-spares hint, say(text) (the screen's toast), header (the top bar and
- * tabs, scrolled with the list), initialDay (marked).
+ * tabs, scrolled with the list), initialDay (marked), openSpareId (a spare
+ * to open the sheet of once the list is loaded, from the Bills tab) and
+ * onSpareOpened() (called once it has been looked for).
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, Pressable, ActivityIndicator, RefreshControl, Modal, TextInput, KeyboardAvoidingView, Platform } from 'react-native';
@@ -54,7 +56,7 @@ const TONES = {
   not_used: { bg: Colors.surfaceAlt, fg: Colors.textSecondary, icon: 'remove-circle-outline' },
 };
 
-export default function SpareBillsPanel({ from, to, locationId, shops = [], locks = [], reloadKey = 0, onRefresh, onJump, say = () => {}, header = null, initialDay = null }) {
+export default function SpareBillsPanel({ from, to, locationId, shops = [], locks = [], reloadKey = 0, onRefresh, onJump, say = () => {}, header = null, initialDay = null, openSpareId = null, onSpareOpened }) {
   const navigation = useNavigation();
   const { locked } = useAuth();
   const guard = useSubmitGuard();
@@ -154,6 +156,17 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
     setSheet({ spare, step: 'menu' });
   };
   const closeSheet = () => { if (!busy) setSheet(null); };
+
+  // Asked to open one spare (a tap on the Bills tab): once the list is in
+  useEffect(() => {
+    if (openSpareId == null || loading || loadError) return;
+    for (const d of days) {
+      const s = d.spares.find((x) => Number(x.id) === Number(openSpareId));
+      if (s) { openSheet({ ...s, for_date: d.for_date, location_id: d.location_id }); break; }
+    }
+    if (onSpareOpened) onSpareOpened();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSpareId, loading, loadError, days]);
 
   const doAction = (key) => {
     const spare = sheet.spare;

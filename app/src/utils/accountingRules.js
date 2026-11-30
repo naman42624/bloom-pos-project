@@ -78,3 +78,63 @@ export function canLock(state) {
   const st = state || {};
   return st.locationId !== undefined && !!st.startReady && !!st.locksLoaded && !!monthOfRange(st.range);
 }
+
+// ─── Bills tab ───────────────────────────────────────────────
+// One row of /accounting/numbers -> what the row says.
+// tone: issued | cancelled | credit | empty | not_used
+export function numberLabel(row) {
+  const r = row || {};
+  const status = String(r.status || '');
+  if (r.kind === 'bill') {
+    return { title: r.paper ? 'Paper bill' : 'Bill', status, tone: status === 'Cancelled' ? 'cancelled' : 'issued' };
+  }
+  if (r.kind === 'credit_note') {
+    if (status.startsWith('Bill cancelled')) return { title: 'Credit note', status, tone: 'cancelled' };
+    const against = /^Credit note against (.+)$/.exec(status);
+    return { title: 'Credit note', status: against ? `Against ${against[1]}` : 'Issued', tone: 'credit' };
+  }
+  if (r.kind === 'spare') {
+    return status === 'Not used'
+      ? { title: 'Spare bill', status: 'Not used', tone: 'not_used' }
+      : { title: 'Spare bill', status: 'Empty', tone: 'empty' };
+  }
+  return { title: '', status, tone: 'not_used' };
+}
+
+// What a tap on a row opens: 'bill' | 'credit_note' | 'spare' (its sheet) | null
+export function numberAction(row) {
+  const r = row || {};
+  if ((r.kind === 'bill' || r.kind === 'credit_note') && r.sale_id != null) return r.kind;
+  if (r.kind === 'spare' && r.status === 'Empty spare' && r.spare_id != null) return 'spare';
+  return null;
+}
+
+// ─── Summary tab ─────────────────────────────────────────────
+const toP = (n) => Math.round((Number(n) || 0) * 100);
+
+// One day of summary.days -> the lines shown: Cash, UPI, Other always;
+// Refunds, Due and Kept outside register only when not 0
+export function dayMoneyLines(d) {
+  const x = d || {};
+  const out = [
+    { key: 'cash', label: 'Cash', amount: Number(x.cash) || 0 },
+    { key: 'upi', label: 'UPI', amount: Number(x.upi) || 0 },
+    { key: 'other', label: 'Other', amount: Number(x.other) || 0 },
+  ];
+  if (toP(x.refunds)) out.push({ key: 'refunds', label: 'Refunds', amount: Number(x.refunds) });
+  if (toP(x.due)) out.push({ key: 'due', label: 'Due', amount: Number(x.due) });
+  const outsideP = toP(x.outside_cash) + toP(x.outside_upi);
+  if (outsideP) out.push({ key: 'outside', label: 'Kept outside register', amount: outsideP / 100 });
+  return out;
+}
+
+export function daysNewestFirst(days) {
+  return [...(days || [])].sort((a, b) => (a.day < b.day ? 1 : (a.day > b.day ? -1 : 0)));
+}
+
+// A GST block's business bills (b2b rows) as one line, summed in paise
+export function b2bTotals(rows) {
+  const p = { taxable: 0, cgst: 0, sgst: 0, total: 0 };
+  for (const r of rows || []) for (const k of Object.keys(p)) p[k] += toP(r[k]);
+  return { count: (rows || []).length, taxable: p.taxable / 100, cgst: p.cgst / 100, sgst: p.sgst / 100, total: p.total / 100 };
+}

@@ -2,7 +2,8 @@
  *
  * One place for the accountant's month: a top bar (range, shop, Lock month)
  * and three tabs — Bills, Spares (PR 2's Spare bills, moved in) and Summary.
- * Bills and Summary are filled in by the next step.
+ * Bills (every number in the range) and Summary (the figures) are their
+ * own components; a tap on an empty spare in Bills opens its sheet on Spares.
  *
  * Route params: { tab?: 'bills'|'spares'|'summary', day?, locationId?,
  * notice?, noticeKey? }.
@@ -20,6 +21,8 @@ import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import AccountingTopBar from '../components/accounting/AccountingTopBar';
 import SpareBillsPanel from '../components/accounting/SpareBillsPanel';
+import BillsTab from '../components/accounting/BillsTab';
+import SummaryTab from '../components/accounting/SummaryTab';
 import { showAlert, showConfirm } from '../utils/alert';
 import { getShopTodayStr } from '../utils/datetime';
 import { monthLabel, monthOf, lockFor, startView } from '../utils/spareRules';
@@ -48,6 +51,9 @@ export default function AccountingScreen({ route }) {
   const [shopsLoading, setShopsLoading] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  // An empty spare tapped on the Bills tab: { id, day } until its sheet opens
+  const [openSpare, setOpenSpare] = useState(null);
+  const [billsFilter, setBillsFilter] = useState({ q: '', kind: '' });
   const [notice, setNotice] = useState('');
   const noticeTimer = useRef(null);
   // PR 2's start: wait for where the oldest empty spare is before listing
@@ -254,7 +260,30 @@ export default function AccountingScreen({ route }) {
           }}
           say={say}
           header={header}
-          initialDay={p.day || null}
+          initialDay={openSpare?.day || p.day || null}
+          openSpareId={openSpare?.id ?? null}
+          onSpareOpened={() => setOpenSpare(null)}
+        />
+      ) : tab === 'bills' && ready ? (
+        <BillsTab
+          from={range.from}
+          to={range.to}
+          locationId={locationId}
+          reloadKey={reloadKey}
+          header={header}
+          onRefresh={loadLocks}
+          filter={billsFilter}
+          onFilter={setBillsFilter}
+          onOpenSpare={(row) => { setOpenSpare({ id: row.spare_id, day: row.day }); setTab('spares'); }}
+        />
+      ) : tab === 'summary' && ready ? (
+        <SummaryTab
+          from={range.from}
+          to={range.to}
+          locationId={locationId}
+          reloadKey={reloadKey}
+          header={header}
+          onRefresh={loadLocks}
         />
       ) : (
         <ScrollView
@@ -262,14 +291,7 @@ export default function AccountingScreen({ route }) {
           refreshControl={<RefreshControl refreshing={shopsLoading} onRefresh={() => { loadShops(); loadLocks(); }} />}
         >
           {header}
-          {tab === 'spares' ? (
-            shopsError ? null : <ActivityIndicator size="large" color={Colors.primary} style={{ marginTop: Spacing.xl }} />
-          ) : (
-            <View style={styles.placeholder}>
-              <Ionicons name="construct-outline" size={28} color={Colors.textSecondary} />
-              <Text style={styles.placeholderText}>Coming in the next step</Text>
-            </View>
-          )}
+          {shopsError ? null : <ActivityIndicator size="large" color={Colors.primary} style={{ marginTop: Spacing.xl }} />}
         </ScrollView>
       )}
 
@@ -297,8 +319,6 @@ const styles = StyleSheet.create({
   tabOn: { backgroundColor: Colors.primary },
   tabText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   tabTextOn: { color: Colors.white },
-  placeholder: { alignItems: 'center', gap: Spacing.sm, padding: Spacing.xl, backgroundColor: Colors.surface, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border },
-  placeholderText: { fontSize: FontSize.md, color: Colors.textSecondary },
   notice: { position: 'absolute', left: Spacing.md, right: Spacing.md, bottom: Spacing.md, maxWidth: 560, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.successLight, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.success, padding: Spacing.md, ...Shadows.md },
   noticeText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
 });
