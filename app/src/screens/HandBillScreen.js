@@ -21,7 +21,7 @@ import useBillSettings from '../hooks/useBillSettings';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import { showConfirm } from '../utils/alert';
 import { cleanGstin } from '../utils/billRules';
-import { dayMon, rupees, moneyPlaceOptions, handBillTotal, handBillBody, placeFromRef } from '../utils/spareRules';
+import { dayMon, rupees, moneyPlaceOptions, handBillTotal, handBillBody, placeFromRef, prefillLine, prefillTime, hasTopupMoney } from '../utils/spareRules';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
 const RATES = [0, 5, 12, 18];
@@ -90,12 +90,13 @@ export default function HandBillScreen({ navigation, route }) {
         setShowBiz(!!(s.buyer_legal_name || s.buyer_gstin || s.buyer_address));
         setNote(s.special_instructions || '');
         setLines((s.items || []).map((it) => {
-          const qty = num(it.quantity) || 1;
+          // Price each that saves back to the same amount (never 33.33 × 3)
+          const { quantity, price } = prefillLine(num(it.gross_amount), num(it.quantity));
           return newLine({
             product_id: it.product_id || null,
             product_name: it.product_name || '',
-            quantity: String(qty),
-            price: priceText(num(it.gross_amount) / qty),
+            quantity,
+            price,
             tax_rate: num(it.tax_rate),
           });
         }));
@@ -104,7 +105,7 @@ export default function HandBillScreen({ navigation, route }) {
         const pl = placeFromRef(pay.reference_number);
         setPlace(pl ? pl.key : 'owner');
         setCurrent(pl && pl.topupSaleId ? { topupSaleId: pl.topupSaleId, amount: num(s.grand_total) } : null);
-        setTime(String(s.scheduled_time || '').slice(0, 5));
+        setTime(prefillTime(s.scheduled_time));
       }
     } catch (err) {
       setLoadError(err?.message || "Couldn't load this paper bill. Check the connection and try again.");
@@ -372,7 +373,7 @@ export default function HandBillScreen({ navigation, route }) {
         {topupShort && (
           <Text style={styles.fieldError}>That's more than the {rupees(chosen.amountLeft)} left from the amount booked at close.</Text>
         )}
-        {method === 'upi' && topups.length > 0 && (
+        {method === 'upi' && hasTopupMoney(topups, current) && (
           <Text style={styles.desc}>The amount booked at close is cash, so it can't hold a UPI bill.</Text>
         )}
 

@@ -169,6 +169,60 @@ test('handBillBody builds the request the server reads', () => {
 });
 
 let failed = 0;
+
+// ─── Review round 1 ─────────────────────────────────────────
+// Saving an unchanged paper bill must keep its total: the server keeps the
+// price to the paisa and multiplies by the quantity
+const saveGrossP = (l) => serverGst.computeBill([{ unitPrice: Number(l.price), qty: Number(l.quantity), taxRate: 0 }], null, { amount: 0, taxRate: 0 }, { roundOff: false }).payableP;
+test('prefill line: exact price per piece is kept with its quantity', () => {
+  const l = r.prefillLine(330, 3);
+  assert.deepStrictEqual(l, { quantity: '3', price: '110' });
+  assert.strictEqual(saveGrossP(l), 33000);
+  assert.deepStrictEqual(r.prefillLine(331.05, 3), { quantity: '3', price: '110.35' });
+});
+test('prefill line: qty 3 for ₹100 keeps ₹100 (no 33.33 × 3 = 99.99)', () => {
+  const l = r.prefillLine(100, 3);
+  assert.strictEqual(saveGrossP(l), 10000);
+  assert.strictEqual(l.quantity, '1');
+  assert.strictEqual(l.price, '100');
+});
+test('prefill line: a half quantity that rounds still finds a price that saves the same', () => {
+  const l = r.prefillLine(16.67, 0.5); // 33.33 × 0.5 = 16.665 → 16.67 on the server
+  assert.strictEqual(saveGrossP(l), 1667);
+  assert.strictEqual(l.quantity, '0.5');
+});
+test('prefill line: no quantity counts as 1', () =>
+  assert.deepStrictEqual(r.prefillLine(50, 0), { quantity: '1', price: '50' }));
+test('prefill time: the noon default stays blank, a real time is kept', () => {
+  assert.strictEqual(r.prefillTime('12:00:00'), '');
+  assert.strictEqual(r.prefillTime('12:00'), '');
+  assert.strictEqual(r.prefillTime('14:30:00'), '14:30');
+  assert.strictEqual(r.prefillTime(null), '');
+  assert.strictEqual(r.prefillTime(''), '');
+});
+test('UPI note only when a top-up still has money (or this bill sits on one)', () => {
+  assert.strictEqual(r.hasTopupMoney([]), false);
+  assert.strictEqual(r.hasTopupMoney([{ sale_id: 7, amount_left: 0 }]), false);
+  assert.strictEqual(r.hasTopupMoney([{ sale_id: 7, amount_left: 120 }]), true);
+  assert.strictEqual(r.hasTopupMoney([{ sale_id: 7, amount_left: 0 }], { topupSaleId: 7, amount: 200 }), true);
+});
+test('start view: the oldest empty spare, else today and the active shop', () => {
+  assert.deepStrictEqual(r.startView({ open_older: 3, oldest: '2026-10-04', oldest_location_id: 2 }, '2026-11-30', 4), { month: '2026-10', locationId: 2 });
+  assert.deepStrictEqual(r.startView({ open_older: 0, oldest: null, oldest_location_id: null }, '2026-11-30', 4), { month: '2026-11', locationId: 4 });
+  assert.deepStrictEqual(r.startView(null, '2026-11-30', 4), { month: '2026-11', locationId: 4 });
+});
+test('older hint: says where the empty spares are, only when this view has none', () => {
+  const shops = [{ id: 2, name: 'Main Shop' }, { id: 4, name: 'Test Loc' }];
+  const sum = { open_older: 3, oldest: '2026-10-04', oldest_location_id: 2 };
+  assert.strictEqual(r.olderHint(sum, { month: '2026-11', locationId: 4, emptyCount: 0, shops }),
+    '3 empty spare bills are waiting. The oldest is from 4 Oct 2026 at Main Shop.');
+  assert.strictEqual(r.olderHint({ open_older: 1, oldest: '2026-11-03', oldest_location_id: 4 }, { month: '2026-12', locationId: 4, emptyCount: 0, shops }),
+    '1 empty spare bill is waiting, from 3 Nov 2026 at Test Loc.');
+  assert.strictEqual(r.olderHint(sum, { month: '2026-11', locationId: 4, emptyCount: 2, shops }), '');
+  assert.strictEqual(r.olderHint({ open_older: 0 }, { month: '2026-11', locationId: 4, emptyCount: 0, shops }), '');
+  assert.strictEqual(r.olderHint(sum, { month: '2026-10', locationId: 2, emptyCount: 0, shops }), '');
+});
+
 for (const t of tests) {
   try { t.fn(); console.log(`PASS ${t.name}`); } catch (e) { failed += 1; console.log(`FAIL ${t.name}\n  ${e.message}`); }
 }

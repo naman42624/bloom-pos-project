@@ -186,3 +186,52 @@ export function handBillBody(f) {
   if (time) body.time = time;
   return body;
 }
+
+// ─── Changing a paper bill: pre-fill ─────────────────────────
+const paiseText = (p) => (p % 100 === 0 ? String(p / 100) : (p / 100).toFixed(2));
+
+// A line's price each, so that saving it unchanged gives the same amount.
+// The server keeps the price to the paisa and rounds price × quantity; when
+// no price does that (₹100 for 3), the line comes back as 1 × the amount.
+export function prefillLine(gross, quantity) {
+  const q = Number(quantity) > 0 ? Number(quantity) : 1;
+  const grossP = Math.round((Number(gross) || 0) * 100);
+  const base = Math.round(grossP / q);
+  for (const p of [base, base - 1, base + 1]) {
+    if (p >= 0 && Math.round(p * q) === grossP) return { quantity: String(q), price: paiseText(p) };
+  }
+  return { quantity: '1', price: paiseText(grossP) };
+}
+
+// The stored time, blank when it is the 12:00 noon default
+export function prefillTime(t) {
+  const hhmm = String(t || '').slice(0, 5);
+  return hhmm === '12:00' ? '' : hhmm;
+}
+
+// Any money left on a close top-up (or this bill sits on one)
+export function hasTopupMoney(topups, current) {
+  return moneyPlaceOptions(topups, { method: 'cash', current }).some((o) => o.topupSaleId);
+}
+
+// ─── Where Spare bills opens ─────────────────────────────────
+export function startView(summary, today, activeLocationId) {
+  if (summary && Number(summary.open_older) > 0 && summary.oldest) {
+    return { month: monthOf(summary.oldest), locationId: summary.oldest_location_id != null ? Number(summary.oldest_location_id) : activeLocationId };
+  }
+  return { month: monthOf(today), locationId: activeLocationId };
+}
+
+// When the month on screen has nothing empty, say where the older ones are
+export function olderHint(summary, view) {
+  const n = Number(summary && summary.open_older) || 0;
+  const v = view || {};
+  if (!n || !summary.oldest || Number(v.emptyCount) > 0) return '';
+  const locId = summary.oldest_location_id != null ? Number(summary.oldest_location_id) : null;
+  if (monthOf(summary.oldest) === v.month && (locId == null || locId === Number(v.locationId))) return '';
+  const shop = locId == null ? null : (v.shops || []).find((l) => Number(l.id) === locId);
+  const where = `${dayMon(summary.oldest)} ${String(summary.oldest).slice(0, 4)}${shop && shop.name ? ` at ${shop.name}` : ''}`;
+  return n === 1
+    ? `1 empty spare bill is waiting, from ${where}.`
+    : `${n} empty spare bills are waiting. The oldest is from ${where}.`;
+}

@@ -554,6 +554,12 @@ check('list shows day D\'s spares newest day first; manager gets 403', async () 
   const sd = sum.body.data;
   assert(sum.body.success === true && sd && 'open_older' in sd && 'oldest' in sd, `summary shape ${JSON.stringify(sum.body)}`);
   assert(sum.status === 200 && Number(sd.open_older) >= 6 && sd.oldest && sd.oldest <= d, `summary ${sum.status} ${JSON.stringify(sum.body)}`);
+  {
+    const sdb = await getDb();
+    const first = await sdb.prepare("SELECT location_id, to_char(for_date, 'YYYY-MM-DD') AS d FROM bill_spares WHERE status = 'open' AND for_date < ? ORDER BY for_date, id LIMIT 1").get(todayStr());
+    assert(Number.isInteger(sd.oldest_location_id) && first && first.d === sd.oldest && Number(first.location_id) === sd.oldest_location_id,
+      `summary oldest_location_id ${JSON.stringify(sd)} vs ${JSON.stringify(first)}`);
+  }
 
   const mgr = mint(MANAGER_ID);
   for (const [m, p] of [['GET', `/bill-spares?location_id=${LOC}`], ['GET', '/bill-spares/summary'], ['POST', `/bill-spares/${t3.spD[0]}/link`], ['POST', `/bill-spares/${t3.spD[0]}/not-used`]]) {

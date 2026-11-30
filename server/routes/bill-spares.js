@@ -97,11 +97,20 @@ router.get('/', async (req, res, next) => {
 router.get('/summary', async (req, res, next) => {
   try {
     const db = await getDb();
+    const today = todayStr();
     const r = await db.prepare(`
       SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest
       FROM bill_spares WHERE status = 'open' AND for_date < ?
-    `).get(todayStr());
-    res.json({ success: true, data: { open_older: Number(r.n) || 0, oldest: r.oldest || null } });
+    `).get(today);
+    // The shop of the oldest empty spare, so the screen can open on it
+    const o = r.oldest ? await db.prepare(`
+      SELECT location_id FROM bill_spares WHERE status = 'open' AND for_date < ?
+      ORDER BY for_date, id LIMIT 1
+    `).get(today) : null;
+    res.json({ success: true, data: {
+      open_older: Number(r.n) || 0, oldest: r.oldest || null,
+      oldest_location_id: o && o.location_id != null ? Number(o.location_id) : null,
+    } });
   } catch (err) { next(err); }
 });
 

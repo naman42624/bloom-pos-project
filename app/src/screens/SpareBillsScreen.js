@@ -21,7 +21,7 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 import { bumpActivity } from '../hooks/useIdleLock';
 import { showAlert, showConfirm } from '../utils/alert';
 import { getShopTodayStr } from '../utils/datetime';
-import { spareActions, spareChip, dayMon, monthLabel, monthOf, shiftMonth, monthRange, lockFor } from '../utils/spareRules';
+import { spareActions, spareChip, dayMon, monthLabel, monthOf, shiftMonth, monthRange, lockFor, startView, olderHint } from '../utils/spareRules';
 import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../constants/theme';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -66,6 +66,29 @@ export default function SpareBillsScreen({ navigation, route }) {
   const [linking, setLinking] = useState(null);
   const [lockBusy, setLockBusy] = useState(false);
   const noticeTimer = useRef(null);
+  const [summary, setSummary] = useState(null);
+  // Opened with no day (dashboard, Reports, a reminder): start on the oldest
+  // empty spare's month and shop, so it never opens on an empty month
+  const [startReady, setStartReady] = useState(!!route?.params?.day);
+  useEffect(() => {
+    if (route?.params?.day) return;
+    let live = true;
+    api.getBillSpareSummary()
+      .then((r) => {
+        if (!live) return;
+        const sum = r?.data || null;
+        setSummary(sum);
+        if (sum && Number(sum.open_older) > 0) {
+          const v = startView(sum, today, null);
+          setMonth(v.month);
+          if (v.locationId) setLocationId(v.locationId);
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (live) setStartReady(true); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Opened again with a day (Sale Details' paper bill line): jump to it
   useEffect(() => {
@@ -86,25 +109,27 @@ export default function SpareBillsScreen({ navigation, route }) {
   }, [activeLocation?.id]);
 
   const load = useCallback(async (isRefresh) => {
-    if (!locationId) return;
+    if (!locationId || !startReady) return;
     const id = ++reqId.current;
     if (isRefresh) setRefreshing(true); else setLoading(true);
     setLoadError('');
     try {
       const { from, to } = monthRange(month, today);
-      const [sp, lk] = await Promise.all([
+      const [sp, lk, sm] = await Promise.all([
         api.getBillSpares({ location_id: locationId, from, to }),
         api.getBillLocks(),
+        api.getBillSpareSummary().catch(() => null),
       ]);
       if (id !== reqId.current) return;
       setDays(sp?.data?.days || []);
       setLocks(lk?.data || []);
+      if (sm?.data) setSummary(sm.data);
     } catch (err) {
       if (id === reqId.current) setLoadError(err?.message || "Couldn't load the spare bills. Check the connection and try again.");
     } finally {
       if (id === reqId.current) { setLoading(false); setRefreshing(false); }
     }
-  }, [locationId, month, today]);
+  }, [locationId, month, today, startReady]);
 
   useFocusEffect(useCallback(() => { load(false); }, [load]));
   // The lock screen no longer blurs this screen, so refetch when it closes
@@ -130,10 +155,16 @@ export default function SpareBillsScreen({ navigation, route }) {
   const lock = useMemo(() => lockFor(locks, locationId, month), [locks, locationId, month]);
   const shopName = (shops.find((l) => Number(l.id) === Number(locationId)) || {}).name || '';
   const canNext = month < monthOf(today);
+  const showOlder = () => {
+    const v = startView(summary, today, locationId);
+    setMonth(v.month);
+    if (v.locationId) setLocationId(v.locationId);
+  };
   const emptyCount = useMemo(
     () => days.reduce((n, d) => n + d.spares.filter((s) => s.status === 'open').length, 0),
     [days]
   );
+  const hint = olderHint(summary, { month, locationId, emptyCount, shops });
 
   // A locked month can still open its sales, nothing else
   const actionsFor = (spare) => (lock ? spareActions(spare).filter((k) => k === 'open_sale') : spareActions(spare));
@@ -327,6 +358,16 @@ export default function SpareBillsScreen({ navigation, route }) {
         </View>
       )}
 
+      {!loading && !loadError && hint ? (
+        <View style={styles.hintBox}>
+          <Ionicons name="information-circle-outline" size={22} color={Colors.textSecondary} />
+          <Text style={styles.hintText}>{hint}</Text>
+          <TouchableOpacity onPress={showOlder} style={styles.lockBtn} accessibilityRole="button" accessibilityLabel="Show the oldest empty spare bills">
+            <Text style={styles.lockBtnText}>Show them</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
     </View>
   );
 
@@ -489,6 +530,8 @@ const styles = StyleSheet.create({
   },
   lockTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   lockSub: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
+  hintBox: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.warningLight, borderRadius: BorderRadius.md, padding: Spacing.md, marginBottom: Spacing.md },
+  hintText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
   lockBtn: { minHeight: 44, minWidth: 88, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   lockBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
   notice: { position: 'absolute', left: Spacing.md, right: Spacing.md, bottom: Spacing.md, maxWidth: 560, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.successLight, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.success, padding: Spacing.md, ...Shadows.md },
