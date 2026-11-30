@@ -645,6 +645,13 @@ class ApiService {
     return `${API_BASE_URL}/accounting/export.xlsx${this.accountingQueryString(params)}`;
   }
 
+  // The Accounting downloads (utils/accountingFiles.js) send the token as a
+  // header themselves: the file is saved by the browser or the file system,
+  // not read through request().
+  getAuthToken() {
+    return this.token;
+  }
+
   getSpareCandidates(spareId, q = '') {
     return this.request(`/bill-spares/${spareId}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   }

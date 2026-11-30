@@ -12,9 +12,12 @@
  *     shop (PR 2's start), else this month;
  *   - day / locationId: that day's month, that shop.
  * The old SpareBills route replaces itself with this one (tab 'spares').
+ *
+ * Under the top bar, on every tab: "Excel for accountant" and "All bills as
+ * PDF" (utils/accountingFiles.js), for the range and shop picked above.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, RefreshControl } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, RefreshControl, Platform } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
@@ -26,7 +29,12 @@ import SummaryTab from '../components/accounting/SummaryTab';
 import { showAlert, showConfirm } from '../utils/alert';
 import { getShopTodayStr } from '../utils/datetime';
 import { monthLabel, monthOf, lockFor, startView } from '../utils/spareRules';
-import { monthBounds, monthOfRange, canLock } from '../utils/accountingRules';
+import { monthBounds, monthOfRange, canLock, validRange, rangeLabel, excelFileName } from '../utils/accountingRules';
+import {
+  downloadExcel, openPrintWindow, printInWindow, shareBillsPdf, fetchAllBills, buildBillsPdfHtml,
+  isBigRange, bigRangeMessage, pdfFileTitle, FILE_ERROR, PRINT_HINT, POPUP_BLOCKED,
+} from '../utils/accountingFiles';
+import useSubmitGuard from '../hooks/useSubmitGuard';
 import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../constants/theme';
 
 const TABS = [
@@ -60,6 +68,9 @@ export default function AccountingScreen({ route }) {
   const wantsOldest = (q) => tabOf(q.tab) === 'spares' && !q.day && q.locationId == null;
   const [startReady, setStartReady] = useState(!wantsOldest(p));
   const startReq = useRef(0);
+  // The two downloads: 'excel' | 'pdf' while one is being made
+  const [fileBusy, setFileBusy] = useState(null);
+  const guardFile = useSubmitGuard();
 
   const startOnOldest = useCallback(() => {
     const id = ++startReq.current;
@@ -195,6 +206,76 @@ export default function AccountingScreen({ route }) {
     }
   };
 
+  // ─── The two downloads ───────────────────────────────────────
+  const filesOn = locationId !== undefined && !validRange(range);
+  // A failed request: the server's plain words, or the "check the internet" copy
+  const fileMessage = (err) => (err && err.status !== 0 && err.message) || FILE_ERROR;
+
+  const makeExcel = async () => {
+    if (!filesOn) return;
+    setFileBusy('excel');
+    try {
+      const fileName = excelFileName({ shopName, from: range.from, to: range.to });
+      await downloadExcel({
+        url: api.accountingExportUrl({ from: range.from, to: range.to, location_id: locationId }),
+        token: api.getAuthToken(),
+        fileName,
+      });
+      if (Platform.OS === 'web') say(`Excel saved to your downloads: ${fileName}`);
+    } catch (err) {
+      showAlert('Excel for accountant', err?.message || FILE_ERROR);
+    } finally {
+      setFileBusy(null);
+    }
+  };
+
+  const makePdf = async () => {
+    if (!filesOn) return;
+    const web = Platform.OS === 'web';
+    // On web the window opens inside the tap, before any await, or it is blocked
+    let win = web ? openPrintWindow() : null;
+    if (web && !win) {
+      showAlert('All bills as PDF', POPUP_BLOCKED);
+      return;
+    }
+    if (web) say(PRINT_HINT);
+    setFileBusy('pdf');
+    const q = { from: range.from, to: range.to, location_id: locationId };
+    const label = rangeLabel(range);
+    const shop = shopName;
+    // A big range asks first. On web the window is shut while asking and
+    // opened again by the Go ahead tap.
+    const askBig = (total) => new Promise((resolve) => {
+      if (win) { win.close(); win = null; }
+      showConfirm('All bills as PDF', bigRangeMessage(total), () => {
+        if (web) {
+          win = openPrintWindow();
+          if (!win) { showAlert('All bills as PDF', POPUP_BLOCKED); resolve(false); return; }
+          say(PRINT_HINT);
+        }
+        resolve(true);
+      }, { confirmLabel: 'Go ahead', onCancel: () => resolve(false) });
+    });
+    try {
+      const all = await fetchAllBills(
+        async (offset, limit) => (await api.getAccountingBills({ ...q, offset, limit }))?.data || {},
+        { onFirst: (total) => (isBigRange(total) ? askBig(total) : true) },
+      );
+      if (!all) return;
+      const html = buildBillsPdfHtml({
+        items: all.items, notUsed: all.notUsed, rangeLabel: label, shopName: shop,
+        title: pdfFileTitle({ shopName: shop, from: q.from, to: q.to }),
+      });
+      if (web) printInWindow(win, html);
+      else await shareBillsPdf(html);
+    } catch (err) {
+      if (win && !win.closed) win.close();
+      showAlert('All bills as PDF', fileMessage(err));
+    } finally {
+      setFileBusy(null);
+    }
+  };
+
   if (user?.role !== 'owner') {
     return <View style={styles.center}><Text style={styles.body}>Only the owner can see Accounting.</Text></View>;
   }
@@ -222,6 +303,29 @@ export default function AccountingScreen({ route }) {
         onUnlock={unlock}
         today={today}
       />
+      <View style={styles.files}>
+        {[
+          { key: 'excel', label: 'Excel for accountant', icon: 'grid-outline', run: makeExcel },
+          { key: 'pdf', label: 'All bills as PDF', icon: 'document-text-outline', run: makePdf },
+        ].map((b) => {
+          const busy = fileBusy === b.key;
+          const off = !filesOn || !!fileBusy;
+          return (
+            <TouchableOpacity
+              key={b.key}
+              onPress={guardFile(b.run)}
+              disabled={off}
+              style={[styles.fileBtn, off && !busy && styles.fileBtnOff]}
+              accessibilityRole="button"
+              accessibilityLabel={busy ? `${b.label}: making the file` : b.label}
+              accessibilityState={{ disabled: off, busy }}
+            >
+              {busy ? <ActivityIndicator color={Colors.primary} /> : <Ionicons name={b.icon} size={22} color={Colors.primary} />}
+              <Text style={styles.fileBtnText}>{busy ? 'Making the file…' : b.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
       <View style={styles.tabs} accessibilityRole="tablist">
         {TABS.map((t) => {
           const on = t.key === tab;
@@ -314,6 +418,10 @@ const styles = StyleSheet.create({
   errorText: { flex: 1, color: Colors.text, fontSize: FontSize.md },
   retryBtn: { minHeight: 44, minWidth: 88, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   retryText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
+  files: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginBottom: Spacing.md },
+  fileBtn: { flex: 1, minWidth: 150, minHeight: 56, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.sm, paddingHorizontal: Spacing.md, paddingVertical: Spacing.sm, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.surface },
+  fileBtnOff: { opacity: 0.4 },
+  fileBtnText: { flexShrink: 1, color: Colors.primary, fontSize: FontSize.md, fontWeight: '700', textAlign: 'center' },
   tabs: { flexDirection: 'row', gap: Spacing.xs, backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, padding: Spacing.xs, marginBottom: Spacing.md },
   tab: { flex: 1, minHeight: 48, borderRadius: BorderRadius.sm, alignItems: 'center', justifyContent: 'center' },
   tabOn: { backgroundColor: Colors.primary },
