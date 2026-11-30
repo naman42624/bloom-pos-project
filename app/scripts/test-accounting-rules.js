@@ -75,7 +75,7 @@ test('a 367-day range is refused with the server copy', () => {
   assert.strictEqual(r.validRange({ from: '2026-01-01', to: '2027-01-02' }), 'Pick a range of a year or less.');
 });
 test('start after end, a missing or a made-up date is refused in plain words', () => {
-  assert.strictEqual(r.validRange({ from: '2026-11-18', to: '2026-11-03' }), 'The start date must be on or before the end date.');
+  assert.strictEqual(r.validRange({ from: '2026-11-18', to: '2026-11-03' }), 'Pick a start date on or before the end date.');
   assert.strictEqual(r.validRange({ from: '', to: '2026-11-03' }), 'Pick both dates.');
   assert.strictEqual(r.validRange({ from: '2026-02-30', to: '2026-03-03' }), 'Pick both dates.');
   assert.strictEqual(r.validRange(null), 'Pick both dates.');
@@ -83,10 +83,10 @@ test('start after end, a missing or a made-up date is refused in plain words', (
 
 // ─── excelFileName ───────────────────────────────────────────
 test('file name: shop slug, or all-shops', () => {
-  assert.strictEqual(r.excelFileName({ shopName: 'Test Loc', from: '2026-11-01', to: '2026-11-30' }), 'test-loc-accounts-2026-11-01-to-2026-11-30.xlsx');
-  assert.strictEqual(r.excelFileName({ shopName: '  Rose & Lily (Main)! ', from: '2026-11-03', to: '2026-11-18' }), 'rose-lily-main-accounts-2026-11-03-to-2026-11-18.xlsx');
-  assert.strictEqual(r.excelFileName({ shopName: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
-  assert.strictEqual(r.excelFileName({ shopName: '', from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: 'Test Loc', locationId: 4, from: '2026-11-01', to: '2026-11-30' }), 'test-loc-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: '  Rose & Lily (Main)! ', locationId: 4, from: '2026-11-03', to: '2026-11-18' }), 'rose-lily-main-accounts-2026-11-03-to-2026-11-18.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: null, locationId: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: '', locationId: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
 });
 test('file name slug works like the server one', () => {
   assert.strictEqual(r.slug('Test Loc'), 'test-loc');
@@ -101,11 +101,23 @@ test('query: All shops sends no location_id; one shop sends its id', () => {
   assert.deepStrictEqual(r.accountingQuery({ from: '2026-11-01', to: '2026-11-30' }, 4), { from: '2026-11-01', to: '2026-11-30', location_id: 4 });
 });
 
+test('excelFileName: All shops only when no shop is picked; else name or shop-<id>', () => {
+  const d = { from: '2026-11-01', to: '2026-11-30' };
+  assert.strictEqual(r.excelFileName({ shopName: '', locationId: null, ...d }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: '', locationId: 4, ...d }), 'shop-4-accounts-2026-11-01-to-2026-11-30.xlsx', 'shop list failed');
+  assert.strictEqual(r.excelFileName({ shopName: '!!!', locationId: 4, ...d }), 'shop-4-accounts-2026-11-01-to-2026-11-30.xlsx', 'slugs to nothing');
+  assert.strictEqual(r.excelFileName({ shopName: 'Test Loc', locationId: 4, ...d }), 'test-loc-accounts-2026-11-01-to-2026-11-30.xlsx');
+});
+
 // ─── canLock ─────────────────────────────────────────────────
 const NOV = { from: '2026-11-01', to: '2026-11-30' };
 test('Lock month works once the shop, the start view and the locks are loaded', () => {
-  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: true, range: NOV }), true);
-  assert.strictEqual(r.canLock({ locationId: null, startReady: true, locksLoaded: true, range: NOV }), true, 'All shops is a choice');
+  assert.strictEqual(r.canLock({ locationId: 4, shopsLoaded: true, startReady: true, locksLoaded: true, range: NOV }), true);
+  assert.strictEqual(r.canLock({ locationId: null, shopsLoaded: true, startReady: true, locksLoaded: true, range: NOV }), true, 'All shops is a choice');
+});
+test('Lock month stays off while the shop list has not loaded (or failed)', () => {
+  assert.strictEqual(r.canLock({ locationId: 4, shopsLoaded: false, startReady: true, locksLoaded: true, range: NOV }), false);
+  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: true, range: NOV }), false);
 });
 test('Lock month waits while anything is still loading', () => {
   assert.strictEqual(r.canLock({ locationId: undefined, startReady: true, locksLoaded: true, range: NOV }), false, 'shops not loaded');
@@ -113,7 +125,7 @@ test('Lock month waits while anything is still loading', () => {
   assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: false, range: NOV }), false, 'locks not loaded');
 });
 test('Lock month needs one whole month', () => {
-  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: true, range: { from: '2026-11-03', to: '2026-11-18' } }), false);
+  assert.strictEqual(r.canLock({ locationId: 4, shopsLoaded: true, startReady: true, locksLoaded: true, range: { from: '2026-11-03', to: '2026-11-18' } }), false);
   assert.strictEqual(r.canLock(null), false);
 });
 

@@ -14,7 +14,7 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 import { buildInvoiceA4Html, buildCreditNoteHtml } from './invoiceHtml';
-import { slug } from './accountingRules';
+import { shopSlug } from './accountingRules';
 
 export const FILE_ERROR = "Couldn't make the file. Check the internet and try again.";
 export const PRINT_HINT = "Pick 'Save as PDF' in the print window.";
@@ -52,8 +52,8 @@ export function fileError(text) {
 }
 
 // The PDF's name (the print window's title is what "Save as PDF" offers)
-export function pdfFileTitle({ shopName, from, to }) {
-  return `${slug(shopName) || 'all-shops'}-bills-${from}-to-${to}`;
+export function pdfFileTitle({ shopName, locationId, from, to }) {
+  return `${shopSlug(shopName, locationId)}-bills-${from}-to-${to}`;
 }
 
 // The <style> and the <body> of one full bill document
@@ -111,10 +111,10 @@ const PAGE_CSS = `
 // One document for "All bills as PDF": a cover page (shop, range, how many
 // bills and credit notes, the Not used spares), then each item on its own
 // page in the given order. Pure.
-export function buildBillsPdfHtml({ items, notUsed, rangeLabel, shopName, title: docTitle } = {}) {
+export function buildBillsPdfHtml({ items, notUsed, rangeLabel, shopName, locationId, title: docTitle } = {}) {
   const list = Array.isArray(items) ? items : [];
   const spares = Array.isArray(notUsed) ? notUsed : [];
-  const shop = shopName ? String(shopName) : 'All shops';
+  const shop = shopName ? String(shopName) : (locationId == null || locationId === '' ? 'All shops' : `Shop ${locationId}`);
   const bills = list.filter((x) => x && x.kind === 'bill').length;
   const notes = list.filter((x) => x && x.kind === 'credit_note').length;
 

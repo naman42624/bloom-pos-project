@@ -161,7 +161,7 @@ export default function AccountingScreen({ route }) {
   const shopName = locationId == null ? '' : (shops.find((l) => Number(l.id) === Number(locationId)) || {}).name || '';
   // Locks are fetched once here; the panel reloads only its spares
   const afterLockChange = () => { loadLocks(); setReloadKey((k) => k + 1); };
-  const lockEnabled = canLock({ locationId, startReady, locksLoaded, range });
+  const lockEnabled = canLock({ locationId, shopsLoaded: shops.length > 0, startReady, locksLoaded, range });
 
   const sendLock = async (confirm) => {
     setLockBusy(true);
@@ -215,7 +215,7 @@ export default function AccountingScreen({ route }) {
     if (!filesOn) return;
     setFileBusy('excel');
     try {
-      const fileName = excelFileName({ shopName, from: range.from, to: range.to });
+      const fileName = excelFileName({ shopName, locationId, from: range.from, to: range.to });
       await downloadExcel({
         url: api.accountingExportUrl({ from: range.from, to: range.to, location_id: locationId }),
         token: api.getAuthToken(),
@@ -263,8 +263,8 @@ export default function AccountingScreen({ route }) {
       );
       if (!all) return;
       const html = buildBillsPdfHtml({
-        items: all.items, notUsed: all.notUsed, rangeLabel: label, shopName: shop,
-        title: pdfFileTitle({ shopName: shop, from: q.from, to: q.to }),
+        items: all.items, notUsed: all.notUsed, rangeLabel: label, shopName: shop, locationId,
+        title: pdfFileTitle({ shopName: shop, locationId, from: q.from, to: q.to }),
       });
       if (web) printInWindow(win, html);
       else await shareBillsPdf(html);

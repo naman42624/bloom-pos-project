@@ -233,16 +233,23 @@ test('copy for the web print and a blocked pop-up', () => {
   assert.strictEqual(f.POPUP_BLOCKED, 'Allow pop-ups for this site, then try again.');
 });
 test('the Excel file name: shop slug or all-shops', () => {
-  assert.strictEqual(r.excelFileName({ shopName: 'Test Loc', from: '2026-11-01', to: '2026-11-30' }), 'test-loc-accounts-2026-11-01-to-2026-11-30.xlsx');
-  assert.strictEqual(r.excelFileName({ shopName: '', from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: 'Test Loc', locationId: 4, from: '2026-11-01', to: '2026-11-30' }), 'test-loc-accounts-2026-11-01-to-2026-11-30.xlsx');
+  assert.strictEqual(r.excelFileName({ shopName: '', locationId: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-accounts-2026-11-01-to-2026-11-30.xlsx');
 });
 test('the document title: given, else shop and range', () => {
   assert.ok(build({ title: 'test-loc-bills-2026-11-01-to-2026-11-30' }).includes('<title>test-loc-bills-2026-11-01-to-2026-11-30</title>'));
   assert.ok(build().includes('<title>Bills · Test Loc · November 2026</title>'));
 });
 test('pdfFileTitle: shop slug or all-shops', () => {
-  assert.strictEqual(f.pdfFileTitle({ shopName: 'Test Loc', from: '2026-11-01', to: '2026-11-30' }), 'test-loc-bills-2026-11-01-to-2026-11-30');
-  assert.strictEqual(f.pdfFileTitle({ shopName: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-bills-2026-11-01-to-2026-11-30');
+  assert.strictEqual(f.pdfFileTitle({ shopName: 'Test Loc', locationId: 4, from: '2026-11-01', to: '2026-11-30' }), 'test-loc-bills-2026-11-01-to-2026-11-30');
+  assert.strictEqual(f.pdfFileTitle({ shopName: null, locationId: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-bills-2026-11-01-to-2026-11-30');
+});
+test('shop list failed: title says shop-<id>, cover says Shop <id>; All shops only without a shop', () => {
+  assert.strictEqual(f.pdfFileTitle({ shopName: '', locationId: 4, from: '2026-11-01', to: '2026-11-30' }), 'shop-4-bills-2026-11-01-to-2026-11-30');
+  assert.strictEqual(f.pdfFileTitle({ shopName: '', locationId: null, from: '2026-11-01', to: '2026-11-30' }), 'all-shops-bills-2026-11-01-to-2026-11-30');
+  assert.ok(build({ shopName: '', locationId: 4 }).includes('<h1>Shop 4</h1>'));
+  assert.ok(!build({ shopName: '', locationId: 4 }).includes('All shops'));
+  assert.ok(build({ shopName: '', locationId: null }).includes('<h1>All shops</h1>'));
 });
 
 (async () => {

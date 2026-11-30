@@ -10,6 +10,7 @@ const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MAX_DAYS = 366; // same as the server
 
 export const RANGE_MESSAGE = 'Pick a range of a year or less.';
+export const ORDER_MESSAGE = 'Pick a start date on or before the end date.'; // same as the server
 
 function isRealDay(s) {
   const m = DAY_RE.exec(String(s || ''));
@@ -48,7 +49,7 @@ export function rangeLabel(range) {
 // null when the server will take the range, else what to fix, in plain words
 export function validRange(range) {
   if (!range || !isRealDay(range.from) || !isRealDay(range.to)) return 'Pick both dates.';
-  if (range.from > range.to) return 'The start date must be on or before the end date.';
+  if (range.from > range.to) return ORDER_MESSAGE;
   const days = Math.round((Date.parse(`${range.to}T00:00:00Z`) - Date.parse(`${range.from}T00:00:00Z`)) / 86400000) + 1;
   if (days > MAX_DAYS) return RANGE_MESSAGE;
   return null;
@@ -59,9 +60,17 @@ export function slug(name) {
   return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-// '<shop>-accounts-<from>-to-<to>.xlsx', shop = name slug or 'all-shops'
-export function excelFileName({ shopName, from, to }) {
-  return `${slug(shopName) || 'all-shops'}-accounts-${from}-to-${to}.xlsx`;
+// What names the shop in a file: 'all-shops' only for All shops (no
+// locationId); else the name's slug, or 'shop-<id>' when the name is empty
+// (the shop list failed to load) or slugs to nothing. Same as the server.
+export function shopSlug(shopName, locationId) {
+  if (locationId == null || locationId === '') return 'all-shops';
+  return slug(shopName) || `shop-${locationId}`;
+}
+
+// '<shop>-accounts-<from>-to-<to>.xlsx'
+export function excelFileName({ shopName, locationId, from, to }) {
+  return `${shopSlug(shopName, locationId)}-accounts-${from}-to-${to}.xlsx`;
 }
 
 // Query for /api/accounting/*: All shops (null) sends no location_id
@@ -71,12 +80,12 @@ export function accountingQuery(range, locationId) {
   return q;
 }
 
-// Lock month only once the shop list, the start view and the locks are
+// Lock month only once the shop list (shopsLoaded), the start view and the locks are
 // loaded (locationId undefined = shops not loaded; null = All shops), and
 // only for one whole month
 export function canLock(state) {
   const st = state || {};
-  return st.locationId !== undefined && !!st.startReady && !!st.locksLoaded && !!monthOfRange(st.range);
+  return st.locationId !== undefined && !!st.shopsLoaded && !!st.startReady && !!st.locksLoaded && !!monthOfRange(st.range);
 }
 
 // ─── Bills tab ───────────────────────────────────────────────
