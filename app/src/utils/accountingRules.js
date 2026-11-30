@@ -113,7 +113,7 @@ export function numberAction(row) {
 const toP = (n) => Math.round((Number(n) || 0) * 100);
 
 // One day of summary.days -> the lines shown: Cash, UPI, Other always;
-// Refunds, Due and Kept outside register only when not 0
+// Refunds, Due and Kept outside register (cash, UPI) only when not 0
 export function dayMoneyLines(d) {
   const x = d || {};
   const out = [
@@ -123,8 +123,9 @@ export function dayMoneyLines(d) {
   ];
   if (toP(x.refunds)) out.push({ key: 'refunds', label: 'Refunds', amount: Number(x.refunds) });
   if (toP(x.due)) out.push({ key: 'due', label: 'Due', amount: Number(x.due) });
-  const outsideP = toP(x.outside_cash) + toP(x.outside_upi);
-  if (outsideP) out.push({ key: 'outside', label: 'Kept outside register', amount: outsideP / 100 });
+  // Cash and UPI kept apart, as the server and the workbook send them
+  if (toP(x.outside_cash)) out.push({ key: 'outside_cash', label: 'Kept outside register — cash', amount: Number(x.outside_cash) });
+  if (toP(x.outside_upi)) out.push({ key: 'outside_upi', label: 'Kept outside register — UPI', amount: Number(x.outside_upi) });
   return out;
 }
 
@@ -137,4 +138,18 @@ export function b2bTotals(rows) {
   const p = { taxable: 0, cgst: 0, sgst: 0, total: 0 };
   for (const r of rows || []) for (const k of Object.keys(p)) p[k] += toP(r[k]);
   return { count: (rows || []).length, taxable: p.taxable / 100, cgst: p.cgst / 100, sgst: p.sgst / 100, total: p.total / 100 };
+}
+
+// ₹ for Accounting: en-IN grouping, exactly 2 decimals ('₹1,23,456.10');
+// a negative amount reads '− ₹40.00'. Grouped by hand so every platform
+// prints the same (Hermes may ignore the en-IN locale).
+export function accountingRupees(n) {
+  const p = toP(n);
+  const abs = Math.abs(p);
+  const whole = String(Math.floor(abs / 100));
+  const paise = String(abs % 100).padStart(2, '0');
+  const last3 = whole.slice(-3);
+  const rest = whole.slice(0, -3);
+  const grouped = rest ? `${rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',')},${last3}` : last3;
+  return `${p < 0 ? '− ' : ''}₹${grouped}.${paise}`;
 }

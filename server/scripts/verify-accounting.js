@@ -844,6 +844,17 @@ check('bills: every bill and credit note in number order, views equal the invoic
   assert(cxcn && cxcn.status === 'Bill cancelled — not in totals', `cancelled-bill credit note ${cxcn && cxcn.status}`);
 });
 
+check('numbers: a credit note on a later-cancelled bill says so; a normal one keeps its own status', async () => {
+  const owner = await loginOwner();
+  const rows = await numbers(owner.token, `${OCT}&location_id=${t.shop}`);
+  const cx = rows.find((r) => r.number === t.cxCn);
+  assert(cx && cx.kind === 'credit_note' && cx.status === 'Bill cancelled — not in totals', `cancelled-bill credit note ${JSON.stringify(cx && cx.status)}`);
+  const normal = rows.find((r) => r.number === t.creditNote);
+  assert(normal && normal.status === `Credit note against ${t.s3Number}`, `normal credit note ${JSON.stringify(normal && normal.status)}`);
+  const only = await numbers(owner.token, `${OCT}&location_id=${t.shop}&kind=credit_note`);
+  assert(only.find((r) => r.number === t.cxCn).status === cx.status, 'the kind filter keeps the status');
+});
+
 check('bills: paging by limit and offset, limit clamped to 500, bad paging gets plain 400', async () => {
   const owner = await loginOwner();
   const base = `${OCT}&location_id=${t.shop}`;

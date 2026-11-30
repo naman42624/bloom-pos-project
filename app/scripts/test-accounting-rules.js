@@ -166,15 +166,22 @@ test('money by day: cash, UPI and other always; due and outside only when not 0'
     { key: 'other', label: 'Other', amount: 0 },
   ]);
 });
-test('money by day: refunds, due and Kept outside register (cash + UPI, in paise)', () => {
+test('money by day: refunds, due, and outside-register cash and UPI apart, as the server sends them', () => {
   assert.deepStrictEqual(r.dayMoneyLines({ ...D, refunds: 20, due: 30, outside_cash: 0.1, outside_upi: 0.2 }), [
     { key: 'cash', label: 'Cash', amount: 100 },
     { key: 'upi', label: 'UPI', amount: 50.5 },
     { key: 'other', label: 'Other', amount: 0 },
     { key: 'refunds', label: 'Refunds', amount: 20 },
     { key: 'due', label: 'Due', amount: 30 },
-    { key: 'outside', label: 'Kept outside register', amount: 0.3 },
+    { key: 'outside_cash', label: 'Kept outside register — cash', amount: 0.1 },
+    { key: 'outside_upi', label: 'Kept outside register — UPI', amount: 0.2 },
   ]);
+});
+test('money by day: each outside-register line only when not 0', () => {
+  const keys = (d) => r.dayMoneyLines({ ...D, ...d }).map((l) => l.key);
+  assert.deepStrictEqual(keys({ outside_cash: 500 }), ['cash', 'upi', 'other', 'outside_cash']);
+  assert.deepStrictEqual(keys({ outside_upi: 70 }), ['cash', 'upi', 'other', 'outside_upi']);
+  assert.deepStrictEqual(keys({ outside_cash: 0.001 }), ['cash', 'upi', 'other']);
 });
 test('money by day: newest first', () => {
   const out = r.daysNewestFirst([{ day: '2026-11-01' }, { day: '2026-11-03' }, { day: '2026-11-02' }]).map((d) => d.day);
@@ -189,6 +196,22 @@ test('business bills add up in paise', () => {
     { taxable: 0.2, cgst: 0.01, sgst: 0.01, total: 0.22 },
   ]), { count: 2, taxable: 0.3, cgst: 0.21, sgst: 0.21, total: 0.72 });
   assert.deepStrictEqual(r.b2bTotals(null), { count: 0, taxable: 0, cgst: 0, sgst: 0, total: 0 });
+});
+
+// ─── accountingRupees ────────────────────────────────────────
+test('rupees: en-IN grouping and exactly 2 decimals', () => {
+  assert.strictEqual(r.accountingRupees(123456.1), '₹1,23,456.10');
+  assert.strictEqual(r.accountingRupees(40), '₹40.00');
+  assert.strictEqual(r.accountingRupees(0.95), '₹0.95');
+  assert.strictEqual(r.accountingRupees(10000000), '₹1,00,00,000.00');
+  assert.strictEqual(r.accountingRupees(285.705), '₹285.71');
+});
+test('rupees: zero, missing and negative', () => {
+  assert.strictEqual(r.accountingRupees(0), '₹0.00');
+  assert.strictEqual(r.accountingRupees(null), '₹0.00');
+  assert.strictEqual(r.accountingRupees('x'), '₹0.00');
+  assert.strictEqual(r.accountingRupees(-40), '− ₹40.00');
+  assert.strictEqual(r.accountingRupees(-0.001), '₹0.00');
 });
 
 let failed = 0;

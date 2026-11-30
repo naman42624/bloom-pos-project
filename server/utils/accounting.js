@@ -20,6 +20,7 @@ const { SIGNED_AMOUNT } = require('./expense-book');
 const RANGE_MESSAGE = 'Pick a range of a year or less.';
 const SHOP_MESSAGE = 'Pick a shop from the list.';
 const NO_GSTIN_HEADING = 'No GSTIN — not in any return';
+const CN_CANCELLED_STATUS = 'Bill cancelled — not in totals';
 const MAX_DAYS = 366;
 const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const PROCESSED = "COALESCE(r.status, 'processed') = 'processed'";
@@ -179,6 +180,14 @@ async function refundsInRange(db, range) {
   }));
 }
 
+// A credit note's status, shared by the number list, the bills PDF and the
+// workbook: one on a sale cancelled later is listed but counted nowhere.
+// refund: a refundsInRange row ({ sale_cancelled, against_invoice }).
+function creditNoteStatus(refund) {
+  if (refund.sale_cancelled) return CN_CANCELLED_STATUS;
+  return refund.against_invoice ? `Credit note against ${refund.against_invoice}` : 'Credit note';
+}
+
 // "B4INV/2627/0012" -> { prefix: "B4INV/2627", n: 12 }
 function splitNumber(num) {
   const s = String(num || '');
@@ -269,7 +278,7 @@ async function numbersInRange(db, range, loaded = null) {
       kind: 'credit_note',
       number: r.credit_note_number,
       day: r.day,
-      status: r.against_invoice ? `Credit note against ${r.against_invoice}` : 'Credit note',
+      status: creditNoteStatus(r),
       sale_id: r.sale_id,
       spare_id: null,
       customer: r.customer,
@@ -633,6 +642,6 @@ async function summary(db, range) {
 module.exports = {
   parseRange, countedSales, refundsInRange, numbersInRange, filterNumbers, summary,
   summaryWithRows, creditNoteTaxes, numberRanges, cleanGstin,
-  compareNumbers, splitNumber, addDays,
-  RANGE_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING,
+  compareNumbers, splitNumber, addDays, creditNoteStatus,
+  RANGE_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING, CN_CANCELLED_STATUS,
 };

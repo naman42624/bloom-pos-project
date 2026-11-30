@@ -80,19 +80,12 @@ router.get('/bills', async (req, res, next) => {
     const docs = rows.filter((r) => r.kind === 'bill' || r.kind === 'credit_note');
     const page = docs.slice(offset, offset + limit);
 
-    // A credit note on a cancelled bill is still listed, and says so
-    const cnSaleIds = [...new Set(page.filter((r) => r.kind === 'credit_note').map((r) => r.sale_id))];
-    const cancelled = new Set();
-    if (cnSaleIds.length) {
-      const found = await db.prepare(`SELECT id FROM sales WHERE status = 'cancelled' AND id IN (${cnSaleIds.map(() => '?').join(', ')})`).all(...cnSaleIds);
-      for (const f of found) cancelled.add(Number(f.id));
-    }
     const items = [];
     for (const r of page) {
       const view = r.kind === 'bill' ? await buildInvoiceView(db, r.sale_id) : await buildCreditNoteView(db, r.sale_id);
       if (!view) continue;
-      const status = r.kind === 'credit_note' && cancelled.has(Number(r.sale_id)) ? 'Bill cancelled — not in totals' : r.status;
-      items.push({ kind: r.kind, number: r.number, status, view });
+      // status from numbersInRange (acc.creditNoteStatus for credit notes)
+      items.push({ kind: r.kind, number: r.number, status: r.status, view });
     }
     const not_used = offset === 0
       ? rows.filter((r) => r.kind === 'spare' && r.status === 'Not used').map((r) => ({ number: r.number, day: r.day, note: r.note || null }))

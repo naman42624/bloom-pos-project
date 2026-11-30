@@ -15,9 +15,9 @@ import { View, Text, StyleSheet, FlatList, TouchableOpacity, ActivityIndicator, 
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
-import { dayMoneyLines, daysNewestFirst, b2bTotals } from '../../utils/accountingRules';
+import { dayMoneyLines, daysNewestFirst, b2bTotals, accountingRupees } from '../../utils/accountingRules';
 import { dayMon } from '../../utils/spareRules';
-import { rupees } from '../../utils/helperCash';
+const rupees = accountingRupees;
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
 const LOAD_ERROR = "Couldn't load the summary. Check the internet and try again.";
@@ -114,7 +114,7 @@ export default function SummaryTab({ from, to, locationId, reloadKey = 0, header
         ) : null}
         {b.credit_notes && b.credit_notes.count > 0 ? (
           <View style={styles.block}>
-            <Line label={`Credit notes · ${b.credit_notes.count}`} value={`− ${rupees(b.credit_notes.amount)}`} />
+            <Line label={`Credit notes · ${b.credit_notes.count}`} value={rupees(-b.credit_notes.amount)} />
             <Text style={styles.taxText}>{taxLine(b.credit_notes)}</Text>
           </View>
         ) : null}
@@ -181,7 +181,7 @@ export default function SummaryTab({ from, to, locationId, reloadKey = 0, header
         <View style={styles.dayCard}>
           <Line label={`${dayTitle(d.day)} · ${plural(d.count, 'sale', 'sales')}`} value="" strong />
           {dayMoneyLines(d).map((l) => (
-            <Line key={l.key} label={l.label} value={l.key === 'refunds' ? `− ${rupees(l.amount)}` : rupees(l.amount)} />
+            <Line key={l.key} label={l.label} value={rupees(l.key === 'refunds' ? -l.amount : l.amount)} />
           ))}
         </View>
       )}

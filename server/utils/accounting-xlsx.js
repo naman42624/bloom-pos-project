@@ -199,7 +199,7 @@ async function buildExport(db, range) {
   const cnRows = refunds.map((r) => {
     const x = cnTaxAll.get(r.id) || {};
     return [r.credit_note_number, dayValue(r.day), r.against_invoice || '', r.shop, r.customer || '',
-      x.taxable || 0, x.cgst || 0, x.sgst || 0, r.amount, r.sale_cancelled ? 'Bill cancelled — not in totals' : 'Issued'];
+      x.taxable || 0, x.cgst || 0, x.sgst || 0, r.amount, r.sale_cancelled ? acc.CN_CANCELLED_STATUS : 'Issued'];
   });
   tableSheet(wb, 'Credit notes', cnCols, cnRows, { sumFrom: cnRows.filter((_, i) => !refunds[i].sale_cancelled) });
 

@@ -5,9 +5,9 @@
  * GET /accounting/numbers. A search box (number, name or GSTIN) and kind
  * chips filter on the server.
  *
- * A tap opens what the row is, the same way Sale Details does:
- *   - a bill: the A4 bill (print or save as PDF), printSaleBill;
- *   - a credit note: printCreditNote;
+ * A tap opens:
+ *   - a bill (paper or cancelled too) or a credit note: Sale Details for its
+ *     sale, which has the A4 bill, the credit note and print (ruling R17);
  *   - an empty spare: onOpenSpare(row), which shows its sheet on the Spares tab.
  *
  * Props: from, to, locationId (null = all shops; the screen never mounts
@@ -18,15 +18,12 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TextInput, TouchableOpacity, Pressable, ActivityIndicator, RefreshControl } from 'react-native';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
-import useSubmitGuard from '../../hooks/useSubmitGuard';
-import { printSaleBill, printCreditNote } from '../../utils/printHelpers';
-import { numberLabel, numberAction } from '../../utils/accountingRules';
+import { numberLabel, numberAction, accountingRupees } from '../../utils/accountingRules';
 import { dayMon } from '../../utils/spareRules';
-import { rupees } from '../../utils/helperCash';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
 const KINDS = [
@@ -50,7 +47,7 @@ const LOAD_ERROR = "Couldn't load the bills. Check the internet and try again.";
 
 export default function BillsTab({ from, to, locationId, reloadKey = 0, header = null, onRefresh, onOpenSpare, filter, onFilter }) {
   const { locked } = useAuth();
-  const guard = useSubmitGuard();
+  const navigation = useNavigation();
   const reqId = useRef(0);
   const [q, setQ] = useState(filter?.q || '');
   const [qSent, setQSent] = useState((filter?.q || '').trim());
@@ -60,7 +57,6 @@ export default function BillsTab({ from, to, locationId, reloadKey = 0, header =
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-  const [opening, setOpening] = useState(null); // the number being opened
 
   // Search waits for a pause in typing
   useEffect(() => {
@@ -100,38 +96,32 @@ export default function BillsTab({ from, to, locationId, reloadKey = 0, header =
     wasLocked.current = locked;
   }, [locked, load]);
 
-  const openRow = guard(async (row) => {
+  const openRow = (row) => {
     const what = numberAction(row);
-    if (what === 'spare') { onOpenSpare && onOpenSpare(row); return; }
-    if (!what) return;
-    setOpening(row.number);
-    try {
-      if (what === 'bill') await printSaleBill(row.sale_id, { a4: true });
-      else await printCreditNote(row.sale_id);
-    } finally {
-      setOpening(null);
-    }
-  });
+    if (what === 'spare') { if (onOpenSpare) onOpenSpare(row); return; }
+    if (what) navigation.navigate('SaleDetail', { saleId: row.sale_id });
+  };
 
   const renderRow = ({ item: row }) => {
     const label = numberLabel(row);
     const tone = TONES[label.tone] || TONES.not_used;
     const action = numberAction(row);
-    const busy = opening === row.number;
+    // A credit note takes money back: shown with a minus, as on Summary
+    const total = row.total == null ? '' : accountingRupees(row.kind === 'credit_note' ? -Number(row.total) : row.total);
     const who = row.business || row.customer || '—';
     return (
       <Pressable
         onPress={() => openRow(row)}
-        disabled={!action || !!opening}
+        disabled={!action}
         accessibilityRole="button"
-        accessibilityLabel={`${label.title} ${row.number}, ${dayMon(row.day)}, ${who}${row.total != null ? `, ${rupees(row.total)}` : ''}, ${label.status}`}
-        accessibilityState={{ disabled: !action, busy }}
+        accessibilityLabel={`${label.title} ${row.number}, ${dayMon(row.day)}, ${who}${total ? `, ${total}` : ''}, ${label.status}`}
+        accessibilityState={{ disabled: !action }}
         style={({ pressed }) => [styles.row, pressed && action && { opacity: 0.6 }]}
       >
         <View style={styles.rowMain}>
           <View style={styles.rowTop}>
             <Text style={styles.number}>{row.number}</Text>
-            {row.total != null ? <Text style={styles.total}>{rupees(row.total)}</Text> : null}
+            {total ? <Text style={styles.total}>{total}</Text> : null}
           </View>
           <Text style={styles.sub}>
             {label.title} · {dayMon(row.day)}{locationId == null && row.shop ? ` · ${row.shop}` : ''}
@@ -142,7 +132,7 @@ export default function BillsTab({ from, to, locationId, reloadKey = 0, header =
             <Text style={styles.chipText}>{label.status}</Text>
           </View>
         </View>
-        {busy ? <ActivityIndicator color={Colors.primary} /> : (action ? <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} /> : null)}
+        {action ? <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} /> : null}
       </Pressable>
     );
   };

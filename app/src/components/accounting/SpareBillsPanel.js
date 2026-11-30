@@ -160,10 +160,14 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
   // Asked to open one spare (a tap on the Bills tab): once the list is in
   useEffect(() => {
     if (openSpareId == null || loading || loadError) return;
+    let found = null;
     for (const d of days) {
       const s = d.spares.find((x) => Number(x.id) === Number(openSpareId));
-      if (s) { openSheet({ ...s, for_date: d.for_date, location_id: d.location_id }); break; }
+      if (s) { found = { ...s, for_date: d.for_date, location_id: d.location_id }; break; }
     }
+    // Used or marked Not used since the Bills list loaded
+    if (found && found.status === 'open') openSheet(found);
+    else say('That spare has changed. Pull down to refresh.');
     if (onSpareOpened) onSpareOpened();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openSpareId, loading, loadError, days]);
