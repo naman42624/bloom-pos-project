@@ -8,7 +8,6 @@
  */
 const ExcelJS = require('exceljs');
 const acc = require('./accounting');
-const { SIGNED_AMOUNT } = require('./expense-book');
 
 const MONEY = '₹#,##0.00';
 const P = (n) => Math.round((Number(n) || 0) * 100);
@@ -20,6 +19,14 @@ const idList = (ids) => `{${ids.map((i) => Number(i)).join(',')}}`;
 const money = (header, width = 14) => ({ header, width, money: true });
 const qty = (header, width = 10) => ({ header, width, qty: true });
 const text = (header, width = 18) => ({ header, width });
+const date = (header, width = 12) => ({ header, width, date: true });
+
+// 'YYYY-MM-DD' -> a real Excel date (UTC midnight, so no day slips)
+const DATE_FMT = 'dd-mm-yyyy';
+function dayValue(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s || ''));
+  return m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : (s || '');
+}
 
 function sumRows(cols, rows) {
   return cols.map((c, i) => {
@@ -32,7 +39,10 @@ function sumRows(cols, rows) {
 
 function writeRow(ws, values, cols, style) {
   const row = ws.addRow(values);
-  cols.forEach((c, i) => { if (c.money) row.getCell(i + 1).numFmt = MONEY; });
+  cols.forEach((c, i) => {
+    if (c.money) row.getCell(i + 1).numFmt = MONEY;
+    else if (c.date && values[i] instanceof Date) row.getCell(i + 1).numFmt = DATE_FMT;
+  });
   if (style) row.font = style;
   return row;
 }
@@ -77,24 +87,6 @@ async function billDetails(db, saleIds) {
   return by;
 }
 
-async function expenseRows(db, range) {
-  const params = [range.from, range.to];
-  let where = 'e.expense_date >= ? AND e.expense_date <= ?';
-  if (range.locationId) { where += ' AND e.location_id = ?'; params.push(range.locationId); }
-  const rows = await db.prepare(`
-    SELECT to_char(e.expense_date, 'YYYY-MM-DD') AS day, COALESCE(ei.name, e.category, 'Other') AS head,
-           e.description, ${SIGNED_AMOUNT} AS amount, COALESCE(pb.name, cu.name, '') AS paid_by, l.name AS shop
-    FROM expenses e
-    LEFT JOIN expense_items ei ON ei.id = e.item_id
-    LEFT JOIN users pb ON pb.id = e.paid_by_user_id
-    LEFT JOIN users cu ON cu.id = e.created_by
-    LEFT JOIN locations l ON l.id = e.location_id
-    WHERE ${where}
-    ORDER BY e.expense_date, e.id
-  `).all(...params);
-  return rows;
-}
-
 const PAY_LABEL = { cash: 'Cash', upi: 'UPI', card: 'Card', credit: 'Credit', cod: 'COD' };
 const payText = (methods) => methods.map((m) => PAY_LABEL[m] || m).join(', ');
 
@@ -102,7 +94,7 @@ function slug(name) {
   return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-function addGstSheet(wb, data, numberRows) {
+function addGstSheet(wb, data, numberRows, gstinOfLocation) {
   const ws = wb.addWorksheet('GST summary');
   [22, 16, 18, 14, 14, 14, 14, 14, 14].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
   ws.views = [{ state: 'frozen', xSplit: 0, ySplit: 1 }];
@@ -116,8 +108,8 @@ function addGstSheet(wb, data, numberRows) {
 
     title('B2B', 12);
     writeTable(ws,
-      [text('Number'), text('Date'), text('Buyer GSTIN'), text('Buyer'), money('Taxable'), money('CGST'), money('SGST'), money('Total')],
-      g.b2b.map((x) => [x.number, x.day, x.buyer_gstin, x.buyer_legal_name || '', x.taxable, x.cgst, x.sgst, x.total]));
+      [text('Number'), date('Date'), text('Buyer GSTIN'), text('Buyer'), money('Taxable'), money('CGST'), money('SGST'), money('Total')],
+      g.b2b.map((x) => [x.number, dayValue(x.day), x.buyer_gstin, x.buyer_legal_name || '', x.taxable, x.cgst, x.sgst, x.total]));
     gap();
 
     title('B2C (by rate)', 12);
@@ -137,10 +129,11 @@ function addGstSheet(wb, data, numberRows) {
     gap();
 
     title('Document summary', 12);
-    const mine = acc.numberRanges(numberRows.filter((r) => g.shops.includes(r.shop)));
+    // This block's own numbers: by the shop's location id, through its GSTIN
+    const mine = acc.numberRanges(numberRows.filter((r) => (gstinOfLocation.get(r.location_id) || null) === g.gstin));
     writeTable(ws,
-      [text('Series'), text('First'), text('Last'), qty('Count'), qty('Not used')],
-      mine.map((x) => [x.prefix, x.first, x.last, x.count, x.not_used]));
+      [text('Series'), text('First'), text('Last'), qty('Count'), qty('Not used'), qty('Cancelled')],
+      mine.map((x) => [x.prefix, x.first, x.last, x.count, x.not_used, x.cancelled]));
     gap();
 
     title('Credit notes', 12);
@@ -148,33 +141,38 @@ function addGstSheet(wb, data, numberRows) {
     writeTable(ws,
       [text('Credit notes'), qty('Count'), money('Taxable'), money('CGST'), money('SGST'), money('Amount')],
       [['Credit notes', cn.count, cn.taxable, cn.cgst, cn.sgst, cn.amount]]);
+    gap();
+
+    // Every counted sale of the block at its full total, so the sheet agrees
+    // with Day-wise sales (cash + UPI + other + due) for the same shops
+    writeRow(ws, ['Block total (all sales)', g.total], [text(''), money('')], BOLD);
   });
   if (!data.gst.length) ws.addRow(['No shops in this range.']);
   return ws;
 }
 
 async function buildExport(db, range) {
-  const data = await acc.summary(db, range);
-  const numberRows = await acc.numbersInRange(db, range);
-  const refunds = (await acc.refundsInRange(db, range)).filter((r) => r.credit_note_number);
-  const cnTax = await acc.creditNoteTaxes(db, refunds);
-  const exp = await expenseRows(db, range);
+  // One load: the figures and the rows behind them
+  const { data, refunds: allRefunds, numbers: numberRows, expense_rows: exp } = await acc.summaryWithRows(db, range);
+  const refunds = allRefunds.filter((r) => r.credit_note_number);
+  const cnTaxAll = await acc.creditNoteTaxes(db, refunds);
   const details = await billDetails(db, [...new Set(numberRows.filter((r) => r.kind === 'bill' && r.sale_id).map((r) => r.sale_id))]);
+  const locs = await db.prepare('SELECT id, gst_number FROM locations').all();
+  const gstinOfLocation = new Map(locs.map((l) => [Number(l.id), acc.cleanGstin(l.gst_number)]));
 
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Petal';
   wb.created = new Date();
-
   const cnIdByNumber = new Map(refunds.map((r) => [r.credit_note_number, r.id]));
 
   // 1. Bill register: bills, Not used / empty spares and credit notes by number
   const regRows = numberRows.map((r) => {
     const d = r.kind === 'bill' ? details.get(r.sale_id) : null;
-    const tax = r.kind === 'credit_note' ? (cnTax.get(cnIdByNumber.get(r.number)) || {}) : {};
+    const tax = r.kind === 'credit_note' ? (cnTaxAll.get(cnIdByNumber.get(r.number)) || {}) : {};
     const issued = r.kind === 'bill' && r.status === 'Issued';
     return {
       cells: [
-        r.number, r.day, r.shop, r.customer || '', r.business || '', r.gstin || '',
+        r.number, dayValue(r.day), r.shop, r.customer || '', r.business || '', r.gstin || '',
         d ? Number(d.taxable) || 0 : (tax.taxable || 0),
         d ? Number(d.cgst) || 0 : (tax.cgst || 0),
         d ? Number(d.sgst) || 0 : (tax.sgst || 0),
@@ -185,7 +183,7 @@ async function buildExport(db, range) {
       issued,
     };
   });
-  const regCols = [text('Number', 20), text('Date', 12), text('Shop', 20), text('Customer', 22), text('Business', 22), text('GSTIN', 18),
+  const regCols = [text('Number', 20), date('Date'), text('Shop', 20), text('Customer', 22), text('Business', 22), text('GSTIN', 18),
     money('Taxable'), money('CGST'), money('SGST'), money('Total'), text('Payment', 14), text('Status', 34)];
   // The Total row adds issued bills only: a credit note or cancelled bill is not a sale
   tableSheet(wb, 'Bill register', regCols, regRows.map((x) => x.cells), {
@@ -193,33 +191,38 @@ async function buildExport(db, range) {
   });
 
   // 2. GST summary
-  addGstSheet(wb, data, numberRows);
+  addGstSheet(wb, data, numberRows, gstinOfLocation);
 
-  // 3. Credit notes
-  const cnCols = [text('Number', 20), text('Date', 12), text('Against bill', 20), text('Shop', 20), text('Customer', 22),
-    money('Taxable'), money('CGST'), money('SGST'), money('Amount')];
-  tableSheet(wb, 'Credit notes', cnCols, refunds.map((r) => {
-    const x = cnTax.get(r.id) || {};
-    return [r.credit_note_number, r.day, r.against_invoice || '', r.shop, r.customer || '', x.taxable || 0, x.cgst || 0, x.sgst || 0, r.amount];
-  }));
+  // 3. Credit notes: all listed; one on a cancelled bill is labelled and not in the Total
+  const cnCols = [text('Number', 20), date('Date'), text('Against bill', 20), text('Shop', 20), text('Customer', 22),
+    money('Taxable'), money('CGST'), money('SGST'), money('Amount'), text('Status', 30)];
+  const cnRows = refunds.map((r) => {
+    const x = cnTaxAll.get(r.id) || {};
+    return [r.credit_note_number, dayValue(r.day), r.against_invoice || '', r.shop, r.customer || '',
+      x.taxable || 0, x.cgst || 0, x.sgst || 0, r.amount, r.sale_cancelled ? 'Bill cancelled — not in totals' : 'Issued'];
+  });
+  tableSheet(wb, 'Credit notes', cnCols, cnRows, { sumFrom: cnRows.filter((_, i) => !refunds[i].sale_cancelled) });
 
   // 4. Spares: every reserved number (used ones show the bill they became)
   const spares = numberRows.filter((r) => r.spare_id);
-  const spCols = [text('Number', 20), text('Day', 12), text('Shop', 20), text('Status', 14), text('Linked sale', 14), money('Bill total'), text('Note', 30)];
-  tableSheet(wb, 'Spares', spCols, spares.map((r) => [
-    r.number, r.day, r.shop, r.kind === 'bill' ? 'Used' : r.status, r.sale_id || '', r.kind === 'bill' && r.total != null ? r.total : 0, r.note || '',
-  ]));
+  const spCols = [text('Number', 20), date('Day'), text('Shop', 20), text('Status', 22), text('Linked sale', 14), money('Bill total'), text('Note', 30)];
+  const spRow = (r) => [r.number, dayValue(r.day), r.shop,
+    r.kind === 'bill' ? (r.status === 'Cancelled' ? 'Used (bill cancelled)' : 'Used') : r.status,
+    r.sale_id || '', r.kind === 'bill' && r.total != null ? r.total : 0, r.note || ''];
+  tableSheet(wb, 'Spares', spCols, spares.map(spRow), {
+    sumFrom: spares.filter((r) => !(r.kind === 'bill' && r.status === 'Cancelled')).map(spRow),
+  });
 
   // 5. Day-wise sales
-  const dwCols = [text('Date', 12), qty('Sales'), money('Cash'), money('UPI'), money('Other'), money('Due'), money('Refunds'), money('Net'),
+  const dwCols = [date('Date'), qty('Sales'), money('Cash'), money('UPI'), money('Other'), money('Due'), money('Refunds'), money('Net'),
     money('Kept outside register (cash)', 18), money('Kept outside register (UPI)', 18)];
   tableSheet(wb, 'Day-wise sales', dwCols,
-    data.days.map((d) => [d.day, d.count, d.cash, d.upi, d.other, d.due, d.refunds, d.net, d.outside_cash, d.outside_upi]),
+    data.days.map((d) => [dayValue(d.day), d.count, d.cash, d.upi, d.other, d.due, d.refunds, d.net, d.outside_cash, d.outside_upi]),
     { preface: ['Each sale is counted on its bill day (the day it was fully paid, or billed).'] });
 
   // 6. Day-wise expenses
-  const exCols = [text('Date', 12), text('Head', 22), text('Description', 34), money('Amount'), text('Paid by', 20), text('Shop', 20)];
-  tableSheet(wb, 'Day-wise expenses', exCols, exp.map((e) => [e.day, e.head, e.description || '', Number(e.amount) || 0, e.paid_by, e.shop || '']));
+  const exCols = [date('Date'), text('Head', 22), text('Description', 34), money('Amount'), text('Paid by', 20), text('Shop', 20)];
+  tableSheet(wb, 'Day-wise expenses', exCols, exp.map((e) => [dayValue(e.day), e.head, e.description, e.amount, e.paid_by, e.shop]));
 
   let fileName = 'all-shops';
   if (range.locationId) {

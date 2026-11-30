@@ -589,6 +589,103 @@ check('all shops: one block per GSTIN, totals equal the per-shop calls added up'
   assert(JSON.stringify(dayGot) === JSON.stringify(dayWant), `days all ${JSON.stringify(dayGot)} vs shops ${JSON.stringify(dayWant)}`);
 });
 
+
+// ─── Cancelled bill with a credit note (Excel review round 1) ────────
+
+const CXL_DAY = BILL_DAY; // the third spare of that day is still open
+
+check('fixture: a billed sale fully refunded with a credit note, then cancelled', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  t.cx = await newSale(owner.token, t.shop, {});
+  await moveSale(t.cx, CXL_DAY);
+  const b = await api('POST', `/sales/${t.cx}/bill`, owner.token, {});
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  t.cxNumber = b.body.data.invoice_number;
+  const cxd = await db.prepare("SELECT to_char(bill_date, 'YYYY-MM-DD') AS bd, status FROM sales WHERE id = ?").get(t.cx);
+  assert(cxd.bd === CXL_DAY, `cx bill date ${cxd.bd}`);
+  const rf = await api('POST', `/sales/${t.cx}/refund`, owner.token, { amount: 100, reason: 'Accounting test', refund_method: 'upi' });
+  assert(rf.status === 201 && rf.body.data.credit_note_number, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  t.cxCn = rf.body.data.credit_note_number;
+  await db.prepare('UPDATE refunds SET created_at = ?, processed_at = ? WHERE sale_id = ?').run(noonUtc(CXL_DAY), noonUtc(CXL_DAY), t.cx);
+  const c = await api('PUT', `/sales/${t.cx}/cancel`, owner.token, { reason: 'Accounting test' });
+  assert(c.status === 200, `cancel ${c.status} ${JSON.stringify(c.body)}`);
+  const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
+  const d = dayRow(s, CXL_DAY);
+  assert(d && d.refunds === 0 && d.count === 3, `the cancelled sale and its refund are in no total: ${JSON.stringify(d)}`);
+});
+
+check('excel: a credit note on a cancelled bill is listed, labelled, and in no total', async () => {
+  const owner = await loginOwner();
+  const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
+  const { wb } = await loadBook(owner.token, `${OCT}&location_id=${t.shop}`);
+  const cn = wb.getWorksheet('Credit notes');
+  const row = rowsOf(cn).find((r) => r.v[0] === t.cxCn);
+  const st = colOf(cn, 'Status');
+  assert(row && row.v[st.i] === 'Bill cancelled — not in totals', `row ${JSON.stringify(row)}`);
+  const normal = rowsOf(cn).find((r) => r.v[0] === t.creditNote);
+  assert(normal && normal.v[st.i] !== 'Bill cancelled — not in totals', 'a normal credit note keeps its own status');
+  const ca = colOf(cn, 'Amount');
+  assert(sumCol([totalRow(cn).v[ca.i]]) === sumCol(s.gst.map((g) => g.credit_notes.amount)), `credit notes total ${totalRow(cn).v[ca.i]}`);
+  const dw = wb.getWorksheet('Day-wise sales');
+  const rc = colOf(dw, 'Refunds');
+  assert(sumCol([totalRow(dw).v[rc.i]]) === sumCol(s.days.map((d) => d.refunds)), 'day-wise refunds total');
+  // The bill itself stays in the register as Cancelled and is out of the Total
+  const br = wb.getWorksheet('Bill register');
+  const reg = rowsOf(br).find((r) => r.v[0] === t.cxNumber);
+  assert(reg && /Cancelled/.test(reg.v[colOf(br, 'Status').i]), `register ${JSON.stringify(reg)}`);
+});
+
+check('excel: Document summary counts Not used and Cancelled separately', async () => {
+  const owner = await loginOwner();
+  const rows = await numbers(owner.token, `${OCT}&location_id=${t.shop}`);
+  const wantCancelled = rows.filter((r) => r.kind === 'bill' && r.status === 'Cancelled').length;
+  const wantNotUsed = rows.filter((r) => r.kind === 'spare' && r.status === 'Not used').length;
+  assert(wantCancelled >= 1 && wantNotUsed >= 1, `fixture ${wantCancelled} ${wantNotUsed}`);
+  const { wb } = await loadBook(owner.token, `${OCT}&location_id=${t.shop}`);
+  const grows = rowsOf(wb.getWorksheet('GST summary'));
+  const a = grows.findIndex((r) => r.v[0] === 'Document summary');
+  const header = grows[a + 1].v;
+  assert(header[4] === 'Not used' && header[5] === 'Cancelled', `header ${JSON.stringify(header)}`);
+  const tr = grows.slice(a).find((r) => String(r.v[0]).startsWith('Total'));
+  assert(tr.v[4] === wantNotUsed && tr.v[5] === wantCancelled, `doc totals ${JSON.stringify(tr.v)} want ${wantNotUsed}/${wantCancelled}`);
+  assert(tr.v[3] === rows.length, `count ${tr.v[3]} vs ${rows.length}`);
+});
+
+check('excel: Block total (all sales) equals the day-wise figures of the same shops', async () => {
+  const owner = await loginOwner();
+  for (const [loc, gstin] of [[t.shop, SHOP_GSTIN], [t.plain, null]]) {
+    const { wb } = await loadBook(owner.token, `${OCT}&location_id=${loc}`);
+    const dw = wb.getWorksheet('Day-wise sales');
+    const tr = totalRow(dw);
+    const dayAll = ['Cash', 'UPI', 'Other', 'Due'].reduce((a, h) => a + sumCol([tr.v[colOf(dw, h).i]]), 0);
+    const blocks = rowsOf(wb.getWorksheet('GST summary')).filter((r) => r.v[0] === 'Block total (all sales)');
+    assert(blocks.length === 1, `blocks ${blocks.length}`);
+    assert(sumCol([blocks[0].v[1]]) === dayAll && dayAll > 0, `shop ${loc} (${gstin}): block ${blocks[0].v[1]} vs day-wise ${dayAll / 100}`);
+  }
+  const s = await summary(owner.token, OCT);
+  const { wb } = await loadBook(owner.token, OCT);
+  const blocks = rowsOf(wb.getWorksheet('GST summary')).filter((r) => r.v[0] === 'Block total (all sales)');
+  assert(blocks.length === s.gst.length, `all-shop blocks ${blocks.length} vs ${s.gst.length}`);
+  assert(sumCol(blocks.map((b) => b.v[1])) === sumCol(s.gst.map((g) => g.total)), 'all-shops block totals');
+});
+
+check('excel: dates are real Excel dates and a used spare on a cancelled bill is labelled', async () => {
+  const owner = await loginOwner();
+  const { wb } = await loadBook(owner.token, `${OCT}&location_id=${t.shop}`);
+  const dw = wb.getWorksheet('Day-wise sales');
+  const d = colOf(dw, 'Date');
+  const cell = dw.getRow(d.headerRow + 1).getCell(d.i + 1);
+  assert(cell.value instanceof Date && cell.numFmt === 'dd-mm-yyyy', `date cell ${cell.value} ${cell.numFmt}`);
+  const sp = wb.getWorksheet('Spares');
+  const st = colOf(sp, 'Status');
+  const used = rowsOf(sp).find((r) => r.v[0] === t.cxNumber);
+  assert(used && used.v[st.i] === 'Used (bill cancelled)', `spare of cancelled bill ${JSON.stringify(used)}`);
+  const bt = colOf(sp, 'Bill total');
+  const want = rowsOf(sp).filter((r) => r.v[st.i] === 'Used').reduce((a, r) => a + Math.round((r.v[bt.i] || 0) * 100), 0);
+  assert(sumCol([totalRow(sp).v[bt.i]]) === want, `spares total ${totalRow(sp).v[bt.i]} vs ${want / 100}`);
+});
+
 // ─── Excel workbook (Task 2) ─────────────────────────────────────────
 
 const SHEETS = ['Bill register', 'GST summary', 'Credit notes', 'Spares', 'Day-wise sales', 'Day-wise expenses'];

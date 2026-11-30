@@ -381,28 +381,44 @@ async function shopsInScope(db, range, seen) {
     .map((l) => ({ id: Number(l.id), name: l.name || '', gstin: cleanGstin(l.gst_number) }));
 }
 
-async function expensesInRange(db, range) {
+// The expense rows of the range (returns negative), one query shared by the
+// by-day / by-head figures and the Excel sheet
+async function expenseRows(db, range) {
   const params = [range.from, range.to];
   let where = 'e.expense_date >= ? AND e.expense_date <= ?';
   if (range.locationId) { where += ' AND e.location_id = ?'; params.push(range.locationId); }
   const rows = await db.prepare(`
     SELECT to_char(e.expense_date, 'YYYY-MM-DD') AS day, COALESCE(ei.name, e.category, 'Other') AS head,
-           SUM(${SIGNED_AMOUNT}) AS amount
-    FROM expenses e LEFT JOIN expense_items ei ON ei.id = e.item_id
+           e.description, ${SIGNED_AMOUNT} AS amount, COALESCE(pb.name, cu.name, '') AS paid_by, l.name AS shop
+    FROM expenses e
+    LEFT JOIN expense_items ei ON ei.id = e.item_id
+    LEFT JOIN users pb ON pb.id = e.paid_by_user_id
+    LEFT JOIN users cu ON cu.id = e.created_by
+    LEFT JOIN locations l ON l.id = e.location_id
     WHERE ${where}
-    GROUP BY 1, 2
+    ORDER BY e.expense_date, e.id
   `).all(...params);
+  return rows.map((r) => ({
+    day: r.day,
+    head: String(r.head || '').trim() || 'Other',
+    description: r.description || '',
+    amount: R(P(r.amount)),
+    paid_by: r.paid_by || '',
+    shop: r.shop || '',
+  }));
+}
+
+function expenseTotals(rows) {
   const byDay = new Map();
   const byHead = new Map();
   for (const r of rows) {
     const a = P(r.amount);
-    const head = String(r.head || '').trim() || 'Other';
     byDay.set(r.day, (byDay.get(r.day) || 0) + a);
-    byHead.set(head, (byHead.get(head) || 0) + a);
+    byHead.set(r.head, (byHead.get(r.head) || 0) + a);
   }
   return {
-    by_day: [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([day, a]) => ({ day, amount: R(a) })),
-    by_head: [...byHead.entries()].sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : 1)).map(([head, a]) => ({ head, amount: R(a) })),
+    by_day: [...byDay.entries()].sort((x, y) => (x[0] < y[0] ? -1 : 1)).map(([day, a]) => ({ day, amount: R(a) })),
+    by_head: [...byHead.entries()].sort((x, y) => (y[1] - x[1]) || (x[0] < y[0] ? -1 : 1)).map(([head, a]) => ({ head, amount: R(a) })),
   };
 }
 
@@ -411,11 +427,12 @@ function numberRanges(rows) {
   const by = new Map();
   for (const r of rows) {
     const { prefix } = splitNumber(r.number);
-    if (!by.has(prefix)) by.set(prefix, { prefix, first: r.number, last: r.number, count: 0, not_used: 0, empty: 0 });
+    if (!by.has(prefix)) by.set(prefix, { prefix, first: r.number, last: r.number, count: 0, not_used: 0, empty: 0, cancelled: 0 });
     const g = by.get(prefix);
     g.count += 1;
     if (r.kind === 'spare' && r.status === 'Not used') g.not_used += 1;
     if (r.kind === 'spare' && r.status === 'Empty spare') g.empty += 1;
+    if (r.kind === 'bill' && r.status === 'Cancelled') g.cancelled += 1;
     if (compareNumbers(r.number, g.first) < 0) g.first = r.number;
     if (compareNumbers(r.number, g.last) > 0) g.last = r.number;
   }
@@ -461,7 +478,7 @@ function emptyBlock(gstin) {
   };
 }
 
-async function summary(db, range) {
+async function summaryWithRows(db, range) {
   // Loaded once, cancelled sales kept for the number list
   const loadedSales = await loadSales(db, range, { cancelled: true });
   const loadedRefunds = await refundsInRange(db, range);
@@ -472,11 +489,8 @@ async function summary(db, range) {
   const sacRow = await db.prepare("SELECT value FROM settings WHERE key = 'gst_delivery_sac'").get();
   const sac = (sacRow && sacRow.value) || '9968';
 
-  // Items of GST sales and of credit-noted sales, in one query
-  const cnSaleIds = refunds.filter((r) => r.credit_note_number).map((r) => r.sale_id);
-  const items = await itemsFor(db, [...new Set([
-    ...sales.filter((s) => s.bill_version === 2).map((s) => s.id), ...cnSaleIds,
-  ])]);
+  // Items of the GST sales
+  const items = await itemsFor(db, sales.filter((s) => s.bill_version === 2).map((s) => s.id));
 
   // GST blocks, one per GSTIN (shops with none share one block)
   const blocks = new Map();
@@ -553,29 +567,19 @@ async function summary(db, range) {
     }
   }
 
-  // Refunds: day-wise on their own day; credit notes in their sale's block
-  const cnSales = new Map();
-  if (cnSaleIds.length) {
-    const rows = await db.prepare(`
-      SELECT s.id, s.bill_version, s.delivery_charges, s.delivery_tax, s.delivery_tax_rate, l.gst_number
-      FROM sales s LEFT JOIN locations l ON l.id = s.location_id WHERE s.id = ANY(?::int[])
-    `).all(idList([...new Set(cnSaleIds)]));
-    for (const r of rows) cnSales.set(Number(r.id), r);
-  }
+  // Refunds: day-wise on their own day; credit notes in their sale's block,
+  // taxes from the one credit-note path (creditNoteTaxes)
+  const cnTax = await creditNoteTaxes(db, refunds);
   for (const r of refunds) {
     dayFor(r.day).refunds += P(r.amount);
     if (!r.credit_note_number) continue;
     const b = blockFor(r.gstin);
     if (!b.shops.includes(r.shop)) b.shops.push(r.shop);
     const cn = b.credit_notes;
-    const aP = P(r.amount);
     cn.count += 1;
-    cn.amount += aP;
-    const sale = cnSales.get(r.sale_id);
-    if (sale && Number(sale.bill_version) === 2 && cleanGstin(sale.gst_number)) {
-      const sp = creditNoteSplit(aP, sale, items.get(r.sale_id) || []);
-      cn.taxable += sp.taxable; cn.cgst += sp.cgst; cn.sgst += sp.sgst;
-    }
+    cn.amount += P(r.amount);
+    const x = cnTax.get(r.id) || { taxable: 0, cgst: 0, sgst: 0 };
+    cn.taxable += P(x.taxable); cn.cgst += P(x.cgst); cn.sgst += P(x.sgst);
   }
 
   const money = (o, keys) => { const x = { ...o }; for (const k of keys) x[k] = R(o[k]); return x; };
@@ -608,20 +612,27 @@ async function summary(db, range) {
 
   const numbers = await numbersInRange(db, range, { sales: loadedSales, refunds: loadedRefunds });
   const pair = ([count, p]) => ({ count, total: R(p) });
-  return {
+  const expenseList = await expenseRows(db, range);
+  const data = {
     range: { from: range.from, to: range.to, location_id: range.locationId || null },
     shops,
     sales: { all: pair(totals.all), billed: pair(totals.billed), unbilled: pair(totals.unbilled) },
     gst,
     days: dayRows,
-    expenses: await expensesInRange(db, range),
+    expenses: expenseTotals(expenseList),
     ranges: numberRanges(numbers),
   };
+  // The rows behind the figures, for the Excel workbook (not sent by the routes)
+  return { data, refunds: loadedRefunds, numbers, expense_rows: expenseList };
+}
+
+async function summary(db, range) {
+  return (await summaryWithRows(db, range)).data;
 }
 
 module.exports = {
   parseRange, countedSales, refundsInRange, numbersInRange, filterNumbers, summary,
-  creditNoteTaxes, numberRanges,
+  summaryWithRows, creditNoteTaxes, numberRanges, cleanGstin,
   compareNumbers, splitNumber, addDays,
   RANGE_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING,
 };
