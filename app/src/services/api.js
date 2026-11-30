@@ -611,6 +611,37 @@ class ApiService {
     return this.request(`/bill-spares/locks/${lockId}`, { method: 'DELETE' });
   }
 
+  // ─── Accounting (owner only, server/routes/accounting.js) ──
+  // params: { from, to, location_id? } (utils/accountingRules.js accountingQuery)
+  accountingQueryString(params = {}) {
+    const clean = {};
+    Object.keys(params || {}).forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    });
+    const q = new URLSearchParams(clean).toString();
+    return q ? `?${q}` : '';
+  }
+
+  getAccountingSummary(params = {}) {
+    return this.request(`/accounting/summary${this.accountingQueryString(params)}`);
+  }
+
+  // params also take q and kind
+  getAccountingNumbers(params = {}) {
+    return this.request(`/accounting/numbers${this.accountingQueryString(params)}`);
+  }
+
+  // params also take offset and limit (max 500)
+  getAccountingBills(params = {}) {
+    return this.request(`/accounting/bills${this.accountingQueryString(params)}`);
+  }
+
+  // The workbook's full URL. No token in it: the download adds the header.
+  accountingExportUrl(params = {}) {
+    return `${API_BASE_URL}/accounting/export.xlsx${this.accountingQueryString(params)}`;
+  }
+
   getSpareCandidates(spareId, q = '') {
     return this.request(`/bill-spares/${spareId}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   }

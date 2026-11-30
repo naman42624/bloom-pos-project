@@ -1,0 +1,270 @@
+/* Accounting (owner only, bills PR 3, 2026-11-30).
+ *
+ * One place for the accountant's month: a top bar (range, shop, Lock month)
+ * and three tabs — Bills, Spares (PR 2's Spare bills, moved in) and Summary.
+ * Bills and Summary are filled in by the next step.
+ *
+ * Route params: { tab?: 'bills'|'spares'|'summary', day?, locationId?,
+ * notice?, noticeKey? }.
+ *   - none: Bills, this month, the active shop;
+ *   - tab 'spares' with no day or shop: the oldest empty spare's month and
+ *     shop (PR 2's start), else this month;
+ *   - day / locationId: that day's month, that shop.
+ * The old SpareBills route replaces itself with this one (tab 'spares').
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import AccountingTopBar from '../components/accounting/AccountingTopBar';
+import SpareBillsPanel from '../components/accounting/SpareBillsPanel';
+import { showAlert, showConfirm } from '../utils/alert';
+import { getShopTodayStr } from '../utils/datetime';
+import { monthLabel, monthOf, lockFor, startView } from '../utils/spareRules';
+import { monthRange, monthOfRange } from '../utils/accountingRules';
+import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../constants/theme';
+
+const TABS = [
+  { key: 'bills', label: 'Bills' },
+  { key: 'spares', label: 'Spares' },
+  { key: 'summary', label: 'Summary' },
+];
+const tabOf = (t) => (TABS.some((x) => x.key === t) ? t : 'bills');
+
+export default function AccountingScreen({ route }) {
+  const { user, activeLocation } = useAuth();
+  const today = getShopTodayStr();
+  const p = route?.params || {};
+  const [tab, setTab] = useState(tabOf(p.tab));
+  const [range, setRange] = useState(() => monthRange(monthOf(p.day || today)));
+  // undefined = not picked yet (waits for the shops); null = all shops
+  const [locationId, setLocationId] = useState(p.locationId != null ? Number(p.locationId) : undefined);
+  const [shops, setShops] = useState([]);
+  const [shopsError, setShopsError] = useState('');
+  const [locks, setLocks] = useState([]);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [notice, setNotice] = useState('');
+  const noticeTimer = useRef(null);
+  // PR 2's start: wait for where the oldest empty spare is before listing
+  const wantsOldest = (q) => tabOf(q.tab) === 'spares' && !q.day && q.locationId == null;
+  const [startReady, setStartReady] = useState(!wantsOldest(p));
+  const startReq = useRef(0);
+
+  const startOnOldest = useCallback(() => {
+    const id = ++startReq.current;
+    setStartReady(false);
+    api.getBillSpareSummary()
+      .then((r) => {
+        if (id !== startReq.current) return;
+        const sum = r?.data || null;
+        if (sum && Number(sum.open_older) > 0) {
+          const v = startView(sum, today, null);
+          setRange(monthRange(v.month));
+          if (v.locationId) setLocationId(v.locationId);
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (id === startReq.current) setStartReady(true); });
+  }, [today]);
+
+  // Opened (or opened again) with params: go where they say
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const firstParams = useRef(true);
+  useEffect(() => {
+    const first = firstParams.current;
+    firstParams.current = false;
+    if (first) {
+      if (wantsOldest(p)) startOnOldest();
+      return;
+    }
+    const wasSpares = tabRef.current === 'spares';
+    if (p.tab) setTab(tabOf(p.tab));
+    if (p.day) setRange(monthRange(monthOf(p.day)));
+    if (p.locationId != null) setLocationId(Number(p.locationId));
+    // Back from the paper-bill form (already on Spares) never jumps away
+    if (wantsOldest(p) && !wasSpares) startOnOldest();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.tab, p.day, p.locationId]);
+
+  useEffect(() => {
+    api.getLocations().then((r) => {
+      const list = (r?.data?.locations || r?.data || []).filter((l) => l.type === 'shop' && l.is_active);
+      setShops(list);
+      setShopsError('');
+      setLocationId((cur) => {
+        if (cur === null) return null;
+        if (cur != null && list.some((l) => Number(l.id) === Number(cur))) return cur;
+        const mine = list.find((l) => Number(l.id) === Number(activeLocation?.id));
+        return (mine || list[0] || {}).id ?? null;
+      });
+    }).catch(() => {
+      setShopsError("Couldn't load the shops. Check the connection and open Accounting again.");
+      setLocationId((cur) => (cur === undefined ? null : cur));
+    });
+  }, [activeLocation?.id]);
+
+  const loadLocks = useCallback(async () => {
+    try {
+      const lk = await api.getBillLocks();
+      setLocks(lk?.data || []);
+    } catch (e) { /* the lock row keeps what it had */ }
+  }, []);
+  useFocusEffect(useCallback(() => { loadLocks(); }, [loadLocks]));
+  useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current); }, []);
+
+  const say = (text) => {
+    setNotice(text);
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(''), 5000);
+  };
+
+  // ─── Lock month (moved from PR 2's Spare bills screen) ───────
+  const month = monthOfRange(range);
+  const lock = useMemo(() => (month && locationId !== undefined ? lockFor(locks, locationId, month) : null), [locks, locationId, month]);
+  const shopName = locationId == null ? '' : (shops.find((l) => Number(l.id) === Number(locationId)) || {}).name || '';
+  const afterLockChange = () => { loadLocks(); setReloadKey((k) => k + 1); };
+
+  const sendLock = async (confirm) => {
+    setLockBusy(true);
+    try {
+      const res = await api.lockBillMonth({ location_id: locationId, month, ...(confirm ? { confirm: true } : {}) });
+      const closed = Number(res?.data?.closed) || 0;
+      say(`${monthLabel(month)} is locked.${closed ? ` ${closed} empty spare bill${closed === 1 ? ' was' : 's were'} marked Not used.` : ''}`);
+      afterLockChange();
+    } catch (err) {
+      if (err?.code === 'OPEN_SPARES' && !confirm) {
+        showConfirm(`Lock ${monthLabel(month)}?`, err.message, () => sendLock(true), { confirmLabel: 'Mark Not used and lock', destructive: true });
+      } else {
+        showAlert('Not locked', err?.message || 'The month was not locked. Check the connection and try again.');
+      }
+    } finally {
+      setLockBusy(false);
+    }
+  };
+
+  const askLock = () => {
+    showConfirm(
+      `Lock ${monthLabel(month)}?`,
+      `No bill dated in ${monthLabel(month)} can be made or changed at ${locationId == null ? 'any shop' : shopName || 'this shop'} until you unlock it.`,
+      () => sendLock(false),
+      { confirmLabel: 'Lock' }
+    );
+  };
+
+  const unlock = async () => {
+    setLockBusy(true);
+    try {
+      await api.unlockBillMonth(lock.id);
+      say(`${monthLabel(month)} is unlocked.`);
+      afterLockChange();
+    } catch (err) {
+      showAlert('Not unlocked', err?.message || 'The month was not unlocked. Check the connection and try again.');
+      afterLockChange();
+    } finally {
+      setLockBusy(false);
+    }
+  };
+
+  if (user?.role !== 'owner') {
+    return <View style={styles.center}><Text style={styles.body}>Only the owner can see Accounting.</Text></View>;
+  }
+
+  const header = (
+    <View>
+      {!!shopsError && <Text style={styles.errorText}>{shopsError}</Text>}
+      <AccountingTopBar
+        range={range}
+        onRange={setRange}
+        locationId={locationId}
+        onLocation={setLocationId}
+        shops={shops}
+        lock={lock}
+        lockBusy={lockBusy}
+        onLock={askLock}
+        onUnlock={unlock}
+        today={today}
+      />
+      <View style={styles.tabs} accessibilityRole="tablist">
+        {TABS.map((t) => {
+          const on = t.key === tab;
+          return (
+            <TouchableOpacity
+              key={t.key}
+              onPress={() => setTab(t.key)}
+              style={[styles.tab, on && styles.tabOn]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: on }}
+            >
+              <Text style={[styles.tabText, on && styles.tabTextOn]}>{t.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    </View>
+  );
+
+  const ready = startReady && locationId !== undefined;
+
+  return (
+    <View style={styles.container}>
+      {tab === 'spares' && ready ? (
+        <SpareBillsPanel
+          from={range.from}
+          to={range.to}
+          locationId={locationId}
+          shops={shops}
+          locks={locks}
+          reloadKey={reloadKey}
+          onRefresh={loadLocks}
+          onJump={({ month: m, locationId: loc }) => {
+            setRange(monthRange(m));
+            if (loc != null) setLocationId(loc);
+          }}
+          notice={p.noticeKey && p.notice ? { text: p.notice, key: p.noticeKey } : null}
+          header={header}
+          initialDay={p.day || null}
+        />
+      ) : (
+        <ScrollView contentContainerStyle={styles.content}>
+          {header}
+          {tab === 'spares' ? (
+            <ActivityIndicator size="large" color={Colors.primary} style={{ marginTop: Spacing.xl }} />
+          ) : (
+            <View style={styles.placeholder}>
+              <Ionicons name="construct-outline" size={28} color={Colors.textSecondary} />
+              <Text style={styles.placeholderText}>Coming in the next step</Text>
+            </View>
+          )}
+        </ScrollView>
+      )}
+
+      {!!notice && (
+        <View style={styles.notice} pointerEvents="none" accessibilityLiveRegion="polite">
+          <Ionicons name="checkmark-circle" size={20} color={Colors.success} />
+          <Text style={styles.noticeText}>{notice}</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: Colors.background },
+  content: { padding: Spacing.md, paddingBottom: Spacing.xxl, width: '100%', maxWidth: 800, alignSelf: 'center' },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: Spacing.lg },
+  body: { fontSize: FontSize.md, color: Colors.text, textAlign: 'center' },
+  errorText: { color: Colors.error, fontSize: FontSize.md, marginBottom: Spacing.sm },
+  tabs: { flexDirection: 'row', gap: Spacing.xs, backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, padding: Spacing.xs, marginBottom: Spacing.md },
+  tab: { flex: 1, minHeight: 48, borderRadius: BorderRadius.sm, alignItems: 'center', justifyContent: 'center' },
+  tabOn: { backgroundColor: Colors.primary },
+  tabText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  tabTextOn: { color: Colors.white },
+  placeholder: { alignItems: 'center', gap: Spacing.sm, padding: Spacing.xl, backgroundColor: Colors.surface, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border },
+  placeholderText: { fontSize: FontSize.md, color: Colors.textSecondary },
+  notice: { position: 'absolute', left: Spacing.md, right: Spacing.md, bottom: Spacing.md, maxWidth: 560, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.successLight, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.success, padding: Spacing.md, ...Shadows.md },
+  noticeText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
+});

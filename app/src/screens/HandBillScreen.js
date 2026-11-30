@@ -179,11 +179,13 @@ export default function HandBillScreen({ navigation, route }) {
       const res = await api.saveHandBill(spare.id, body, editing);
       saved.current = true;
       const no = res?.data?.invoice_number || spare.invoice_number;
-      navigation.navigate({
-        name: 'SpareBills',
-        params: { notice: editing ? `Paper bill ${no} is changed.` : `Paper bill ${no} is saved, ${rupees(res?.data?.grand_total)}.`, noticeKey: Date.now() },
-        merge: true,
-      });
+      // Back to Accounting's Spares tab with what was saved. popTo, not
+      // navigate: in React Navigation 7 navigate pushes a second copy.
+      navigation.popTo(
+        'Accounting',
+        { tab: 'spares', notice: editing ? `Paper bill ${no} is changed.` : `Paper bill ${no} is saved, ${rupees(res?.data?.grand_total)}.`, noticeKey: Date.now() },
+        { merge: true },
+      );
     } catch (err) {
       // The server says what to fix, in its own words
       setError(err?.message || 'The paper bill was not saved. Check the connection and tap Save again.');

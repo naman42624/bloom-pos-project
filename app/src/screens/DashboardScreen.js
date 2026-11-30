@@ -2157,7 +2157,7 @@ export default function DashboardScreen({ navigation }) {
               {isOwner && openSpares > 0 && (
                 <TouchableOpacity
                   style={styles.codBannerCompact}
-                  onPress={() => navigation.navigate('More', { screen: 'SpareBills', initial: false })}
+                  onPress={() => navigation.navigate('More', { screen: 'Accounting', initial: false, params: { tab: 'spares' } })}
                   accessibilityRole="button"
                 >
                   <Ionicons name="documents-outline" size={20} color="#92400E" />

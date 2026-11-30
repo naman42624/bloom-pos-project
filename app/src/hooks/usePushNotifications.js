@@ -85,8 +85,8 @@ export default function usePushNotifications(isExpoGo = false, navigationRef) {
               // Pay reminders and ran-ahead notes (owner only): Pay account in the More tab.
               navigationRef.current.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
             } else if (data.screen === 'SpareBills') {
-              // Spare bills reminder (owner only), in the More tab
-              navigationRef.current.navigate('More', { screen: 'SpareBills', initial: false });
+              // Spare bills reminder (owner only): Accounting's Spares tab, in the More tab
+              navigationRef.current.navigate('More', { screen: 'Accounting', initial: false, params: { tab: 'spares' } });
             } else if (data.screen === 'SaleDetail' && data.saleId) {
               // SaleDetail is in DashboardStack → Dashboard tab
               navigationRef.current.navigate('Dashboard', {

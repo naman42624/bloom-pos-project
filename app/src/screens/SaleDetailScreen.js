@@ -170,7 +170,7 @@ export default function SaleDetailScreen({ route, navigation }) {
   // stays. Generate bill follows the server's can_bill for this role.
   const billed = billLocksItems(sale);
   // A paper bill typed into a spare bill number (bills PR 2): the server
-  // refuses Edit Sale on it; the owner changes it from Spare bills
+  // refuses Edit Sale on it; the owner changes it from Accounting → Spares
   const isPaperBill = sale?.entry_mode === 'spare';
   const billRule = canGenerateBill(sale);
   const billLine = billHint({ role: user?.role, sale });
@@ -1682,14 +1682,14 @@ export default function SaleDetailScreen({ route, navigation }) {
       {isPaperBill && user?.role === 'owner' && sale.status !== 'cancelled' && (
         <TouchableOpacity
           onPress={() => navigation.navigate('More', {
-            screen: 'SpareBills', initial: false,
-            params: { day: sale.bill_date ? String(sale.bill_date).slice(0, 10) : undefined, locationId: sale.location_id },
+            screen: 'Accounting', initial: false,
+            params: { tab: 'spares', day: sale.bill_date ? String(sale.bill_date).slice(0, 10) : undefined, locationId: sale.location_id },
           })}
           accessibilityRole="button"
           style={{ minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: Spacing.xs }}
         >
           <Ionicons name="create-outline" size={20} color={Colors.primary} />
-          <Text style={{ color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' }}>Paper bill · change it in Spare bills</Text>
+          <Text style={{ color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' }}>Paper bill · change it in Accounting</Text>
         </TouchableOpacity>
       )}
       <GenerateBillSheet
