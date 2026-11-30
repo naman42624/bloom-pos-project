@@ -809,6 +809,76 @@ check('excel: counter staff get 403; a bad range gets JSON 400 and no file', asy
   assert((await r2.json()).message === RANGE_MSG, 'message');
 });
 
+// ─── Bill and credit note views for the bills PDF (PR 3 Task 3) ──────
+
+async function billsPage(token, qs) {
+  const r = await api('GET', `/accounting/bills?${qs}`, token);
+  return r;
+}
+
+check('bills: every bill and credit note in number order, views equal the invoice route', async () => {
+  const owner = await loginOwner();
+  const rows = await numbers(owner.token, `${OCT}&location_id=${t.shop}`);
+  const want = rows.filter((r) => r.kind === 'bill' || r.kind === 'credit_note');
+  const r = await billsPage(owner.token, `${OCT}&location_id=${t.shop}`);
+  assert(r.status === 200 && r.body.success === true, `bills ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
+  const d = r.body.data;
+  assert(d.total === want.length && d.items.length === want.length && d.offset === 0 && d.limit === 500, `counts ${d.total}/${d.items.length}/${d.offset}/${d.limit} want ${want.length}`);
+  assert(JSON.stringify(d.items.map((i) => i.number)) === JSON.stringify(want.map((x) => x.number)), 'number order');
+  const paper = d.items.find((i) => i.number === t.hbOwnerNumber);
+  assert(paper && paper.kind === 'bill' && paper.status === 'Issued', 'paper bill included');
+  const cx = d.items.find((i) => i.number === t.cxNumber);
+  assert(cx && cx.status === 'Cancelled', `cancelled bill included ${JSON.stringify(cx && cx.status)}`);
+  for (const it of d.items.filter((i) => i.kind === 'bill')) {
+    const inv = await api('GET', `/sales/${rows.find((x) => x.number === it.number).sale_id}/invoice`, owner.token);
+    assert(inv.status === 200 && JSON.stringify(inv.body.data) === JSON.stringify(it.view), `view of ${it.number} differs from invoice route`);
+  }
+  // a credit note comes after its own bill and carries the credit note view
+  const cn = d.items.find((i) => i.number === t.creditNote);
+  assert(cn && cn.kind === 'credit_note' && cn.view && cn.view.credit_note_number === t.creditNote, `credit note view ${JSON.stringify(cn && cn.view && cn.view.credit_note_number)}`);
+  const cn2 = await api('GET', `/sales/${rows.find((x) => x.number === t.creditNote).sale_id}/credit-note`, owner.token);
+  assert(JSON.stringify(cn2.body.data) === JSON.stringify(cn.view), 'credit note view equals the credit-note route');
+  // order is numbersInRange's (series, then number): credit notes are a series of their own, so
+  // they are not forced to follow their bill
+  const cxcn = d.items.find((i) => i.number === t.cxCn);
+  assert(cxcn && cxcn.status === 'Bill cancelled — not in totals', `cancelled-bill credit note ${cxcn && cxcn.status}`);
+});
+
+check('bills: paging by limit and offset, limit clamped to 500, bad paging gets plain 400', async () => {
+  const owner = await loginOwner();
+  const base = `${OCT}&location_id=${t.shop}`;
+  const all = (await billsPage(owner.token, base)).body.data;
+  const p1 = (await billsPage(owner.token, `${base}&limit=1`)).body.data;
+  const p2 = (await billsPage(owner.token, `${base}&limit=1&offset=1`)).body.data;
+  assert(p1.items.length === 1 && p1.total === all.total && p1.limit === 1 && p1.offset === 0, 'page 1');
+  assert(p2.items.length === 1 && p2.total === all.total && p2.offset === 1 && p2.items[0].number === all.items[1].number, 'page 2');
+  const big = (await billsPage(owner.token, `${base}&limit=9999`)).body.data;
+  assert(big.limit === 500, `limit clamp ${big.limit}`);
+  const zero = (await billsPage(owner.token, `${base}&limit=0`)).body.data;
+  assert(zero.limit === 1, `limit floor ${zero.limit}`);
+  for (const q of ['offset=-1', 'offset=abc', 'limit=x', 'limit=1.5']) {
+    const r = await billsPage(owner.token, `${base}&${q}`);
+    assert(r.status === 400 && r.body.message === 'Something went wrong with the page of bills. Try again.', `${q} ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  const past = (await billsPage(owner.token, `${base}&offset=${all.total + 5}`)).body.data;
+  assert(past.items.length === 0 && past.total === all.total && past.not_used.length === 0, 'past the end');
+});
+
+check('bills: Not used spares only on the first page; counter 403; bad range 400', async () => {
+  const owner = await loginOwner();
+  const base = `${OCT}&location_id=${t.shop}`;
+  const first = (await billsPage(owner.token, `${base}&limit=1`)).body.data;
+  const nu = first.not_used.find((x) => x.number === t.notUsed.invoice_number);
+  assert(nu && nu.day === TOP_DAY && 'note' in nu, `not_used ${JSON.stringify(first.not_used)}`);
+  assert(first.not_used.every((x) => Object.keys(x).sort().join() === 'day,note,number'), 'not_used shape');
+  const second = (await billsPage(owner.token, `${base}&limit=1&offset=1`)).body.data;
+  assert(second.not_used.length === 0, 'not_used only at offset 0');
+  const c = await billsPage(mint(COUNTER_ID), base);
+  assert(c.status === 403, `counter ${c.status}`);
+  const bad = await billsPage(owner.token, 'from=2026-01-01&to=2027-06-30');
+  assert(bad.status === 400 && bad.body.message === RANGE_MSG, 'bad range');
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {
