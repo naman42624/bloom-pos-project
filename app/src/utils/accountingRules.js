@@ -3,7 +3,8 @@
  * scripts/test-accounting-rules.js. The server (utils/accounting.js
  * parseRange, utils/accounting-xlsx.js) decides; these keep the app in step.
  */
-const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+import { dayMon } from './spareRules';
+
 const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MAX_DAYS = 366; // same as the server
@@ -18,7 +19,8 @@ function isRealDay(s) {
 }
 
 // '2026-11' -> { from: '2026-11-01', to: '2026-11-30' }, the whole month
-export function monthRange(ym) {
+// (spareRules.monthRange is different: it stops at today)
+export function monthBounds(ym) {
   const [y, m] = String(ym).split('-').map(Number);
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return { from: `${ym}-01`, to: `${ym}-${String(last).padStart(2, '0')}` };
@@ -28,14 +30,9 @@ export function monthRange(ym) {
 export function monthOfRange(range) {
   if (!range || !isRealDay(range.from) || !isRealDay(range.to)) return null;
   const ym = range.from.slice(0, 7);
-  const whole = monthRange(ym);
+  const whole = monthBounds(ym);
   return whole.from === range.from && whole.to === range.to ? ym : null;
 }
-
-const dayMon = (day) => {
-  const [, m, d] = day.split('-').map(Number);
-  return `${d} ${MONTHS_SHORT[m - 1]}`;
-};
 
 // 'November 2026', or '3 Nov – 18 Nov 2026' (the year on both ends when they differ)
 export function rangeLabel(range) {
@@ -72,4 +69,12 @@ export function accountingQuery(range, locationId) {
   const q = { from: range.from, to: range.to };
   if (locationId != null && locationId !== '') q.location_id = locationId;
   return q;
+}
+
+// Lock month only once the shop list, the start view and the locks are
+// loaded (locationId undefined = shops not loaded; null = All shops), and
+// only for one whole month
+export function canLock(state) {
+  const st = state || {};
+  return st.locationId !== undefined && !!st.startReady && !!st.locksLoaded && !!monthOfRange(st.range);
 }

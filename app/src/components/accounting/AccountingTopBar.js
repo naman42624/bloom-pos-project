@@ -5,13 +5,15 @@
  *
  * Props: range { from, to }, onRange(range), locationId (null = all shops),
  * onLocation(id|null), shops, lock (the lock covering this month, or null),
- * lockBusy, onLock(), onUnlock(), today ('YYYY-MM-DD').
+ * lockBusy, lockEnabled (false while the screen is still loading: the
+ * button stays, greyed, with the same label), onLock(), onUnlock(), today
+ * ('YYYY-MM-DD').
  */
 import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import DateTimePickerModal from '../DateTimePickerModal';
-import { monthRange, monthOfRange, rangeLabel, validRange } from '../../utils/accountingRules';
+import { monthBounds, monthOfRange, rangeLabel, validRange } from '../../utils/accountingRules';
 import { monthLabel, monthOf, shiftMonth, dayMon } from '../../utils/spareRules';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
@@ -23,7 +25,7 @@ const toDate = (day) => {
   return new Date(y, m - 1, d);
 };
 
-export default function AccountingTopBar({ range, onRange, locationId, onLocation, shops = [], lock, lockBusy, onLock, onUnlock, today }) {
+export default function AccountingTopBar({ range, onRange, locationId, onLocation, shops = [], lock, lockBusy, lockEnabled = true, onLock, onUnlock, today }) {
   const month = monthOfRange(range);
   const base = month || monthOf(range.from);
   const canNext = base < monthOf(today);
@@ -39,13 +41,13 @@ export default function AccountingTopBar({ range, onRange, locationId, onLocatio
     if (monthOfRange(range)) setAnyDates(false);
   }, [range.from, range.to]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const goMonth = (n) => onRange(monthRange(shiftMonth(base, n)));
+  const goMonth = (n) => onRange(monthBounds(shiftMonth(base, n)));
 
   const toggleAnyDates = () => {
     if (anyDates) {
       // Back to whole months: the month the range starts in
       setAnyDates(false);
-      if (!month) onRange(monthRange(base));
+      if (!month) onRange(monthBounds(base));
       return;
     }
     setDraft(range);
@@ -143,10 +145,10 @@ export default function AccountingTopBar({ range, onRange, locationId, onLocatio
           </View>
           <TouchableOpacity
             onPress={lock ? onUnlock : onLock}
-            disabled={lockBusy}
-            style={[styles.lockBtn, lockBusy && { opacity: 0.6 }]}
+            disabled={lockBusy || !lockEnabled}
+            style={[styles.lockBtn, (lockBusy || !lockEnabled) && styles.lockBtnOff]}
             accessibilityRole="button"
-            accessibilityState={{ disabled: !!lockBusy }}
+            accessibilityState={{ disabled: !!lockBusy || !lockEnabled }}
           >
             {lockBusy ? <ActivityIndicator color={Colors.primary} /> : (
               <Text style={styles.lockBtnText}>{lock ? `Unlock ${lockLabel}` : 'Lock month'}</Text>
@@ -192,5 +194,6 @@ const styles = StyleSheet.create({
   lockTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   lockSub: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
   lockBtn: { minHeight: 44, minWidth: 88, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
+  lockBtnOff: { opacity: 0.4 },
   lockBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
 });

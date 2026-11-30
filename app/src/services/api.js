@@ -3,6 +3,7 @@
  */
 import { Platform } from 'react-native';
 import { friendlyMessage, NETWORK_MESSAGE } from '../utils/friendlyError';
+import { accountingQuery } from '../utils/accountingRules';
 
 // const LAN_IP = '159.89.173.40';
 
@@ -614,9 +615,11 @@ class ApiService {
   // ─── Accounting (owner only, server/routes/accounting.js) ──
   // params: { from, to, location_id? } (utils/accountingRules.js accountingQuery)
   accountingQueryString(params = {}) {
+    const { from, to, location_id: locationId, ...rest } = params || {};
+    const all = { ...accountingQuery({ from, to }, locationId), ...rest };
     const clean = {};
-    Object.keys(params || {}).forEach((k) => {
-      const v = params[k];
+    Object.keys(all).forEach((k) => {
+      const v = all[k];
       if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
     });
     const q = new URLSearchParams(clean).toString();

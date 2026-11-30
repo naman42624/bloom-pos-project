@@ -1267,9 +1267,9 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     const oldSale = await db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId);
     if (!oldSale) return res.status(404).json({ success: false, message: 'Sale not found' });
     // A paper bill filled in from a spare number keeps its payments outside
-    // the register; it is changed only from Spare bills.
+    // the register; it is changed only from Accounting (Spares tab).
     if (oldSale.entry_mode === 'spare') {
-      return res.status(409).json({ success: false, message: 'Change this paper bill from Spare bills.' });
+      return res.status(409).json({ success: false, message: 'Change this paper bill from Accounting.' });
     }
     if (oldSale.status === 'cancelled') {
       return res.status(400).json({ success: false, message: "This sale was undone or cancelled — it can't be changed." });

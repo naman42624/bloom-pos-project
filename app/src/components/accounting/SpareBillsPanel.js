@@ -8,14 +8,15 @@
  *   - type in a paper bill (HandBillScreen),
  *   - mark it Not used, or take a link back.
  * Lock month lives in the top bar (AccountingScreen); this panel gets the
- * locks from it and only reads them. The server (routes/bill-spares.js)
+ * locks from it and only reads them. Messages go to the screen's one toast
+ * (say). The server (routes/bill-spares.js)
  * decides everything; its refusals are shown in its own words.
  *
  * Props: from, to, locationId (null = all shops), shops, locks, reloadKey
- * (bumped after a lock change), onRefresh (reload the locks), onJump({ month,
- * locationId }) for the older-spares hint, notice { text, key } (from the
- * paper-bill form), header (the top bar and tabs, scrolled with the list),
- * initialDay (marked).
+ * (bumped after a lock change; the screen has already reloaded the locks),
+ * onRefresh (reload the locks), onJump({ month, locationId }) for the
+ * older-spares hint, say(text) (the screen's toast), header (the top bar and
+ * tabs, scrolled with the list), initialDay (marked).
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, Pressable, ActivityIndicator, RefreshControl, Modal, TextInput, KeyboardAvoidingView, Platform } from 'react-native';
@@ -30,7 +31,7 @@ import { showAlert } from '../../utils/alert';
 import { getShopTodayStr } from '../../utils/datetime';
 import { spareActions, spareChip, dayMon, monthLabel, monthOf, lockFor, olderHint } from '../../utils/spareRules';
 import { rangeLabel, monthOfRange } from '../../utils/accountingRules';
-import { Colors, FontSize, Spacing, BorderRadius, Shadows } from '../../constants/theme';
+import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const weekday = (day) => {
@@ -53,7 +54,7 @@ const TONES = {
   not_used: { bg: Colors.surfaceAlt, fg: Colors.textSecondary, icon: 'remove-circle-outline' },
 };
 
-export default function SpareBillsPanel({ from, to, locationId, shops = [], locks = [], reloadKey = 0, onRefresh, onJump, notice, header = null, initialDay = null }) {
+export default function SpareBillsPanel({ from, to, locationId, shops = [], locks = [], reloadKey = 0, onRefresh, onJump, say = () => {}, header = null, initialDay = null }) {
   const navigation = useNavigation();
   const { locked } = useAuth();
   const guard = useSubmitGuard();
@@ -63,19 +64,18 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [notice_, setNotice] = useState('');
   const [sheet, setSheet] = useState(null); // { spare, step: 'menu' | 'not_used' | 'unlink' }
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [sheetError, setSheetError] = useState('');
   const [linking, setLinking] = useState(null);
-  const noticeTimer = useRef(null);
   const [summary, setSummary] = useState(null);
   // The range on screen: a whole month ('2026-11') or any dates (null)
   const month = monthOfRange({ from, to });
   const label = rangeLabel({ from, to });
 
-  const load = useCallback(async (isRefresh) => {
+  // skipLocks: the screen already reloaded them (after a lock change)
+  const load = useCallback(async (isRefresh, skipLocks) => {
     if (!from || !to) return;
     const id = ++reqId.current;
     if (isRefresh) setRefreshing(true); else setLoading(true);
@@ -87,7 +87,7 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
       const [sp, sm] = await Promise.all([
         api.getBillSpares(params),
         api.getBillSpareSummary().catch(() => null),
-        isRefresh && onRefresh ? Promise.resolve(onRefresh()).catch(() => null) : null,
+        isRefresh && !skipLocks && onRefresh ? Promise.resolve(onRefresh()).catch(() => null) : null,
       ]);
       if (id !== reqId.current) return;
       setDays(sp?.data?.days || []);
@@ -105,7 +105,7 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
   const firstReload = useRef(true);
   useEffect(() => {
     if (firstReload.current) { firstReload.current = false; return; }
-    load(true);
+    load(true, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadKey]);
   // The lock screen no longer blurs this screen, so refetch when it closes
@@ -114,19 +114,6 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
     if (wasLocked.current && !locked) load(true);
     wasLocked.current = locked;
   }, [locked, load]);
-  useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current); }, []);
-
-  const say = (text) => {
-    setNotice(text);
-    if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    noticeTimer.current = setTimeout(() => setNotice(''), 5000);
-  };
-
-  // Back from the paper-bill form with what it saved
-  useEffect(() => {
-    if (notice?.key && notice?.text) say(notice.text);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [notice?.key]);
 
   // Each spare's own lock: its shop's or the all-shops one, for its month
   const lockOf = useCallback((spare) => lockFor(locks, spare.location_id, monthOf(spare.for_date)), [locks]);
@@ -387,12 +374,6 @@ export default function SpareBillsPanel({ from, to, locationId, shops = [], lock
         }}
       />
 
-      {!!notice_ && (
-        <View style={styles.notice} pointerEvents="none" accessibilityLiveRegion="polite">
-          <Ionicons name="checkmark-circle" size={20} color={Colors.success} />
-          <Text style={styles.noticeText}>{notice_}</Text>
-        </View>
-      )}
     </View>
   );
 }
@@ -409,8 +390,6 @@ const styles = StyleSheet.create({
   hintText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
   lockBtn: { minHeight: 44, minWidth: 88, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   lockBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
-  notice: { position: 'absolute', left: Spacing.md, right: Spacing.md, bottom: Spacing.md, maxWidth: 560, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.successLight, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.success, padding: Spacing.md, ...Shadows.md },
-  noticeText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
   dayCard: { backgroundColor: Colors.surface, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, paddingHorizontal: Spacing.md, paddingTop: Spacing.sm, marginBottom: Spacing.sm },
   dayCardMarked: { borderColor: Colors.primary, borderWidth: 2 },
   countText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },

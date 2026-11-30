@@ -12,6 +12,14 @@ function loadModule(file) {
   m._compile(code, file);
   return m.exports;
 }
+// App modules it imports (spareRules, gst) go through babel too
+const SRC = path.join(__dirname, '../src') + path.sep;
+const plainJs = Module._extensions['.js'];
+Module._extensions['.js'] = function (m, file) {
+  if (!file.startsWith(SRC)) return plainJs(m, file);
+  const { code } = babel.transformFileSync(file, { presets: ['babel-preset-expo'], babelrc: false, configFile: false });
+  m._compile(code, file);
+};
 const r = loadModule(path.join(__dirname, '../src/utils/accountingRules.js'));
 // Server rules mirrored here (they need a database to load):
 // utils/accounting.js parseRange (MAX_DAYS 366, RANGE_MESSAGE) and
@@ -20,16 +28,16 @@ const r = loadModule(path.join(__dirname, '../src/utils/accountingRules.js'));
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
-// ─── monthRange ──────────────────────────────────────────────
+// ─── monthBounds ──────────────────────────────────────────────
 test('month range: a 30-day and a 31-day month', () => {
-  assert.deepStrictEqual(r.monthRange('2026-11'), { from: '2026-11-01', to: '2026-11-30' });
-  assert.deepStrictEqual(r.monthRange('2026-12'), { from: '2026-12-01', to: '2026-12-31' });
+  assert.deepStrictEqual(r.monthBounds('2026-11'), { from: '2026-11-01', to: '2026-11-30' });
+  assert.deepStrictEqual(r.monthBounds('2026-12'), { from: '2026-12-01', to: '2026-12-31' });
 });
 test('month range: February, plain and leap years', () => {
-  assert.deepStrictEqual(r.monthRange('2026-02'), { from: '2026-02-01', to: '2026-02-28' });
-  assert.deepStrictEqual(r.monthRange('2028-02'), { from: '2028-02-01', to: '2028-02-29' });
-  assert.deepStrictEqual(r.monthRange('2100-02'), { from: '2100-02-01', to: '2100-02-28' });
-  assert.deepStrictEqual(r.monthRange('2000-02'), { from: '2000-02-01', to: '2000-02-29' });
+  assert.deepStrictEqual(r.monthBounds('2026-02'), { from: '2026-02-01', to: '2026-02-28' });
+  assert.deepStrictEqual(r.monthBounds('2028-02'), { from: '2028-02-01', to: '2028-02-29' });
+  assert.deepStrictEqual(r.monthBounds('2100-02'), { from: '2100-02-01', to: '2100-02-28' });
+  assert.deepStrictEqual(r.monthBounds('2000-02'), { from: '2000-02-01', to: '2000-02-29' });
 });
 
 // ─── monthOfRange ────────────────────────────────────────────
@@ -91,6 +99,22 @@ test('file name slug works like the server one', () => {
 test('query: All shops sends no location_id; one shop sends its id', () => {
   assert.deepStrictEqual(r.accountingQuery({ from: '2026-11-01', to: '2026-11-30' }, null), { from: '2026-11-01', to: '2026-11-30' });
   assert.deepStrictEqual(r.accountingQuery({ from: '2026-11-01', to: '2026-11-30' }, 4), { from: '2026-11-01', to: '2026-11-30', location_id: 4 });
+});
+
+// ─── canLock ─────────────────────────────────────────────────
+const NOV = { from: '2026-11-01', to: '2026-11-30' };
+test('Lock month works once the shop, the start view and the locks are loaded', () => {
+  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: true, range: NOV }), true);
+  assert.strictEqual(r.canLock({ locationId: null, startReady: true, locksLoaded: true, range: NOV }), true, 'All shops is a choice');
+});
+test('Lock month waits while anything is still loading', () => {
+  assert.strictEqual(r.canLock({ locationId: undefined, startReady: true, locksLoaded: true, range: NOV }), false, 'shops not loaded');
+  assert.strictEqual(r.canLock({ locationId: 4, startReady: false, locksLoaded: true, range: NOV }), false, 'start view not ready');
+  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: false, range: NOV }), false, 'locks not loaded');
+});
+test('Lock month needs one whole month', () => {
+  assert.strictEqual(r.canLock({ locationId: 4, startReady: true, locksLoaded: true, range: { from: '2026-11-03', to: '2026-11-18' } }), false);
+  assert.strictEqual(r.canLock(null), false);
 });
 
 let failed = 0;

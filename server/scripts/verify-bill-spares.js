@@ -603,7 +603,7 @@ check('Edit Sale refuses a hand-bill sale', async () => {
   assert(s.entry_mode === 'spare', `entry_mode ${s.entry_mode}`);
   for (const body of [{ order_notes: 'changed' }, { payments: [{ method: 'cash', amount: 100 }] }]) {
     const r = await api('PUT', `/sales/${t2.saleId}`, owner.token, body);
-    assert(r.status === 409 && r.body.message === 'Change this paper bill from Spare bills.', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
+    assert(r.status === 409 && r.body.message === 'Change this paper bill from Accounting.', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
   }
   const after = await db.prepare('SELECT customer_notes, (SELECT COUNT(*) FROM payments WHERE sale_id = ?) AS n FROM sales WHERE id = ?').get(t2.saleId, t2.saleId);
   assert(after.customer_notes !== 'changed' && Number(after.n) === 6, `sale changed: ${JSON.stringify(after)}`);
