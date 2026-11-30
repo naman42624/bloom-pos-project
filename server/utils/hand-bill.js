@@ -15,7 +15,8 @@
  *
  * Everything runs in the caller's withMoneyTx. Lock order (same as the bill
  * route, so there is no lock cycle): every sale row first, in ascending id
- * order (the hand-bill sale, the old and the new top-up), then the spare row.
+ * order (the hand-bill sale, the old and the new top-up), then a new sale's
+ * number (per-shop lock 41001), then the spare row.
  * The payment's reference_number keeps where the money is:
  * 'paper:owner', 'paper:register' or 'paper:topup:<top-up sale id>'.
  */
@@ -142,16 +143,22 @@ async function oldTopupParts(db, top, spare) {
   }
 }
 
-// Locks sale rows (ascending id), then the spare row. Returns { sales, spare }.
-async function lockSalesThenSpare(db, saleIds, spareId) {
+// Locks sale rows (ascending id), then the spare row. Returns { sales, spare,
+// saleNumber }. With saleNumberFor (a shop id: a new hand-bill sale), the
+// sale number is taken between the two (its per-shop lock, 41001), so the
+// spare is never held while waiting on 41001: a checkout bill holds 41001
+// and then waits on the series lock, which an earlier-day bill holds while
+// it waits on the spare.
+async function lockSalesThenSpare(db, saleIds, spareId, { saleNumberFor = null } = {}) {
   const ids = [...new Set(saleIds.filter((x) => Number.isInteger(x) && x > 0))].sort((a, b) => a - b);
   const sales = new Map();
   for (const id of ids) {
     const row = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(id);
     if (row) sales.set(id, row);
   }
+  const saleNumber = saleNumberFor ? await generateSaleNumber(db, saleNumberFor) : null;
   const spare = await db.prepare(`SELECT ${SPARE_COLS} FROM bill_spares WHERE id = ? FOR UPDATE`).get(spareId);
-  return { sales, spare };
+  return { sales, spare, saleNumber };
 }
 
 // A close top-up of the spare's shop and day that an amount can move to or
@@ -237,7 +244,7 @@ function atOnDay(day, hhmm) {
 /* Creates (existingSale null) or rewrites a hand-bill sale on `spare`. The
  * caller has locked every sale row (existing sale, old and new top-up) and
  * then the spare, and checked the spare's status. Returns the sale id. */
-async function writeHandBill(db, { spare, existingSale = null, body, user, lockedSales = new Map() }) {
+async function writeHandBill(db, { spare, existingSale = null, body, user, lockedSales = new Map(), saleNumber = null }) {
   if (!db.isMoneyTx) throw new Error('writeHandBill must run inside withMoneyTx');
   const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(spare.location_id);
   if (!shop || !String(shop.gst_number || '').trim()) throw refuse(409, MSG.shopGstin);
@@ -299,7 +306,8 @@ async function writeHandBill(db, { spare, existingSale = null, body, user, locke
     await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(saleId);
     await db.prepare('DELETE FROM payments WHERE sale_id = ?').run(saleId);
   } else {
-    const saleNumber = await generateSaleNumber(db, spare.location_id);
+    // Taken by lockSalesThenSpare before the spare was locked
+    const number = saleNumber || await generateSaleNumber(db, spare.location_id);
     const r = await db.prepare(`
       INSERT INTO sales (sale_number, location_id, customer_id, customer_name, customer_phone, subtotal, tax_total, discount_amount,
         delivery_charges, created_at, scheduled_date, scheduled_time, grand_total, payment_status, order_type, channel, priority, status,
@@ -308,7 +316,7 @@ async function writeHandBill(db, { spare, existingSale = null, body, user, locke
         invoice_number, invoice_fy, bill_date, billed_at, billed_by)
       VALUES (?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 'paid', 'walk_in', 'walk_in', 'normal', 'completed',
         0, ?, ?, 'spare', 2, 0, 0, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, ?)
-    `).run(saleNumber, spare.location_id, body.customer_name, body.customer_phone, itemsTaxableP / 100, itemsTaxP / 100,
+    `).run(number, spare.location_id, body.customer_name, body.customer_phone, itemsTaxableP / 100, itemsTaxP / 100,
       saleAt, spare.for_date, body.time, totalP / 100, user.id, user.id,
       bill.taxableP / 100, bill.cgstP / 100, bill.sgstP / 100, body.buyer_gstin, body.buyer_legal_name, body.buyer_address, body.note || '',
       spare.invoice_number, spare.fy, spare.for_date, nowLocal(), user.id);

@@ -4,6 +4,7 @@
  * series free for paper bills written by hand, right after its last bill and
  * before the next day's first one, so the series stays in date order. A day
  * counts if the shop had a sale (any status) or opened a register that day.
+ * Only shops that can make bills get spares: type shop, open, with a GSTIN.
  *
  * Reserving runs inside the caller's money transaction (withMoneyTx): first
  * from nextNumber, before it gives out a new bill number, and from a
@@ -46,6 +47,28 @@ async function sparesStart(db) {
   return (await setting(db, 'bill_spares_from')) || today;
 }
 
+// A location (alias l) that gets spares and is counted in the summary and
+// the reminder: a shop, open, with a GSTIN. An old spare at a shop closed
+// since stops nagging.
+const SPARE_SHOP_SQL = "COALESCE(l.type, 'shop') = 'shop' AND l.is_active = 1 AND TRIM(COALESCE(l.gst_number, '')) <> ''";
+
+// Empty spares from days before `day` at such shops: { n, oldest, location_id }
+// (the shop of the oldest one).
+async function openOlderSpares(db, day) {
+  const where = `b.status = 'open' AND b.for_date < ? AND ${SPARE_SHOP_SQL}`;
+  const r = await db.prepare(`
+    SELECT COUNT(*) AS n, to_char(MIN(b.for_date), 'YYYY-MM-DD') AS oldest
+    FROM bill_spares b JOIN locations l ON l.id = b.location_id WHERE ${where}
+  `).get(day);
+  const n = Number(r && r.n) || 0;
+  if (!n) return { n: 0, oldest: null, location_id: null };
+  const o = await db.prepare(`
+    SELECT b.location_id FROM bill_spares b JOIN locations l ON l.id = b.location_id WHERE ${where}
+    ORDER BY b.for_date, b.id LIMIT 1
+  `).get(day);
+  return { n, oldest: r.oldest, location_id: o && o.location_id != null ? Number(o.location_id) : null };
+}
+
 // Shop days in [fromDay, beforeDay) with a sale or a register opened, that
 // have no spares row yet, by day and then shop.
 async function countingDays(db, locationIds, fromDay, beforeDay) {
@@ -76,12 +99,11 @@ async function reserveDueSpares(db, { locationId = null, today } = {}) {
   const { nextNumber } = require('./invoice-number');
   const day = asDay(today);
   const allMode = (await setting(db, 'invoice_series_mode')) === 'all';
-  let locIds;
-  if (allMode || locationId == null) {
-    locIds = (await db.prepare('SELECT id FROM locations ORDER BY id').all()).map((r) => Number(r.id));
-  } else {
-    locIds = [Number(locationId)];
-  }
+  // Only shops that can make bills: a shop, open, with a GSTIN
+  const one = !allMode && locationId != null;
+  const locIds = (await db.prepare(`SELECT l.id FROM locations l WHERE ${SPARE_SHOP_SQL}${one ? ' AND l.id = ?' : ''} ORDER BY l.id`)
+    .all(...(one ? [Number(locationId)] : []))).map((r) => Number(r.id));
+  if (!locIds.length) return 0;
   const keys = allMode ? ['bill:all'] : locIds.map((id) => `bill:loc:${id}`).sort();
   for (const key of keys) {
     await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, hashtext(?))) x').get(SERIES_LOCK_NS, key);
@@ -127,10 +149,8 @@ function spareReminderText(n, oldest) {
 // the in-transaction notification write.
 async function runSpareReminders(db, today = todayStr(), opts = {}) {
   const day = asDay(today);
-  const stat = await db.prepare(`
-    SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest FROM bill_spares WHERE status = 'open' AND for_date < ?
-  `).get(day);
-  const n = Number(stat && stat.n) || 0;
+  const stat = await openOlderSpares(db, day);
+  const n = stat.n;
   if (!n) return 0;
   const only = Array.isArray(opts.ownerIds) ? new Set(opts.ownerIds.map(Number)) : null;
   const msg = { title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest), type: 'bill_spares', data: { screen: 'SpareBills' } };
@@ -240,6 +260,6 @@ function scheduleBillSpares(getDb) {
 }
 
 module.exports = {
-  seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares,
+  seriesKeyFor, sparesStart, countingDays, reserveDueSpares, runSpareReminders, scheduleBillSpares, openOlderSpares, SPARE_SHOP_SQL,
   dayMon, billFromSpare, lockFirstOpenSpare, spareReminderText, tickPlan, SPARE_COLS, SPARE_TAKEN_MESSAGE, SERIES_LOCK_NS,
 };

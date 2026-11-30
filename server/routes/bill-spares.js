@@ -4,7 +4,8 @@
  * the owner sees them by day, links one to a sale of that day, takes a link
  * back, types a paper bill into one (utils/hand-bill.js), marks one Not
  * used, and corrects the buyer on any bill.
- * Lock order: sale row(s), ascending id, then the spare row.
+ * Lock order: sale row(s), ascending id, then (a new paper bill) its sale
+ * number's per-shop lock 41001, then the spare row.
  * A locked month (utils/bill-locks.js) refuses every change to a bill dated
  * in it; each check runs in the route's transaction before any write.
  */
@@ -14,7 +15,7 @@ const { authenticate, authorize } = require('../middleware/auth');
 const { todayStr, shopDayRangeUtc, nowLocal, parseServerDate } = require('../utils/time');
 const { billDayFromRows, hasProcessedRefund, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 const { GSTIN_RE } = require('../utils/gst-settings');
-const { dayMon, billFromSpare, SPARE_COLS, SPARE_TAKEN_MESSAGE } = require('../utils/bill-spares');
+const { dayMon, billFromSpare, openOlderSpares, reserveDueSpares, SPARE_COLS, SPARE_TAKEN_MESSAGE } = require('../utils/bill-spares');
 const hb = require('../utils/hand-bill');
 const bl = require('../utils/bill-locks');
 
@@ -93,24 +94,15 @@ router.get('/', async (req, res, next) => {
 });
 
 // ─── GET /api/bill-spares/summary ────────────────────────────────────
-// Open spares from days before today, all shops.
+// Open spares from days before today, every shop that still uses spares.
 router.get('/summary', async (req, res, next) => {
   try {
     const db = await getDb();
     const today = todayStr();
-    const r = await db.prepare(`
-      SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest
-      FROM bill_spares WHERE status = 'open' AND for_date < ?
-    `).get(today);
-    // The shop of the oldest empty spare, so the screen can open on it
-    const o = r.oldest ? await db.prepare(`
-      SELECT location_id FROM bill_spares WHERE status = 'open' AND for_date < ?
-      ORDER BY for_date, id LIMIT 1
-    `).get(today) : null;
-    res.json({ success: true, data: {
-      open_older: Number(r.n) || 0, oldest: r.oldest || null,
-      oldest_location_id: o && o.location_id != null ? Number(o.location_id) : null,
-    } });
+    // Only shops that still use spares; oldest_location_id is the shop of
+    // the oldest empty spare, so the screen can open on it
+    const r = await openOlderSpares(db, today);
+    res.json({ success: true, data: { open_older: r.n, oldest: r.oldest, oldest_location_id: r.location_id } });
   } catch (err) { next(err); }
 });
 
@@ -118,8 +110,9 @@ router.get('/summary', async (req, res, next) => {
 // GET    /api/bill-spares/locks
 // POST   /api/bill-spares/locks { location_id|null, month: 'YYYY-MM', confirm? }
 // DELETE /api/bill-spares/locks/:id
-// location_id null locks the month for every shop. Empty spares in that
-// month (that shop, or every shop) are counted first: without confirm the
+// location_id null locks the month for every shop. Spares still due are
+// reserved first; then empty spares in that month (that shop, or every
+// shop) are counted: without confirm the
 // answer is 409 OPEN_SPARES; with it they are marked Not used, then locked.
 
 function lockOut(r) {
@@ -153,6 +146,10 @@ router.post('/locks', async (req, res, next) => {
       if (locationId !== null && !(await db.prepare('SELECT id FROM locations WHERE id = ?').get(locationId))) return fail(404, 'Shop not found');
       const existing = await db.prepare(`SELECT ${LOCK_COLS} WHERE COALESCE(k.location_id, 0) = ? AND k.month = ?`).get(locationId || 0, month);
       if (existing) return { status: 200, body: { success: true, data: { ...lockOut(existing), closed: 0, already: true } } };
+      // Spares still due (before the 00:30 tick, or after the server was
+      // down) are made first, so none lands in the month after it is locked.
+      // Takes the series lock before the spare rows below (same as the bill route).
+      await reserveDueSpares(db, { locationId });
 
       const { from, before } = bl.monthRange(month);
       const params = [from, before];
@@ -210,7 +207,7 @@ router.delete('/locks/:id(\\d+)', async (req, res, next) => {
 
 // ─── GET /api/bill-spares/:id/candidates?q= ──────────────────────────
 // Sales at the spare's shop that could take it: no bill, not cancelled, no
-// refund, and their bill day (the day fully paid) is the spare's day.
+// refund, more than ₹0 (a close top-up a paper bill took in full is ₹0), and their bill day (the day fully paid) is the spare's day.
 router.get('/:id(\\d+)/candidates', async (req, res, next) => {
   try {
     const db = await getDb();
@@ -229,7 +226,7 @@ router.get('/:id(\\d+)/candidates', async (req, res, next) => {
       SELECT s.id, s.sale_number, s.customer_name, s.customer_phone, s.grand_total, s.order_type, s.status,
              s.created_at
       FROM sales s
-      WHERE s.location_id = ? AND s.invoice_number IS NULL AND s.status <> 'cancelled'
+      WHERE s.location_id = ? AND s.invoice_number IS NULL AND s.status <> 'cancelled' AND COALESCE(s.grand_total, 0) > 0
         AND ((s.created_at >= ? AND s.created_at < ?)
           OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.created_at >= ? AND p.created_at < ?))
         AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.sale_id = s.id AND COALESCE(r.status, 'processed') = 'processed')
@@ -415,13 +412,15 @@ async function handBillRoute(req, res, next, editing) {
     const id = spareId(req);
     const body = hb.parseHandBill(req.body);
     const db0 = await getDb();
-    const peek = await db0.prepare('SELECT sale_id FROM bill_spares WHERE id = ?').get(id);
+    const peek = await db0.prepare('SELECT sale_id, location_id FROM bill_spares WHERE id = ?').get(id);
     if (!peek) return res.status(404).json({ success: false, message: 'Spare bill not found' });
     const saleId = editing && peek.sale_id != null ? Number(peek.sale_id) : null;
     const oldTop = saleId ? await hb.oldTopupId(db0, saleId) : null;
 
     const outcome = await withMoneyTx(async (db) => {
-      const { sales, spare } = await hb.lockSalesThenSpare(db, [saleId, oldTop, body.topup_sale_id], id);
+      // A new paper bill takes its sale number before the spare (lock order)
+      const { sales, spare, saleNumber } = await hb.lockSalesThenSpare(db, [saleId, oldTop, body.topup_sale_id], id,
+        { saleNumberFor: editing ? null : Number(peek.location_id) });
       if (!spare) return fail(404, 'Spare bill not found');
       await bl.assertMonthOpen(db, spare.location_id, spare.for_date);
       let existing = null;
@@ -435,7 +434,7 @@ async function handBillRoute(req, res, next, editing) {
         return fail(409, SPARE_TAKEN_MESSAGE);
       }
       const before = existing ? await hb.snapshot(db, saleId) : null;
-      const newId = await hb.writeHandBill(db, { spare, existingSale: existing, body, user: req.user, lockedSales: sales });
+      const newId = await hb.writeHandBill(db, { spare, existingSale: existing, body, user: req.user, lockedSales: sales, saleNumber });
       const after = await hb.snapshot(db, newId);
       const sale = await db.prepare('SELECT sale_number, invoice_number, grand_total FROM sales WHERE id = ?').get(newId);
       await db.prepare(`

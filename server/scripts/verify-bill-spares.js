@@ -48,11 +48,22 @@ async function saveState() {
   if (savedSettings) return;
   const db = await getDb();
   for (const k of COUNTER_KEYS) await touchCounter(k);
-  savedSettings = {};
+  const s = {};
   for (const k of SETTING_KEYS) {
     const r = await db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
-    savedSettings[k] = r ? r.value : null;
+    s[k] = r ? r.value : null;
   }
+  savedSettings = s;
+}
+
+// A test location (deleted in cleanup) with its bill counter saved
+async function testLocation(ownerId, { name = 'Spare bills test shop', type = 'shop', active = 1, gstin = '27AAPFU0939F1ZV' } = {}) {
+  const db = await getDb();
+  const r = await db.prepare('INSERT INTO locations (name, type, is_active, gst_number, created_by) VALUES (?, ?, ?, ?, ?)').run(name, type, active, gstin, ownerId);
+  const id = Number(r.lastInsertRowid);
+  created.locationIds.push(id);
+  await touchCounter(`bill:loc:${id}`);
+  return id;
 }
 
 async function setSetting(key, value) {
@@ -242,11 +253,8 @@ check('all mode: two shops share bill:all, ordered by day then shop', async () =
   const owner = await loginOwner();
   const db = await getDb();
   const [d, d2] = await takeFreeDays(2, { consecutive: true });
-  const shop = await db.prepare("INSERT INTO locations (name, type, created_by) VALUES ('Spare bills test shop', 'shop', ?)").run(owner.id);
-  created.locationIds.push(shop.lastInsertRowid);
-  const other = Number(shop.lastInsertRowid);
+  const other = await testLocation(owner.id);
   assert(other > LOC, `test shop id ${other}`);
-  await touchCounter(`bill:loc:${other}`);
   await setSetting('invoice_series_mode', 'all');
   await setSetting('bill_spares_from', d);
   await setSetting('bill_spares_per_day', '3');
@@ -266,6 +274,59 @@ check('all mode: two shops share bill:all, ordered by day then shop', async () =
   } finally {
     await setSetting('invoice_series_mode', savedSettings.invoice_series_mode || 'shop');
   }
+});
+
+check('a shop with no GSTIN, an inactive shop and a warehouse get no spares', async () => {
+  const owner = await loginOwner();
+  const [d] = await takeFreeDays(1);
+  const noGstin = await testLocation(owner.id, { name: 'Spare bills test no GSTIN', gstin: null });
+  const blank = await testLocation(owner.id, { name: 'Spare bills test blank GSTIN', gstin: '   ' });
+  const inactive = await testLocation(owner.id, { name: 'Spare bills test closed shop', active: 0 });
+  const store = await testLocation(owner.id, { name: 'Spare bills test store', type: 'warehouse' });
+  const shops = [noGstin, blank, inactive, store];
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  for (const id of shops) await registerOn(id, d, owner.id); // each had a register that day
+  for (const id of shops) {
+    const r = await reserve({ locationId: id, today: addDays(d, 1) });
+    assert(r.made === 0 && r.rows.length === 0 && r.days.length === 0, `shop ${id}: ${JSON.stringify(r)}`);
+  }
+  const every = await reserve({ today: addDays(d, 1) });
+  assert(every.made === 0 && every.rows.length === 0 && every.days.length === 0, `every shop: ${JSON.stringify(every)}`);
+  await setSetting('invoice_series_mode', 'all');
+  try {
+    const all = await reserve({ today: addDays(d, 1) });
+    assert(all.made === 0 && all.rows.length === 0 && all.days.length === 0, `all mode: ${JSON.stringify(all)}`);
+  } finally {
+    await setSetting('invoice_series_mode', savedSettings.invoice_series_mode || 'shop');
+  }
+});
+
+check('summary and reminder count leave out spares at a shop closed since', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [d] = await takeFreeDays(1);
+  const shop = await testLocation(owner.id, { name: 'Spare bills test closing shop' });
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  await registerOn(shop, d, owner.id);
+  const r = await reserve({ locationId: shop, today: addDays(d, 1) });
+  assert(r.made === 3, `made ${r.made}`);
+  await setSetting('bill_spares_from', todayStr());
+  const sum = async () => {
+    const x = await api('GET', '/bill-spares/summary', owner.token);
+    assert(x.status === 200, `summary ${x.status} ${JSON.stringify(x.body)}`);
+    return x.body.data;
+  };
+  const stat = () => bs().openOlderSpares(db, todayStr());
+  const before = await sum();
+  const sBefore = await stat();
+  await db.prepare('UPDATE locations SET is_active = 0 WHERE id = ?').run(shop);
+  const after = await sum();
+  const sAfter = await stat();
+  assert(after.open_older === before.open_older - 3, `summary ${before.open_older} -> ${after.open_older}`);
+  assert(after.oldest_location_id !== shop, `oldest shop ${after.oldest_location_id}`);
+  assert(sAfter.n === sBefore.n - 3, `reminder count ${sBefore.n} -> ${sAfter.n}`);
 });
 
 check('31 March spares use the earlier financial year', async () => {
@@ -556,7 +617,8 @@ check('list shows day D\'s spares newest day first; manager gets 403', async () 
   assert(sum.status === 200 && Number(sd.open_older) >= 6 && sd.oldest && sd.oldest <= d, `summary ${sum.status} ${JSON.stringify(sum.body)}`);
   {
     const sdb = await getDb();
-    const first = await sdb.prepare("SELECT location_id, to_char(for_date, 'YYYY-MM-DD') AS d FROM bill_spares WHERE status = 'open' AND for_date < ? ORDER BY for_date, id LIMIT 1").get(todayStr());
+    const first = await sdb.prepare(`SELECT b.location_id, to_char(b.for_date, 'YYYY-MM-DD') AS d FROM bill_spares b JOIN locations l ON l.id = b.location_id
+      WHERE b.status = 'open' AND b.for_date < ? AND ${bs().SPARE_SHOP_SQL} ORDER BY b.for_date, b.id LIMIT 1`).get(todayStr());
     assert(Number.isInteger(sd.oldest_location_id) && first && first.d === sd.oldest && Number(first.location_id) === sd.oldest_location_id,
       `summary oldest_location_id ${JSON.stringify(sd)} vs ${JSON.stringify(first)}`);
   }
@@ -587,6 +649,20 @@ check('candidates show only sales whose bill day is D', async () => {
   assert(q.status === 200 && Array.isArray(q.body.data), `q shape ${q.status} ${JSON.stringify(q.body)}`);
   const qIds = q.body.data.map((s) => s.id);
   assert(qIds.length === 1 && qIds[0] === t3.sB, `q ${num}: ${qIds}`);
+});
+
+check('candidates leave out a ₹0 sale', async () => {
+  assert(t3.spD.length, 'needs the spares above');
+  const owner = await loginOwner();
+  const db = await getDb();
+  // A close top-up that a paper bill took in full is left at ₹0
+  const zero = await saleOn(owner.token, t3.d);
+  await db.prepare('UPDATE sales SET grand_total = 0 WHERE id = ?').run(zero);
+  const r = await api('GET', `/bill-spares/${t3.spD[0]}/candidates`, owner.token);
+  assert(r.status === 200 && Array.isArray(r.body.data), `candidates ${r.status} ${JSON.stringify(r.body)}`);
+  const ids = r.body.data.map((s) => s.id);
+  assert(!ids.includes(zero), `₹0 sale ${zero} offered: ${ids}`);
+  assert(ids.includes(t3.sA), `missing ${t3.sA}: ${ids}`);
 });
 
 check('link gives the sale the spare\'s number, bill_date D, spare used', async () => {
@@ -1052,6 +1128,48 @@ check('two hand bills on one spare at once: one wins, no extra sale', async () =
   assert(sp.status === 'used' && Number(sp.sale_id) === Number(ok[0].body.data.sale_id), `spare ${JSON.stringify(sp)}`);
 });
 
+check('a new hand bill waits for the sale number before it locks the spare', async () => {
+  const owner = await loginOwner();
+  const [d] = await takeFreeDays(1);
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  await saleOn(owner.token, d);
+  const r = await reserve({ locationId: LOC, today: addDays(d, 1) });
+  await setSetting('bill_spares_from', todayStr());
+  assert(r.made === 3, `made ${r.made}`);
+  const spare = r.rows[0].id;
+  // Hold this shop's sale-number lock (41001) while the hand bill starts
+  let release; const gate = new Promise((ok) => { release = ok; });
+  let holding; const held = new Promise((ok) => { holding = ok; });
+  const holder = withMoneyTx(async (tx) => {
+    await tx.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(41001, ?::int)) x').get(LOC);
+    holding();
+    await gate;
+  });
+  await held;
+  const pending = handBill(owner.token, spare, { customer_name: 'Lock order buyer', items: HB_LINES, method: 'upi', money_place: 'owner' });
+  let spareFree = null;
+  try {
+    await new Promise((ok) => setTimeout(ok, 700));
+    // The spare row is not locked while the hand bill waits on 41001
+    spareFree = await withMoneyTx(async (tx) => {
+      try {
+        await tx.prepare('SELECT id FROM bill_spares WHERE id = ? FOR UPDATE NOWAIT').get(spare);
+        return true;
+      } catch (e) {
+        if (/could not obtain lock/i.test(e.message)) return false;
+        throw e;
+      }
+    });
+  } finally {
+    release();
+    await holder;
+  }
+  const done = await pending;
+  assert(done.status === 200, `hand bill ${done.status} ${JSON.stringify(done.body)}`);
+  assert(spareFree === true, 'the spare row was locked while the hand bill waited for its sale number');
+});
+
 check('a hand-bill sale appears in that day\'s sales report', async () => {
   assert(t4.hbOwner, 'needs the owner hand bill above');
   const owner = await loginOwner();
@@ -1349,6 +1467,68 @@ check('a lock on this month refuses Generate bill and a credit note today, not a
   assert(rf.status === 201 && rf.body.data.credit_note_number, `credit note after unlock ${rf.status} ${JSON.stringify(rf.body)}`);
 });
 
+check('lock reserves the spares still due first, so they are counted and closed', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const cur = todayStr().slice(0, 7);
+  let d = null;
+  for (let i = 0; i < 40 && !d; i++) {
+    const [x] = await takeFreeDays(1);
+    if (x.slice(0, 7) !== cur) d = x;
+  }
+  assert(d, 'no free day in a past month');
+  const m = d.slice(0, 7);
+  // Its own shop, so the lock's reservation can only reach this one day
+  const shop = await testLocation(owner.id, { name: 'Spare bills test late shop' });
+  await registerOn(shop, d, owner.id);
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  const snap = await spareSnapshot(db);
+  let ask; let made;
+  try {
+    ask = await lockMonth(owner.token, { location_id: shop, month: m });
+  } finally {
+    made = await recordNewSpares(db, snap.beforeId, snap.hadDays);
+    await setSetting('bill_spares_from', todayStr());
+  }
+  assert(made.rows.length === 3 && made.rows.every((x) => x.for_date === d), `reserved ${JSON.stringify(made.rows)}`);
+  assert(ask.status === 409 && ask.body.code === 'OPEN_SPARES' && Number(ask.body.count) === 3, `ask ${ask.status} ${JSON.stringify(ask.body)}`);
+  const ok = await lockMonth(owner.token, { location_id: shop, month: m, confirm: true });
+  assert(ok.status === 200 && Number(ok.body.data.closed) === 3, `lock ${ok.status} ${JSON.stringify(ok.body)}`);
+  for (const x of made.rows) assert((await spareRow(x.id)).status === 'not_used', `spare ${x.id} still open`);
+  const del = await api('DELETE', `/bill-spares/locks/${ok.body.data.id}`, owner.token);
+  assert(del.status === 200, `unlock ${del.status}`);
+});
+
+check('Edit Sale on a billed sale refuses printed-field changes in a locked month', async () => {
+  const owner = await loginOwner();
+  const cur = todayStr().slice(0, 7);
+  // Its own shop, so the lock on this month stops nothing else
+  const shop = await testLocation(owner.id, { name: 'Spare bills test edit shop' });
+  const billed = await newSale(owner.token, { location_id: shop });
+  const plain = await newSale(owner.token, { location_id: shop });
+  const b = await api('POST', `/sales/${billed}/bill`, owner.token, {});
+  assert(b.status === 200, `bill ${b.status} ${JSON.stringify(b.body)}`);
+  const lk = await lockMonth(owner.token, { location_id: shop, month: cur, confirm: true });
+  assert(lk.status === 200, `lock ${lk.status} ${JSON.stringify(lk.body)}`);
+  const want = msgLocked(cur);
+  try {
+    for (const body of [{ customer_name: 'Locked name' }, { customer_phone: '9000000001' }, { delivery_address: 'Locked street' }, { payments: [{ method: 'upi', amount: 100 }] }]) {
+      const r = await api('PUT', `/sales/${billed}`, owner.token, body);
+      assert(r.status === 409 && r.body.message === want && r.body.code === 'MONTH_LOCKED', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
+    }
+    assert((await saleBill(billed)).customer_name !== 'Locked name', 'name changed');
+    const note = await api('PUT', `/sales/${billed}`, owner.token, { order_notes: 'spare bills test note' });
+    assert(note.status === 200, `note ${note.status} ${JSON.stringify(note.body)}`);
+    const p = await api('PUT', `/sales/${plain}`, owner.token, { customer_name: 'Unbilled name' });
+    assert(p.status === 200 && (await saleBill(plain)).customer_name === 'Unbilled name', `unbilled ${p.status} ${JSON.stringify(p.body)}`);
+  } finally {
+    await api('DELETE', `/bill-spares/locks/${lk.body.data.id}`, owner.token);
+  }
+  const after = await api('PUT', `/sales/${billed}`, owner.token, { customer_name: 'Open name' });
+  assert(after.status === 200 && (await saleBill(billed)).customer_name === 'Open name', `after unlock ${after.status} ${JSON.stringify(after.body)}`);
+});
+
 check('reminder sent once a day to owners only, with the exact body', async () => {
   const owner = await loginOwner();
   const db = await getDb();
@@ -1361,7 +1541,7 @@ check('reminder sent once a day to owners only, with the exact body', async () =
   assert(r.made === 3, `made ${r.made}`);
   let today = todayStr();
   if (await db.prepare("SELECT 1 AS ok FROM audit_logs WHERE entity_type = 'bill_spare_reminder' AND entity_id = 0 AND action = ?").get(today)) today = addDays(today, 3650);
-  const stat = await db.prepare("SELECT COUNT(*) AS n, to_char(MIN(for_date), 'YYYY-MM-DD') AS oldest FROM bill_spares WHERE status = 'open' AND for_date < ?").get(today);
+  const stat = await bs().openOlderSpares(db, today);
   const n = Number(stat.n);
   const body = n === 1
     ? `1 spare bill is still empty, from ${dayMon(stat.oldest)}. Fill it or mark it Not used.`

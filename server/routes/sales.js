@@ -1389,7 +1389,12 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     // Every write below is one transaction. Lock order: the sale row, then
     // the open register (only when payments change).
     const newState = await withMoneyTx(async (db) => {
-    await db.prepare('SELECT id FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+    const locked = await db.prepare("SELECT location_id, billed_at, to_char(bill_date, 'YYYY-MM-DD') AS bill_date FROM sales WHERE id = ? FOR UPDATE").get(saleId);
+    // What the bill prints (name, phone, address, how it was paid) stays as
+    // filed while the bill's month is locked. Notes still change.
+    if (locked && locked.billed_at && ['customer_name', 'customer_phone', 'delivery_address', 'payments'].some((k) => req.body[k] !== undefined)) {
+      await assertMonthOpen(db, locked.location_id, locked.bill_date || localToday(parseServerDate(locked.billed_at)));
+    }
     const updates = [];
     const params = [];
 
