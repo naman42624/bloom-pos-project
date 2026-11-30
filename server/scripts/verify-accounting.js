@@ -589,6 +589,129 @@ check('all shops: one block per GSTIN, totals equal the per-shop calls added up'
   assert(JSON.stringify(dayGot) === JSON.stringify(dayWant), `days all ${JSON.stringify(dayGot)} vs shops ${JSON.stringify(dayWant)}`);
 });
 
+// ─── Excel workbook (Task 2) ─────────────────────────────────────────
+
+const SHEETS = ['Bill register', 'GST summary', 'Credit notes', 'Spares', 'Day-wise sales', 'Day-wise expenses'];
+
+async function download(token, qs) {
+  const base = process.env.API_BASE_URL || 'http://localhost:3001/api';
+  return fetch(`${base}/accounting/export.xlsx?${qs}`, { headers: { Authorization: `Bearer ${token}` } });
+}
+async function loadBook(token, qs) {
+  const res = await download(token, qs);
+  if (res.status !== 200) assert(false, `export ${qs}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(Buffer.from(await res.arrayBuffer()));
+  return { wb, res };
+}
+// Rows of a sheet: { n: row number, v: cell values, 0-based }
+function rowsOf(ws) {
+  const out = [];
+  ws.eachRow({ includeEmpty: false }, (row, n) => { out.push({ n, v: row.values.slice(1) }); });
+  return out;
+}
+const totalRow = (ws) => rowsOf(ws).filter((r) => String(r.v[0] || '').startsWith('Total')).pop();
+const colOf = (ws, header) => {
+  for (const r of rowsOf(ws)) {
+    const i = r.v.findIndex((x) => x === header);
+    if (i >= 0) return { i, headerRow: r.n };
+  }
+  return null;
+};
+const sumCol = (xs) => xs.reduce((a, x) => a + Math.round((Number(x) || 0) * 100), 0);
+
+check('excel: owner downloads six named sheets, frozen headers, ₹ format, file name', async () => {
+  const owner = await loginOwner();
+  const { wb, res } = await loadBook(owner.token, `${OCT}&location_id=${t.shop}`);
+  assert(res.headers.get('content-type').startsWith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'), `type ${res.headers.get('content-type')}`);
+  const names = wb.worksheets.map((w) => w.name);
+  assert(JSON.stringify(names) === JSON.stringify(SHEETS), `sheets ${JSON.stringify(names)}`);
+  for (const ws of wb.worksheets) {
+    const v = ws.views && ws.views[0];
+    assert(v && v.state === 'frozen', `${ws.name} not frozen ${JSON.stringify(v)}`);
+    assert(totalRow(ws), `${ws.name} has no Total row`);
+  }
+  assert(wb.getWorksheet('GST summary').views[0].ySplit === 1, 'GST summary freezes only the top row');
+  const dw = wb.getWorksheet('Day-wise sales');
+  assert(String(dw.getRow(1).getCell(1).value).includes('Each sale is counted on its bill day'), `note ${dw.getRow(1).getCell(1).value}`);
+  const c = colOf(dw, 'Cash');
+  const fmt = dw.getRow(c.headerRow + 1).getCell(c.i + 1).numFmt;
+  assert(fmt === '₹#,##0.00', `cash format ${fmt}`);
+  const cd = res.headers.get('content-disposition');
+  assert(cd === 'attachment; filename="accounting-test-shop-accounts-2026-10-01-to-2026-10-31.xlsx"', `disposition ${cd}`);
+  const all = await download(owner.token, OCT);
+  assert(/filename="all-shops-accounts-2026-10-01-to-2026-10-31\.xlsx"/.test(all.headers.get('content-disposition')), `all ${all.headers.get('content-disposition')}`);
+  await all.arrayBuffer();
+});
+
+check('excel: Total rows equal the summary figures for the same range', async () => {
+  const owner = await loginOwner();
+  const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
+  const { wb } = await loadBook(owner.token, `${OCT}&location_id=${t.shop}`);
+  const dw = wb.getWorksheet('Day-wise sales');
+  const tr = totalRow(dw);
+  for (const [h, f] of [['Cash', 'cash'], ['UPI', 'upi'], ['Other', 'other'], ['Due', 'due'], ['Refunds', 'refunds'], ['Net', 'net']]) {
+    const c = colOf(dw, h);
+    assert(sumCol([tr.v[c.i]]) === sumCol(s.days.map((d) => d[f])), `day-wise ${h}: ${tr.v[c.i]}`);
+  }
+  const cs = colOf(dw, 'Sales');
+  assert(tr.v[cs.i] === s.days.reduce((a, d) => a + d.count, 0), `day-wise count ${tr.v[cs.i]}`);
+  const headerVals = dw.getRow(colOf(dw, 'Date').headerRow).values.slice(1);
+  const outHeaders = headerVals.filter((x) => String(x).startsWith('Kept outside register'));
+  assert(outHeaders.length >= 1, 'kept outside register column');
+  const outWant = sumCol(s.days.map((d) => d.outside_cash)) + sumCol(s.days.map((d) => d.outside_upi));
+  const outGot = outHeaders.reduce((a, h) => a + sumCol([tr.v[colOf(dw, h).i]]), 0);
+  assert(outGot === outWant && outWant > 0, `kept outside ${outGot} vs ${outWant}`);
+  const ex = wb.getWorksheet('Day-wise expenses');
+  const ea = colOf(ex, 'Amount');
+  assert(sumCol([totalRow(ex).v[ea.i]]) === sumCol(s.expenses.by_day.map((d) => d.amount)), `expenses ${totalRow(ex).v[ea.i]}`);
+  const cn = wb.getWorksheet('Credit notes');
+  const ca = colOf(cn, 'Amount');
+  assert(sumCol([totalRow(cn).v[ca.i]]) === sumCol(s.gst.map((g) => g.credit_notes.amount)), `credit notes ${totalRow(cn).v[ca.i]}`);
+  const billRows = await numbers(owner.token, `${OCT}&location_id=${t.shop}&kind=bill`);
+  const br = wb.getWorksheet('Bill register');
+  const bt = colOf(br, 'Total');
+  assert(sumCol([totalRow(br).v[bt.i]]) === sumCol(billRows.filter((r) => r.status === 'Issued').map((r) => r.total)), `register ${totalRow(br).v[bt.i]}`);
+  const gs = wb.getWorksheet('GST summary');
+  const grows = rowsOf(gs);
+  const at = (label, from = 0) => grows.findIndex((r, i) => i >= from && r.v[0] === label);
+  for (const g of s.gst) assert(at(g.heading) >= 0, `GST block heading ${g.heading} missing`);
+  const mine = s.gst.find((g) => g.gstin === SHOP_GSTIN);
+  const b0 = at(mine.heading);
+  const totalAfter = (label) => {
+    const a = at(label, b0);
+    assert(a > 0, `sub-table ${label} missing`);
+    return grows.slice(a).find((r) => String(r.v[0]).startsWith('Total'));
+  };
+  assert(sumCol([totalAfter('HSN summary').v[2]]) === sumCol(mine.hsn.map((x) => x.taxable)), 'hsn taxable total');
+  assert(sumCol([totalAfter('B2C (by rate)').v[4]]) === sumCol(mine.b2c.map((x) => x.total)), 'b2c total');
+  assert(sumCol([totalAfter('Old bills (no GST split)').v[2]]) === sumCol([mine.old_bills.total]), 'old bills total');
+  assert(sumCol([totalAfter('B2B').v[7]]) === sumCol(mine.b2b.map((x) => x.total)), 'b2b total');
+  totalAfter('Document summary'); totalAfter('Credit notes');
+});
+
+check('excel: an empty range gives six sheets with zero Total rows', async () => {
+  const owner = await loginOwner();
+  const { wb } = await loadBook(owner.token, `from=2031-01-01&to=2031-01-31&location_id=${t.shop}`);
+  assert(wb.worksheets.length === 6, 'six sheets');
+  for (const ws of wb.worksheets) {
+    const tr = totalRow(ws);
+    assert(tr, `${ws.name} no Total row`);
+    for (const x of tr.v.slice(1)) assert(x == null || x === '' || x === 0, `${ws.name} total ${JSON.stringify(tr.v)}`);
+  }
+});
+
+check('excel: counter staff get 403; a bad range gets JSON 400 and no file', async () => {
+  const r1 = await download(mint(COUNTER_ID), OCT);
+  assert(r1.status === 403, `counter ${r1.status}`);
+  await r1.text();
+  const owner = await loginOwner();
+  const r2 = await download(owner.token, 'from=2026-01-01&to=2027-06-30');
+  assert(r2.status === 400 && /json/.test(r2.headers.get('content-type')) && !r2.headers.get('content-disposition'), `bad range ${r2.status} ${r2.headers.get('content-type')}`);
+  assert((await r2.json()).message === RANGE_MSG, 'message');
+});
+
 // ─── Cleanup ─────────────────────────────────────────────────────────
 
 async function cleanup() {

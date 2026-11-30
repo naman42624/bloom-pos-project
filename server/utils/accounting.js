@@ -422,6 +422,31 @@ function numberRanges(rows) {
   return [...by.values()].sort((a, b) => (a.prefix < b.prefix ? -1 : (a.prefix > b.prefix ? 1 : 0)));
 }
 
+// Tax split of each credit-noted refund (Map refund id -> rupees), the same
+// as summary() puts in its credit-note totals: only a GST bill at a shop
+// with a GSTIN is split, any other credit note has taxes at 0.
+async function creditNoteTaxes(db, refunds) {
+  const out = new Map();
+  const list = refunds.filter((r) => r.credit_note_number);
+  if (!list.length) return out;
+  const ids = [...new Set(list.map((r) => r.sale_id))];
+  const items = await itemsFor(db, ids);
+  const rows = await db.prepare(`
+    SELECT s.id, s.bill_version, s.delivery_charges, s.delivery_tax, s.delivery_tax_rate, l.gst_number
+    FROM sales s LEFT JOIN locations l ON l.id = s.location_id WHERE s.id = ANY(?::int[])
+  `).all(idList(ids));
+  const sales = new Map(rows.map((r) => [Number(r.id), r]));
+  for (const r of list) {
+    const sale = sales.get(r.sale_id);
+    let sp = { taxable: 0, cgst: 0, sgst: 0 };
+    if (sale && Number(sale.bill_version) === 2 && cleanGstin(sale.gst_number)) {
+      sp = creditNoteSplit(P(r.amount), sale, items.get(r.sale_id) || []);
+    }
+    out.set(r.id, { taxable: R(sp.taxable), cgst: R(sp.cgst), sgst: R(sp.sgst) });
+  }
+  return out;
+}
+
 function emptyBlock(gstin) {
   return {
     gstin,
@@ -596,6 +621,7 @@ async function summary(db, range) {
 
 module.exports = {
   parseRange, countedSales, refundsInRange, numbersInRange, filterNumbers, summary,
+  creditNoteTaxes, numberRanges,
   compareNumbers, splitNumber, addDays,
   RANGE_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING,
 };

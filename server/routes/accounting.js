@@ -4,12 +4,14 @@
  * every total agrees. Read only: no money transaction needed.
  *   GET /api/accounting/summary?from&to&location_id
  *   GET /api/accounting/numbers?from&to&location_id&q&kind
+ *   GET /api/accounting/export.xlsx?from&to&location_id  (the accountant's workbook)
  * A bad range answers 400 with plain copy. No range = this month.
  */
 const express = require('express');
 const { getDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const acc = require('../utils/accounting');
+const { buildExport } = require('../utils/accounting-xlsx');
 
 const router = express.Router();
 router.use(authenticate, authorize('owner'));
@@ -44,6 +46,22 @@ router.get('/numbers', async (req, res, next) => {
     const db = await getDb();
     const rows = acc.filterNumbers(await acc.numbersInRange(db, range), { q: req.query.q, kind });
     res.json({ success: true, data: { rows } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/export.xlsx', async (req, res, next) => {
+  try {
+    // A bad range answers JSON 400 before any file header is sent
+    const range = rangeOr400(req, res);
+    if (!range) return;
+    const db = await getDb();
+    const { workbook, fileName } = await buildExport(db, range);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    await workbook.xlsx.write(res);
+    res.end();
   } catch (err) {
     next(err);
   }
