@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
+import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
@@ -10,11 +12,19 @@ const REPORTS = [
   { key: 'CustomerInsights', icon: 'people', label: 'Customer Insights', desc: 'Top customers & segments', color: '#2196F3' },
   { key: 'EmployeePerformance', icon: 'person', label: 'Employee Performance', desc: 'Sales, attendance & tasks', color: '#FF9800' },
   { key: 'StaffSales', icon: 'receipt', label: 'Staff sales', desc: 'Who sold what, discounts & undone sales', color: '#9C27B0', ownerOnly: true },
+  { key: 'SpareBills', icon: 'documents', label: 'Spare bills', desc: 'Fill or close spare bill numbers', color: '#607D8B', ownerOnly: true, badge: 'spares' },
 ];
 
 export default function ReportsHubScreen({ navigation }) {
   const { user } = useAuth();
-  const visible = REPORTS.filter(r => !r.ownerOnly || user?.role === 'owner');
+  const isOwner = user?.role === 'owner';
+  const visible = REPORTS.filter(r => !r.ownerOnly || isOwner);
+  // Spare bills still empty from days before today (owner only)
+  const [openSpares, setOpenSpares] = useState(0);
+  useFocusEffect(useCallback(() => {
+    if (!isOwner) return;
+    api.getBillSpareSummary().then(r => setOpenSpares(Number(r?.data?.open_older) || 0)).catch(() => {});
+  }, [isOwner]));
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.heading}>Reports & Analytics</Text>
@@ -32,6 +42,11 @@ export default function ReportsHubScreen({ navigation }) {
             <Text style={styles.cardTitle}>{r.label}</Text>
             <Text style={styles.cardDesc}>{r.desc}</Text>
           </View>
+          {r.badge === 'spares' && openSpares > 0 && (
+            <View style={styles.badge} accessibilityLabel={`${openSpares} still empty`}>
+              <Text style={styles.badgeText}>{openSpares} empty</Text>
+            </View>
+          )}
           <Ionicons name="chevron-forward" size={20} color={Colors.textLight} />
         </TouchableOpacity>
       ))}
@@ -56,4 +71,6 @@ const styles = StyleSheet.create({
   cardText: { flex: 1 },
   cardTitle: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
   cardDesc: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2 },
+  badge: { backgroundColor: Colors.warningLight, borderRadius: BorderRadius.xl, paddingHorizontal: Spacing.sm, paddingVertical: 4, marginRight: Spacing.sm },
+  badgeText: { fontSize: FontSize.sm, fontWeight: '700', color: '#92400E' },
 });

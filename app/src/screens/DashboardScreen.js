@@ -292,6 +292,8 @@ export default function DashboardScreen({ navigation }) {
   // a second fetch (Task 20; see the setNotClockedInCount call near the
   // `const absent = ...` line).
   const [notClockedInCount, setNotClockedInCount] = useState(0);
+  // Owner: spare bills still empty from days before today (bills PR 2)
+  const [openSpares, setOpenSpares] = useState(0);
   const [registers, setRegisters] = useState([]);
   const [reportKPIs, setReportKPIs] = useState(null);
 
@@ -472,6 +474,9 @@ export default function DashboardScreen({ navigation }) {
       }
 
       // ─── Owner / Manager: full fetch ─────────────────────────
+      if (isOwner) {
+        api.getBillSpareSummary().then((r) => setOpenSpares(Number(r?.data?.open_older) || 0)).catch(() => {});
+      }
       const locationRes = await api.getLocations();
       const locationList = locationRes?.data?.locations || locationRes?.data || [];
       setLocations(Array.isArray(locationList) ? locationList : []);
@@ -2146,6 +2151,20 @@ export default function DashboardScreen({ navigation }) {
                   <Text style={styles.codBannerCompactText}>
                     {notClockedInCount} staff not clocked in
                   </Text>
+                </TouchableOpacity>
+              )}
+
+              {isOwner && openSpares > 0 && (
+                <TouchableOpacity
+                  style={styles.codBannerCompact}
+                  onPress={() => navigation.navigate('More', { screen: 'SpareBills', initial: false })}
+                  accessibilityRole="button"
+                >
+                  <Ionicons name="documents-outline" size={20} color="#92400E" />
+                  <Text style={styles.codBannerCompactText}>
+                    {openSpares} spare bill{openSpares === 1 ? '' : 's'} still empty
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color="#92400E" />
                 </TouchableOpacity>
               )}
 
