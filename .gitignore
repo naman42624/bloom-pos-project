@@ -16,3 +16,6 @@ server/uploads/
 # Local dev server config (DB connection string, JWT secret) — never commit
 .env
 .env.local
+
+# verify-bill-spares.js run journal (an interrupted run is cleaned up by the next)
+server/scripts/.verify-bill-spares.state.json

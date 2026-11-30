@@ -38,10 +38,36 @@ const savedCounters = new Map(); // series_key -> its rows (every fy)
 let savedSettings = null;
 const SETTING_KEYS = ['bill_spares_from', 'bill_spares_per_day', 'invoice_series_mode'];
 
+// ─── Journal: an interrupted run is cleaned up by the next one ───────
+// Everything cleanup needs (rows made, counters and settings saved) is
+// written here each time it grows. A run that finds the file cleans up
+// that run first; a normal cleanup deletes it.
+const fs = require('fs');
+const path = require('path');
+const JOURNAL = path.join(__dirname, '.verify-bill-spares.state.json');
+const tracked = []; // [name, array] pairs written to the journal
+function track(name, arr) {
+  tracked.push([name, arr]);
+  arr.push = (...items) => {
+    const n = Array.prototype.push.apply(arr, items);
+    writeJournal();
+    return n;
+  };
+  return arr;
+}
+function writeJournal() {
+  const lists = {};
+  for (const [name, arr] of tracked) lists[name] = arr.slice();
+  fs.writeFileSync(JOURNAL, JSON.stringify({ pid: process.pid, lists, savedCounters: [...savedCounters], savedSettings }));
+}
+for (const k of Object.keys(created)) track(`created.${k}`, created[k]);
+track('harness.registerIds', h.createdRegisterIds);
+
 async function touchCounter(key) {
   if (savedCounters.has(key)) return;
   const db = await getDb();
   savedCounters.set(key, await db.prepare('SELECT series_key, fy, last_no FROM invoice_counters WHERE series_key = ?').all(key));
+  writeJournal();
 }
 
 async function saveState() {
@@ -54,6 +80,7 @@ async function saveState() {
     s[k] = r ? r.value : null;
   }
   savedSettings = s;
+  writeJournal();
 }
 
 // A test location (deleted in cleanup) with its bill counter saved
@@ -566,6 +593,7 @@ const MSG_GSTIN = "That GSTIN doesn't look right. Check it with the customer, or
 const GOOD_GSTIN = '27AAPFU0939F1ZV';
 const dayMon = (day) => new Intl.DateTimeFormat('en-IN', { timeZone: 'UTC', day: 'numeric', month: 'short' }).format(new Date(`${day}T12:00:00Z`));
 const t3 = { d: null, e: null, spD: [], spE: [], sA: null, sB: null, sH: null, sC: null, sG: null, refundIds: [] };
+track('t3.refundIds', t3.refundIds);
 
 async function spareRow(id) {
   const db = await getDb();
@@ -1279,6 +1307,7 @@ const msgOpenSpares = (n, m) => (n === 1
   ? `1 spare bill in ${monthLong(m)} is still empty. It will be marked Not used.`
   : `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`);
 const t5 = { d: null, e: null, m: null, sLink: null, sE: null, spD: [], spE: [], hb: null, lockIds: [], notifIds: [], claimIds: [], refundSales: [] };
+for (const k of ['lockIds', 'notifIds', 'claimIds', 'refundSales']) track(`t5.${k}`, t5[k]);
 
 async function openSpareIds(month, locationId) {
   const db = await getDb();
@@ -1663,6 +1692,47 @@ async function cleanup() {
     } catch (e) { console.error(`   (cleanup warning: counter ${key}: ${e.message})`); }
   }
   if (savedSettings) await restoreSettings();
+  // The harness deletes these after cleanup too; done here as well so the
+  // journal can go once everything is gone
+  for (const id of h.createdRegisterIds) {
+    try { await db.prepare('DELETE FROM cash_registers WHERE id = ?').run(id); } catch (e) { console.error(`   (cleanup warning: register ${id}: ${e.message})`); }
+  }
+  try { fs.unlinkSync(JOURNAL); } catch (e) { if (e.code !== 'ENOENT') console.error(`   (cleanup warning: journal: ${e.message})`); }
 }
 
-h.run({ cleanup });
+// A run that was stopped part way left its journal: clean that run up
+// first, then start with nothing saved.
+async function recoverInterruptedRun() {
+  if (!fs.existsSync(JOURNAL)) return;
+  h.assertLocalTarget();
+  const j = JSON.parse(fs.readFileSync(JOURNAL, 'utf8'));
+  console.log(`Cleaning up an interrupted run first (pid ${j.pid})`);
+  const byName = new Map(tracked);
+  for (const [name, ids] of Object.entries(j.lists || {})) {
+    const arr = byName.get(name);
+    if (arr) Array.prototype.push.apply(arr, ids);
+  }
+  for (const [key, rows] of j.savedCounters || []) savedCounters.set(key, rows);
+  savedSettings = j.savedSettings || null;
+  await cleanup();
+  for (const [, arr] of tracked) arr.length = 0;
+  savedCounters.clear();
+  savedSettings = null;
+  try { fs.unlinkSync(JOURNAL); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+}
+
+// Ctrl-C or a kill: clean up, then stop
+let stopping = false;
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, async () => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`\n${sig}: cleaning up`);
+    try { await cleanup(); } catch (e) { console.error(`   (cleanup warning: ${e.message})`); }
+    process.exit(130);
+  });
+}
+
+recoverInterruptedRun()
+  .then(() => h.run({ cleanup }))
+  .catch((err) => { console.error(`Could not clean up the interrupted run: ${err.message}`); process.exit(1); });
