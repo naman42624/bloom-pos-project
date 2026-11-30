@@ -5,6 +5,7 @@
  * before the next day's first one, so the series stays in date order. A day
  * counts if the shop had a sale (any status) or opened a register that day.
  * Only shops that can make bills get spares: type shop, open, with a GSTIN.
+ * Other locations' days are marked done with 0, so no backfill later.
  *
  * Reserving runs inside the caller's money transaction (withMoneyTx): first
  * from nextNumber, before it gives out a new bill number, and from a
@@ -94,16 +95,23 @@ async function countingDays(db, locationIds, fromDay, beforeDay) {
 
 // Reserves every due day before `today` for one shop's series (locationId),
 // or for every series (null). Returns how many spares it made.
+// Only shops that can make bills (SPARE_SHOP_SQL) get spares. A counting day
+// at any other location gets a spares = 0 day row and no numbers, so a shop
+// that gets its GSTIN (or is opened again) later starts spares from then,
+// never for its past days.
 async function reserveDueSpares(db, { locationId = null, today } = {}) {
   if (!db.isMoneyTx) throw new Error('reserveDueSpares must run inside withMoneyTx');
   const { nextNumber } = require('./invoice-number');
   const day = asDay(today);
   const allMode = (await setting(db, 'invoice_series_mode')) === 'all';
-  // Only shops that can make bills: a shop, open, with a GSTIN
   const one = !allMode && locationId != null;
-  const locIds = (await db.prepare(`SELECT l.id FROM locations l WHERE ${SPARE_SHOP_SQL}${one ? ' AND l.id = ?' : ''} ORDER BY l.id`)
-    .all(...(one ? [Number(locationId)] : []))).map((r) => Number(r.id));
-  if (!locIds.length) return 0;
+  const scope = await db.prepare(`
+    SELECT l.id, CASE WHEN ${SPARE_SHOP_SQL} THEN 1 ELSE 0 END AS can_bill
+    FROM locations l${one ? ' WHERE l.id = ?' : ''} ORDER BY l.id
+  `).all(...(one ? [Number(locationId)] : []));
+  if (!scope.length) return 0;
+  const locIds = scope.map((r) => Number(r.id));
+  const canBill = new Set(scope.filter((r) => Number(r.can_bill) === 1).map((r) => Number(r.id)));
   const keys = allMode ? ['bill:all'] : locIds.map((id) => `bill:loc:${id}`).sort();
   for (const key of keys) {
     await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, hashtext(?))) x').get(SERIES_LOCK_NS, key);
@@ -115,6 +123,14 @@ async function reserveDueSpares(db, { locationId = null, today } = {}) {
   const n = perDay(await setting(db, 'bill_spares_per_day'));
   let made = 0;
   for (const d of days) {
+    if (!canBill.has(d.location_id)) {
+      // Marked done with no spares: this day can never get any later
+      await db.prepare(`
+        INSERT INTO bill_spare_days (location_id, for_date, spares) VALUES (?, ?, 0)
+        ON CONFLICT DO NOTHING RETURNING 1 AS ok
+      `).run(d.location_id, d.for_date);
+      continue;
+    }
     for (let i = 0; i < n; i++) {
       const num = await nextNumber(db, d.location_id, 'invoice', d.for_date, { series: 'bill', skipSpares: true });
       await db.prepare(`

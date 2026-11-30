@@ -315,8 +315,10 @@ check('a shop with no GSTIN, an inactive shop and a warehouse get no spares', as
   await setSetting('bill_spares_per_day', '3');
   for (const id of shops) await registerOn(id, d, owner.id); // each had a register that day
   for (const id of shops) {
+    // The day is marked done with 0 spares, so it can never get any later
     const r = await reserve({ locationId: id, today: addDays(d, 1) });
-    assert(r.made === 0 && r.rows.length === 0 && r.days.length === 0, `shop ${id}: ${JSON.stringify(r)}`);
+    assert(r.made === 0 && r.rows.length === 0, `shop ${id}: ${JSON.stringify(r)}`);
+    assert(r.days.length === 1 && Number(r.days[0].location_id) === id && r.days[0].d === d && Number(r.days[0].spares) === 0, `shop ${id} days: ${JSON.stringify(r.days)}`);
   }
   const every = await reserve({ today: addDays(d, 1) });
   assert(every.made === 0 && every.rows.length === 0 && every.days.length === 0, `every shop: ${JSON.stringify(every)}`);
@@ -327,6 +329,32 @@ check('a shop with no GSTIN, an inactive shop and a warehouse get no spares', as
   } finally {
     await setSetting('invoice_series_mode', savedSettings.invoice_series_mode || 'shop');
   }
+});
+
+check('a shop that can bill later starts spares from then, none for its past days', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const [d, d2] = await takeFreeDays(2);
+  const late = await testLocation(owner.id, { name: 'Spare bills test late GSTIN', gstin: null });
+  const reopened = await testLocation(owner.id, { name: 'Spare bills test reopened', active: 0 });
+  await setSetting('bill_spares_from', d);
+  await setSetting('bill_spares_per_day', '3');
+  for (const id of [late, reopened]) {
+    await saleOn(owner.token, d).then(async (sid) => db.prepare('UPDATE sales SET location_id = ? WHERE id = ?').run(id, sid));
+    const r = await reserve({ locationId: id, today: addDays(d, 1) });
+    assert(r.made === 0 && r.rows.length === 0, `before: ${JSON.stringify(r)}`);
+    assert(r.days.length === 1 && r.days[0].d === d && Number(r.days[0].spares) === 0, `before days ${JSON.stringify(r.days)}`);
+  }
+  await db.prepare('UPDATE locations SET gst_number = ? WHERE id = ?').run(GOOD_GSTIN, late);
+  await db.prepare('UPDATE locations SET is_active = 1 WHERE id = ?').run(reopened);
+  for (const id of [late, reopened]) {
+    await registerOn(id, d2, owner.id);
+    const r = await reserve({ locationId: id, today: addDays(d2, 1) });
+    assert(r.made === 3 && r.rows.every((x) => x.for_date === d2 && Number(x.location_id) === id), `after: ${JSON.stringify(r.rows)}`);
+    const past = await db.prepare('SELECT COUNT(*) AS n FROM bill_spares WHERE location_id = ? AND for_date = ?').get(id, d);
+    assert(Number(past.n) === 0, `shop ${id} got ${past.n} spares for ${d}`);
+  }
+  await setSetting('bill_spares_from', todayStr());
 });
 
 check('summary and reminder count leave out spares at a shop closed since', async () => {
@@ -1734,5 +1762,6 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
 }
 
 recoverInterruptedRun()
+  .catch((err) => { console.error(`Could not clean up the interrupted run: ${err.message}`); process.exit(1); })
   .then(() => h.run({ cleanup }))
-  .catch((err) => { console.error(`Could not clean up the interrupted run: ${err.message}`); process.exit(1); });
+  .catch((err) => { console.error(`Run stopped: ${err.message}`); process.exit(1); });
