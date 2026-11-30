@@ -1330,7 +1330,7 @@ check('a paper bill whose top-up was billed or undone since: Edit and Not used g
 
 process.env.DISABLE_PUSH = '1'; // reminders run in this process
 const monthLong = (m) => new Date(`${m}-15T12:00:00Z`).toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Spare bills to change it.`;
+const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Accounting to change it.`;
 const msgOpenSpares = (n, m) => (n === 1
   ? `1 spare bill in ${monthLong(m)} is still empty. It will be marked Not used.`
   : `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`);

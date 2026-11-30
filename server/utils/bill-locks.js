@@ -31,7 +31,7 @@ function monthRange(month) {
   return { from: `${month}-01`, before: `${next}-01` };
 }
 
-const lockedMessage = (month) => `${monthName(month)} is locked. Unlock it in Spare bills to change it.`;
+const lockedMessage = (month) => `${monthName(month)} is locked. Unlock it in Accounting to change it.`;
 const openSparesMessage = (n, month) => (n === 1
   ? `1 spare bill in ${monthName(month)} is still empty. It will be marked Not used.`
   : `${n} spare bills in ${monthName(month)} are still empty. They will be marked Not used.`);
