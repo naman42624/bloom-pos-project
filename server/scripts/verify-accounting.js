@@ -28,6 +28,7 @@ const mint = (id) => jwt.sign({ id }, process.env.JWT_SECRET);
 const SHOP_GSTIN = '29ABCDE1234F1Z5';
 const BUYER_GSTIN = '27AAPFU0939F1ZV';
 const RANGE_MSG = 'Pick a range of a year or less.';
+const ORDER_MSG = 'Pick a start date on or before the end date.';
 const NO_GSTIN_HEADING = 'No GSTIN — not in any return';
 
 let accounting = null;
@@ -310,9 +311,9 @@ check('summary: counter staff get 403; a range over a year gets 400 with plain c
   assert(c.status === 403, `counter ${c.status}`);
   const cn = await api('GET', `/accounting/numbers?${OCT}`, mint(COUNTER_ID));
   assert(cn.status === 403, `counter numbers ${cn.status}`);
-  for (const qs of ['from=2025-01-01&to=2026-11-30', 'from=2026-10-31&to=2026-10-01', 'from=2026-02-30&to=2026-03-01', 'from=junk&to=2026-10-01']) {
+  for (const [qs, msg] of [['from=2025-01-01&to=2026-11-30', RANGE_MSG], ['from=2026-10-31&to=2026-10-01', ORDER_MSG], ['from=2026-02-30&to=2026-03-01', ORDER_MSG], ['from=junk&to=2026-10-01', ORDER_MSG]]) {
     const r = await api('GET', `/accounting/summary?${qs}`, owner.token);
-    assert(r.status === 400 && r.body && r.body.message === RANGE_MSG, `${qs}: ${r.status} ${JSON.stringify(r.body)}`);
+    assert(r.status === 400 && r.body && r.body.message === msg, `${qs}: ${r.status} ${JSON.stringify(r.body)}`);
   }
   const ok = await api('GET', '/accounting/summary?from=2025-11-30&to=2026-11-30', owner.token);
   assert(ok.status === 200, `366 days ${ok.status}`);
@@ -888,6 +889,22 @@ check('bills: Not used spares only on the first page; counter 403; bad range 400
   assert(c.status === 403, `counter ${c.status}`);
   const bad = await billsPage(owner.token, 'from=2026-01-01&to=2027-06-30');
   assert(bad.status === 400 && bad.body.message === RANGE_MSG, 'bad range');
+});
+
+check('a close top-up a paper bill used up whole (₹0) is not counted as a sale', async () => {
+  const owner = await loginOwner();
+  const db = await getDb();
+  const q = `from=${TOP_DAY}&to=${TOP_DAY}&location_id=${t.shop}`;
+  const before = await summary(owner.token, q);
+  const b = dayRow(before, TOP_DAY);
+  assert(b && b.count === 2 && b.cash === 500, `before ${JSON.stringify(b)}`);
+  // the paper bill takes the rest of the top-up: it becomes a Rs 0 sale
+  await db.prepare('UPDATE sales SET grand_total = 0 WHERE id = ?').run(t.top);
+  await db.prepare('UPDATE payments SET amount = 0 WHERE sale_id = ?').run(t.top);
+  const after = await summary(owner.token, q);
+  const a = dayRow(after, TOP_DAY);
+  assert(a && a.count === 1 && a.cash === 300, `after ${JSON.stringify(a)}`);
+  assert(after.sales.all.count === before.sales.all.count - 1 && paise(after.sales.all.total) === paise(before.sales.all.total) - 20000, `all ${JSON.stringify(after.sales.all)} vs ${JSON.stringify(before.sales.all)}`);
 });
 
 // ─── Cleanup ─────────────────────────────────────────────────────────

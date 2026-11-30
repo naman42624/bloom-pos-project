@@ -18,6 +18,7 @@ const { taxByRateRows, shareByRate, deliveryTaxSplit } = require('./invoice-view
 const { SIGNED_AMOUNT } = require('./expense-book');
 
 const RANGE_MESSAGE = 'Pick a range of a year or less.';
+const ORDER_MESSAGE = 'Pick a start date on or before the end date.';
 const SHOP_MESSAGE = 'Pick a shop from the list.';
 const NO_GSTIN_HEADING = 'No GSTIN — not in any return';
 const CN_CANCELLED_STATUS = 'Bill cancelled — not in totals';
@@ -55,7 +56,7 @@ function parseRange(query) {
   }
   from = String(from || '');
   to = String(to || '');
-  if (!isRealDay(from) || !isRealDay(to) || from > to) return { error: RANGE_MESSAGE };
+  if (!isRealDay(from) || !isRealDay(to) || from > to) return { error: ORDER_MESSAGE };
   const days = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
   if (days > MAX_DAYS) return { error: RANGE_MESSAGE };
   let locationId = null;
@@ -108,6 +109,8 @@ async function loadSales(db, range, { cancelled = false, billedOnly = false } = 
   const out = [];
   for (const s of rows) {
     const payments = bySale.get(Number(s.id)) || [];
+    // A close top-up a paper bill used up whole is a Rs 0 sale: not a sale
+    if (s.entry_mode === 'close_topup' && P(s.grand_total) === 0 && payments.every((p) => P(p.amount) === 0)) continue;
     const day = s.bill_date || billDayFromRows(s, payments);
     if (day < range.from || day > range.to) continue;
     out.push({
@@ -643,5 +646,5 @@ module.exports = {
   parseRange, countedSales, refundsInRange, numbersInRange, filterNumbers, summary,
   summaryWithRows, creditNoteTaxes, numberRanges, cleanGstin,
   compareNumbers, splitNumber, addDays, creditNoteStatus,
-  RANGE_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING, CN_CANCELLED_STATUS,
+  RANGE_MESSAGE, ORDER_MESSAGE, SHOP_MESSAGE, NO_GSTIN_HEADING, CN_CANCELLED_STATUS,
 };
