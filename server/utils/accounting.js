@@ -14,7 +14,7 @@
  */
 const { todayStr, parseServerDate, shopDayRangeUtc } = require('./time');
 const { billDayFromRows } = require('./bill-day');
-const { shareOut, splitInclusive } = require('./gst');
+const { taxByRateRows, shareByRate, deliveryTaxSplit } = require('./invoice-view');
 const { SIGNED_AMOUNT } = require('./expense-book');
 
 const RANGE_MESSAGE = 'Pick a range of a year or less.';
@@ -199,7 +199,9 @@ function compareNumbers(a, b) {
 // Every number in the range, in number order: bills (paper bills too),
 // credit notes, and spares (open = "Empty spare", not_used = "Not used";
 // a used spare is listed as its bill).
-async function numbersInRange(db, range) {
+// loaded (optional): { sales, refunds } already loaded for this range, with
+// cancelled sales kept (summary passes its own, so nothing is read twice).
+async function numbersInRange(db, range, loaded = null) {
   const params = [range.from, range.to];
   let where = 'b.for_date >= ? AND b.for_date <= ?';
   if (range.locationId) { where += ' AND b.location_id = ?'; params.push(range.locationId); }
@@ -210,8 +212,10 @@ async function numbersInRange(db, range) {
     FROM bill_spares b LEFT JOIN locations l ON l.id = b.location_id LEFT JOIN sales s ON s.id = b.sale_id
     WHERE ${where}
   `).all(...params);
-  const bills = await loadSales(db, range, { cancelled: true, billedOnly: true });
-  const refunds = await refundsInRange(db, range);
+  const bills = loaded
+    ? loaded.sales.filter((s) => s.invoice_number)
+    : await loadSales(db, range, { cancelled: true, billedOnly: true });
+  const refunds = loaded ? loaded.refunds : await refundsInRange(db, range);
 
   const byNumber = new Map();
   for (const b of spares) {
@@ -297,57 +301,57 @@ function filterNumbers(rows, { q, kind } = {}) {
   return out;
 }
 
-// GST lines of a GST sale, by rate, in paise: items as saved plus delivery
-// at its own rate.
-function rateRows(sale, items) {
-  const by = new Map();
-  const add = (rate, taxable, cgst, sgst) => {
-    const k = Number(rate) || 0;
-    if (!by.has(k)) by.set(k, { rate: k, taxable: 0, cgst: 0, sgst: 0 });
-    const r = by.get(k);
-    r.taxable += taxable; r.cgst += cgst; r.sgst += sgst;
-  };
-  for (const it of items) add(it.tax_rate, P(it.taxable_value), P(it.cgst_amount), P(it.sgst_amount));
-  const dP = P(sale.delivery_charges);
-  if (dP > 0) {
-    const taxP = P(sale.delivery_tax);
-    const cgst = Math.round(taxP / 2);
-    add(sale.delivery_tax_rate, dP - taxP, cgst, taxP - cgst);
-  }
-  return [...by.values()];
-}
-
-// The rate rows of one sale, made to add up exactly to its stored totals:
-// any paise left over (an edit, the round-off) goes on the largest row.
-function saleRateRows(sale, items) {
-  const rows = rateRows(sale, items);
-  if (!rows.length) rows.push({ rate: Number(sale.delivery_tax_rate) || 0, taxable: 0, cgst: 0, sgst: 0 });
-  for (const r of rows) r.total = r.taxable + r.cgst + r.sgst;
+// Rows (paise) made to add up exactly to a sale's stored taxable, CGST and
+// SGST totals (and, with a total key, its grand total): any paise left over
+// (an edit, the round-off) goes on the largest row.
+function fitToStored(rows, sale, withTotal) {
   let big = rows[0];
-  for (const r of rows) if (r.total > big.total) big = r;
+  for (const r of rows) if (r.taxable + r.cgst + r.sgst > big.taxable + big.cgst + big.sgst) big = r;
   const fix = (key, want) => {
-    const got = rows.reduce((t, r) => t + r[key], 0);
-    big[key] += want - got;
+    big[key] += want - rows.reduce((t, r) => t + r[key], 0);
   };
   fix('taxable', P(sale.taxable_total));
   fix('cgst', P(sale.cgst_total));
   fix('sgst', P(sale.sgst_total));
-  big.total = big.taxable + big.cgst + big.sgst;
-  fix('total', P(sale.grand_total));
+  if (withTotal) {
+    for (const r of rows) r.total = r.taxable + r.cgst + r.sgst;
+    fix('total', P(sale.grand_total));
+  }
   return rows;
 }
 
-// A credit note's refund shared over the bill's rates by value and split
-// into taxable/CGST/SGST: the same split the printed credit note shows
-// (buildCreditNoteView). Only for a GST bill at a shop with a GSTIN.
+// B2C rate rows of one sale (shared rate table, fitted to the stored totals)
+function saleRateRows(sale, items) {
+  const rows = taxByRateRows(sale, items).map((r) => ({ rate: r.rate, taxable: r.taxableP, cgst: r.cgstP, sgst: r.sgstP }));
+  if (!rows.length) rows.push({ rate: Number(sale.delivery_tax_rate) || 0, taxable: 0, cgst: 0, sgst: 0 });
+  return fitToStored(rows, sale, true);
+}
+
+// HSN rows of one sale: its saved lines plus delivery under the delivery
+// SAC, fitted to the stored totals like the B2C rows.
+function saleHsnRows(sale, items, sac) {
+  const by = new Map();
+  const add = (hsn, qty, taxable, cgst, sgst) => {
+    const k = String(hsn || '');
+    if (!by.has(k)) by.set(k, { hsn: k, qty: 0, taxable: 0, cgst: 0, sgst: 0 });
+    const h = by.get(k);
+    h.qty += Number(qty) || 0; h.taxable += taxable; h.cgst += cgst; h.sgst += sgst;
+  };
+  for (const it of items) add(it.hsn_code, it.quantity, P(it.taxable_value), P(it.cgst_amount), P(it.sgst_amount));
+  const d = deliveryTaxSplit(sale);
+  if (d.amountP > 0) add(sac, 1, d.taxableP, d.cgstP, d.sgstP);
+  const rows = [...by.values()];
+  if (!rows.length) rows.push({ hsn: '', qty: 0, taxable: 0, cgst: 0, sgst: 0 });
+  return fitToStored(rows, sale, false);
+}
+
+// A credit note's split: the same as the printed credit note
+// (buildCreditNoteView), shared over the bill's rates by value
 function creditNoteSplit(refundP, sale, items) {
-  const rows = rateRows(sale, items).sort((a, b) => a.rate - b.rate);
-  const parts = shareOut(refundP, rows.map((r) => r.taxable + r.cgst + r.sgst));
   const out = { taxable: 0, cgst: 0, sgst: 0 };
-  rows.forEach((r, i) => {
-    const sp = splitInclusive(parts[i], r.rate);
-    out.taxable += sp.taxableP; out.cgst += sp.cgstP; out.sgst += sp.sgstP;
-  });
+  for (const r of shareByRate(refundP, taxByRateRows(sale, items))) {
+    out.taxable += r.taxableP; out.cgst += r.cgstP; out.sgst += r.sgstP;
+  }
   return out;
 }
 
@@ -433,8 +437,11 @@ function emptyBlock(gstin) {
 }
 
 async function summary(db, range) {
-  const sales = await countedSales(db, range);
-  const refunds = (await refundsInRange(db, range)).filter((r) => !r.sale_cancelled);
+  // Loaded once, cancelled sales kept for the number list
+  const loadedSales = await loadSales(db, range, { cancelled: true });
+  const loadedRefunds = await refundsInRange(db, range);
+  const sales = loadedSales.filter((s) => s.status !== 'cancelled');
+  const refunds = loadedRefunds.filter((r) => !r.sale_cancelled);
   const seen = new Set([...sales.map((s) => s.location_id), ...refunds.map((r) => r.location_id)]);
   const shops = await shopsInScope(db, range, seen);
   const sacRow = await db.prepare("SELECT value FROM settings WHERE key = 'gst_delivery_sac'").get();
@@ -499,7 +506,9 @@ async function summary(db, range) {
       continue;
     }
     const its = items.get(s.id) || [];
-    if (s.buyer_gstin) {
+    // B2B needs a bill number: a buyer GSTIN with no number (a shop with
+    // no GSTIN, a spare link taken back) is a B2C sale
+    if (s.buyer_gstin && s.invoice_number) {
       b.b2b.push({
         number: s.invoice_number, day: s.day, buyer_gstin: s.buyer_gstin, buyer_legal_name: s.buyer_legal_name,
         taxable: P(s.taxable_total), cgst: P(s.cgst_total), sgst: P(s.sgst_total), total: gP,
@@ -512,18 +521,10 @@ async function summary(db, range) {
         row.taxable += r.taxable; row.cgst += r.cgst; row.sgst += r.sgst; row.total += r.total;
       }
     }
-    const addHsn = (hsn, qty, taxable, cgst, sgst) => {
-      const key = String(hsn || '');
-      if (!b.hsn.has(key)) b.hsn.set(key, { hsn: key, qty: 0, taxable: 0, cgst: 0, sgst: 0 });
-      const h = b.hsn.get(key);
-      h.qty += Number(qty) || 0; h.taxable += taxable; h.cgst += cgst; h.sgst += sgst;
-    };
-    for (const it of its) addHsn(it.hsn_code, it.quantity, P(it.taxable_value), P(it.cgst_amount), P(it.sgst_amount));
-    const dP = P(s.delivery_charges);
-    if (dP > 0) {
-      const taxP = P(s.delivery_tax);
-      const c = Math.round(taxP / 2);
-      addHsn(sac, 1, dP - taxP, c, taxP - c);
+    for (const r of saleHsnRows(s, its, sac)) {
+      if (!b.hsn.has(r.hsn)) b.hsn.set(r.hsn, { hsn: r.hsn, qty: 0, taxable: 0, cgst: 0, sgst: 0 });
+      const h = b.hsn.get(r.hsn);
+      h.qty += r.qty; h.taxable += r.taxable; h.cgst += r.cgst; h.sgst += r.sgst;
     }
   }
 
@@ -580,7 +581,7 @@ async function summary(db, range) {
     due: R(d.due),
   }));
 
-  const numbers = await numbersInRange(db, range);
+  const numbers = await numbersInRange(db, range, { sales: loadedSales, refunds: loadedRefunds });
   const pair = ([count, p]) => ({ count, total: R(p) });
   return {
     range: { from: range.from, to: range.to, location_id: range.locationId || null },

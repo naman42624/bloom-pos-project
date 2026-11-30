@@ -138,6 +138,7 @@ check('set-up: two test shops, sales over two months, a closed session with a to
   await setSetting('bill_spares_per_day', '3');
   t.shop = await testShop(owner.id, 'Accounting test shop', SHOP_GSTIN);
   t.plain = await testShop(owner.id, 'Accounting test no GSTIN', null);
+  t.twin = await testShop(owner.id, 'Accounting test twin', SHOP_GSTIN); // same GSTIN as t.shop
 
   // Focus 1, unbilled: made on A_DAY with nothing paid, paid in full on B_DAY
   t.s1 = await newSale(owner.token, t.shop, { payments: [] });
@@ -178,12 +179,52 @@ check('set-up: two test shops, sales over two months, a closed session with a to
   });
   await moveSale(t.s6, EXP_DAY);
 
+  // A 12% sale whose stored totals are 1 paisa off its line sums (remainder)
+  t.s7 = await newSale(owner.token, t.shop, {
+    items: [{ product_name: 'Accounting test orchid', quantity: 1, unit_price: 112, tax_rate: 12 }],
+    payments: [{ method: 'upi', amount: 112 }],
+  });
+  await moveSale(t.s7, EXP_DAY);
+  await db.prepare('UPDATE sales SET taxable_total = taxable_total + 0.01, cgst_total = cgst_total - 0.01 WHERE id = ?').run(t.s7);
+
+  // A taxed sale (5% and 18% lines) billed below from EXP_DAY's spare, then refunded ₹100
+  t.s8 = await newSale(owner.token, t.shop, {
+    items: [
+      { product_name: 'Accounting test tulips', quantity: 2, unit_price: 105, tax_rate: 5 },
+      { product_name: 'Accounting test pot', quantity: 1, unit_price: 118, tax_rate: 18 },
+    ],
+    payments: [{ method: 'upi', amount: 328 }],
+  });
+  await moveSale(t.s8, EXP_DAY);
+
+  // Part paid: ₹500, ₹200 taken, on EXP_DAY
+  t.s9 = await newSale(owner.token, t.shop, {
+    items: [{ product_name: 'Accounting test wreath', quantity: 1, unit_price: 500, tax_rate: 0 }],
+    payments: [{ method: 'upi', amount: 200 }],
+  });
+  await moveSale(t.s9, EXP_DAY);
+
   // A sale at the shop with no GSTIN
   t.s5 = await newSale(owner.token, t.plain, {
     items: [{ product_name: 'Accounting test plain', quantity: 1, unit_price: 150, tax_rate: 0 }],
     payments: [{ method: 'upi', amount: 150 }],
   });
   await moveSale(t.s5, BILL_DAY);
+  // A buyer GSTIN at a shop with no GSTIN: saved, but no number
+  t.s10 = await newSale(owner.token, t.plain, {
+    buyer_gstin: BUYER_GSTIN, buyer_legal_name: 'No Number Buyer',
+    items: [{ product_name: 'Accounting test plain buyer', quantity: 1, unit_price: 80, tax_rate: 0 }],
+    payments: [{ method: 'upi', amount: 80 }],
+  });
+  await moveSale(t.s10, BILL_DAY);
+  const s10 = await db.prepare('SELECT invoice_number, buyer_gstin, bill_version FROM sales WHERE id = ?').get(t.s10);
+  assert(!s10.invoice_number && s10.buyer_gstin === BUYER_GSTIN && Number(s10.bill_version) === 2, `s10 ${JSON.stringify(s10)}`);
+  // The twin shop (same GSTIN as the test shop)
+  t.s11 = await newSale(owner.token, t.twin, {
+    items: [{ product_name: 'Accounting test twin', quantity: 1, unit_price: 50, tax_rate: 0 }],
+    payments: [{ method: 'upi', amount: 50 }],
+  });
+  await moveSale(t.s11, BILL_DAY);
 
   // Focus 3: a session at the test shop closed with ₹500 booked at close,
   // moved back to TOP_DAY whole days so its times stay in order
@@ -234,6 +275,12 @@ check('set-up: two test shops, sales over two months, a closed session with a to
   assert(rf.status === 201 && rf.body.data.credit_note_number, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
   t.creditNote = rf.body.data.credit_note_number;
   await db.prepare('UPDATE refunds SET created_at = ?, processed_at = ? WHERE sale_id = ?').run(noonUtc(REFUND_DAY), noonUtc(REFUND_DAY), t.s3);
+  const b8 = await api('POST', `/sales/${t.s8}/bill`, owner.token, {});
+  assert(b8.status === 200, `bill s8 ${b8.status} ${JSON.stringify(b8.body)}`);
+  const rf8 = await api('POST', `/sales/${t.s8}/refund`, owner.token, { amount: 100, reason: 'Accounting test', refund_method: 'upi' });
+  assert(rf8.status === 201 && rf8.body.data.credit_note_number, `refund s8 ${rf8.status} ${JSON.stringify(rf8.body)}`);
+  t.creditNote8 = rf8.body.data.credit_note_number;
+  await db.prepare('UPDATE refunds SET created_at = ?, processed_at = ? WHERE sale_id = ?').run(noonUtc(REFUND_DAY), noonUtc(REFUND_DAY), t.s8);
 
   // A paper bill with the owner on BILL_DAY (₹328 cash, 5% and 18% lines, a buyer GSTIN)
   const own = await api('POST', `/bill-spares/${t.spares[BILL_DAY][1].id}/hand-bill`, owner.token, {
@@ -320,16 +367,17 @@ check('focus 2: a refunded bill stays issued; its credit note is its own row on 
   assert(cn && cn.kind === 'credit_note' && cn.day === REFUND_DAY && cn.sale_id === t.s3 && cn.total === 400, `credit note ${JSON.stringify(cn)}`);
   const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
   const rd = dayRow(s, REFUND_DAY);
-  assert(rd && rd.refunds === 400 && rd.net === paise(rd.cash + rd.upi + rd.other - 400) / 100, `refund day ${JSON.stringify(rd)}`);
+  assert(rd && rd.refunds === 500 && rd.net === paise(rd.cash + rd.upi + rd.other - 500) / 100, `refund day ${JSON.stringify(rd)}`); // s3 400 + s8 100
   for (const d of s.days) {
     assert(paise(d.net) === paise(d.cash) + paise(d.upi) + paise(d.other) - paise(d.refunds), `net ${JSON.stringify(d)}`);
   }
   const bd = dayRow(s, BILL_DAY);
   assert(bd && bd.upi === 1200, `bill day upi ${JSON.stringify(bd)}`); // s3 1000 + old sale 200
   const block = s.gst.find((g) => g.gstin === SHOP_GSTIN);
-  assert(block && block.credit_notes.count === 1 && block.credit_notes.amount === 400, `credit notes ${JSON.stringify(block && block.credit_notes)}`);
+  assert(block && block.credit_notes.count === 2 && block.credit_notes.amount === 500, `credit notes ${JSON.stringify(block && block.credit_notes)}`);
   const refunds = await acc().refundsInRange(await getDb(), { from: REFUND_DAY, to: REFUND_DAY, locationId: t.shop });
-  assert(refunds.length === 1 && refunds[0].credit_note_number === t.creditNote && refunds[0].against_invoice === t.s3Number && refunds[0].day === REFUND_DAY, `refunds ${JSON.stringify(refunds)}`);
+  const r3 = refunds.find((r) => r.sale_id === t.s3);
+  assert(refunds.length === 2 && r3 && r3.credit_note_number === t.creditNote && r3.against_invoice === t.s3Number && r3.day === REFUND_DAY, `refunds ${JSON.stringify(refunds)}`);
 });
 
 // ─── Review Focus 3: paper bill from the close top-up ────────────────
@@ -357,7 +405,10 @@ check('focus 4: an old sale is under old bills, and each block total equals its 
   const g = s.gst[0];
   assert(g.gstin === SHOP_GSTIN && g.shops.includes('Accounting test shop'), `block ${JSON.stringify({ gstin: g.gstin, shops: g.shops })}`);
   assert(g.old_bills.count === 1 && g.old_bills.total === 200, `old bills ${JSON.stringify(g.old_bills)}`);
-  const daySales = s.days.reduce((tt, d) => tt + paise(d.cash) + paise(d.upi) + paise(d.other), 0);
+  // cash + upi + other + due = block total, with a part-paid sale (₹300 not paid yet on EXP_DAY)
+  const ed = dayRow(s, EXP_DAY);
+  assert(ed && ed.due === 300, `due ${JSON.stringify(ed)}`);
+  const daySales = s.days.reduce((tt, d) => tt + paise(d.cash) + paise(d.upi) + paise(d.other) + paise(d.due), 0);
   assert(paise(g.total) === daySales, `block ${g.total} days ${daySales / 100}`);
   const parts = g.b2b.reduce((tt, x) => tt + paise(x.total), 0) + g.b2c.reduce((tt, x) => tt + paise(x.total), 0) + paise(g.old_bills.total);
   assert(parts === paise(g.total), `b2b+b2c+old ${parts / 100} vs ${g.total}`);
@@ -377,25 +428,34 @@ check('focus 4: an old sale is under old bills, and each block total equals its 
     const got = g.b2c.reduce((tt, x) => tt + paise(x[k]), 0);
     assert(want === got, `b2c ${k}: rows ${got / 100} vs sales ${want / 100}`);
   }
-  // The 5% and 18% rows hold that sale's saved lines (only B2C sale with those rates)
-  const lines = await db.prepare('SELECT tax_rate, taxable_value, cgst_amount, sgst_amount FROM sale_items WHERE sale_id = ?').all(t.s6);
+  // The 5% and 18% rows hold the saved lines of the B2C sales with those rates (s6, s8)
+  const lines = await db.prepare('SELECT tax_rate, taxable_value, cgst_amount, sgst_amount FROM sale_items WHERE sale_id IN (?, ?)').all(t.s6, t.s8);
   for (const rate of [5, 18]) {
     const mine = lines.filter((l) => Number(l.tax_rate) === rate);
     const row = g.b2c.find((x) => x.rate === rate);
-    assert(mine.length === 1 && row && paise(row.taxable) === paise(mine[0].taxable_value) && paise(row.cgst) === paise(mine[0].cgst_amount)
-      && paise(row.sgst) === paise(mine[0].sgst_amount), `rate ${rate}: ${JSON.stringify(row)} vs ${JSON.stringify(mine)}`);
+    const sum = (k) => mine.reduce((tt, l) => tt + paise(l[k]), 0);
+    assert(mine.length === 2 && row && paise(row.taxable) === sum('taxable_value') && paise(row.cgst) === sum('cgst_amount')
+      && paise(row.sgst) === sum('sgst_amount'), `rate ${rate}: ${JSON.stringify(row)} vs ${JSON.stringify(mine)}`);
   }
-  // HSN rows hold every GST line (B2B and B2C) of the block
-  const hsnTaxable = g.hsn.reduce((tt, x) => tt + paise(x.taxable), 0);
-  const gstTaxable = g.b2b.reduce((tt, x) => tt + paise(x.taxable), 0) + g.b2c.reduce((tt, x) => tt + paise(x.taxable), 0);
-  assert(hsnTaxable === gstTaxable, `hsn taxable ${hsnTaxable / 100} vs ${gstTaxable / 100}`);
+  // The 12% sale's stored totals are 1 paisa off its line: rows follow the stored totals
+  const s7 = await db.prepare('SELECT taxable_total, cgst_total FROM sales WHERE id = ?').get(t.s7);
+  const r12 = g.b2c.find((x) => x.rate === 12);
+  assert(r12 && paise(r12.taxable) === paise(s7.taxable_total) && paise(r12.cgst) === paise(s7.cgst_total), `12% row ${JSON.stringify(r12)} vs ${JSON.stringify(s7)}`);
+  // HSN rows follow the stored totals too: HSN = B2B + B2C, for taxable, CGST and SGST
+  for (const k of ['taxable', 'cgst', 'sgst']) {
+    const hsn = g.hsn.reduce((tt, x) => tt + paise(x[k]), 0);
+    const gst = g.b2b.reduce((tt, x) => tt + paise(x[k]), 0) + g.b2c.reduce((tt, x) => tt + paise(x[k]), 0);
+    assert(hsn === gst, `hsn ${k} ${hsn / 100} vs b2b+b2c ${gst / 100}`);
+  }
 });
 
 check('a shop with no GSTIN is in its own block with the plain heading', async () => {
   const owner = await loginOwner();
   const s = await summary(owner.token, `${OCT}&location_id=${t.plain}`);
   assert(s.gst.length === 1 && s.gst[0].gstin == null && s.gst[0].heading === NO_GSTIN_HEADING, `blocks ${JSON.stringify(s.gst.map((g) => [g.gstin, g.heading]))}`);
-  assert(s.gst[0].total === 150 && s.gst[0].shops.includes('Accounting test no GSTIN'), `plain ${JSON.stringify(s.gst[0])}`);
+  assert(s.gst[0].total === 230 && s.gst[0].shops.includes('Accounting test no GSTIN'), `plain ${JSON.stringify(s.gst[0])}`);
+  // A buyer GSTIN with no bill number is B2C, not B2B
+  assert(s.gst[0].b2b.length === 0 && s.gst[0].b2c.reduce((tt, x) => tt + paise(x.total), 0) === 23000, `plain b2b/b2c ${JSON.stringify(s.gst[0])}`);
   const all = await summary(owner.token, OCT);
   const plain = all.gst.find((g) => g.heading === NO_GSTIN_HEADING);
   const mine = all.gst.find((g) => g.gstin === SHOP_GSTIN);
@@ -422,7 +482,7 @@ check('numbers: a paper bill is a bill, Not used and empty spares are listed', a
   const only = await numbers(owner.token, `${OCT}&location_id=${t.shop}&kind=not_used`);
   assert(only.length >= 1 && only.every((r) => r.status === 'Not used'), `kind=not_used ${JSON.stringify(only)}`);
   const cns = await numbers(owner.token, `${OCT}&location_id=${t.shop}&kind=credit_note`);
-  assert(cns.length === 1 && cns[0].number === t.creditNote, `kind=credit_note ${JSON.stringify(cns)}`);
+  assert(cns.length === 2 && cns.every((r) => r.kind === 'credit_note') && cns.some((r) => r.number === t.creditNote), `kind=credit_note ${JSON.stringify(cns)}`);
   const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
   const series = s.ranges.find((x) => t.s3Number.startsWith(`${x.prefix}/`));
   assert(series && series.not_used >= 1 && series.count >= 6, `ranges ${JSON.stringify(s.ranges)}`);
@@ -469,6 +529,64 @@ check('a month of ~600 sales comes back in well under a second', async () => {
   await summary(owner.token, 'from=2026-04-01&to=2026-11-30');
   const ms = Date.now() - t0;
   assert(ms < 1000, `${ms} ms`);
+});
+
+check('credit notes on a taxed bill split like the printed credit note', async () => {
+  const owner = await loginOwner();
+  const { buildCreditNoteView } = require('../utils/invoice-view');
+  const db = await getDb();
+  const v3 = await buildCreditNoteView(db, t.s3);
+  const v8 = await buildCreditNoteView(db, t.s8);
+  assert(v8 && v8.kind === 'credit_note' && v8.tax_by_rate.length === 2 && v8.tax_totals.cgst > 0, `s8 credit note ${JSON.stringify(v8)}`);
+  const s = await summary(owner.token, `${OCT}&location_id=${t.shop}`);
+  const cn = s.gst.find((g) => g.gstin === SHOP_GSTIN).credit_notes;
+  for (const k of ['taxable', 'cgst', 'sgst']) {
+    const want = paise(v3.tax_totals[k]) + paise(v8.tax_totals[k]);
+    assert(paise(cn[k]) === want, `${k}: block ${cn[k]} vs credit notes ${want / 100}`);
+  }
+});
+
+check('all shops: one block per GSTIN, totals equal the per-shop calls added up', async () => {
+  const owner = await loginOwner();
+  const all = await summary(owner.token, OCT);
+  const keys = all.gst.map((g) => g.gstin || '');
+  assert(new Set(keys).size === keys.length, `blocks ${keys}`);
+  const mine = all.gst.find((g) => g.gstin === SHOP_GSTIN);
+  assert(mine && mine.shops.includes('Accounting test shop') && mine.shops.includes('Accounting test twin'), `twin ${JSON.stringify(mine && mine.shops)}`);
+  const want = new Map();
+  const dayWant = { cash: 0, upi: 0, other: 0, refunds: 0, due: 0, count: 0 };
+  for (const shop of all.shops) {
+    const one = await summary(owner.token, `${OCT}&location_id=${shop.id}`);
+    for (const g of one.gst) {
+      const k = g.gstin || '';
+      const w = want.get(k) || { total: 0, b2b: 0, b2c: 0, hsn: 0, old: 0, cn: 0 };
+      w.total += paise(g.total);
+      w.b2b += g.b2b.reduce((tt, x) => tt + paise(x.taxable), 0);
+      w.b2c += g.b2c.reduce((tt, x) => tt + paise(x.taxable), 0);
+      w.hsn += g.hsn.reduce((tt, x) => tt + paise(x.taxable), 0);
+      w.old += paise(g.old_bills.total);
+      w.cn += paise(g.credit_notes.amount);
+      want.set(k, w);
+    }
+    for (const d of one.days) {
+      for (const f of ['cash', 'upi', 'other', 'refunds', 'due']) dayWant[f] += paise(d[f]);
+      dayWant.count += d.count;
+    }
+  }
+  for (const g of all.gst) {
+    const w = want.get(g.gstin || '');
+    const got = {
+      total: paise(g.total), b2b: g.b2b.reduce((tt, x) => tt + paise(x.taxable), 0), b2c: g.b2c.reduce((tt, x) => tt + paise(x.taxable), 0),
+      hsn: g.hsn.reduce((tt, x) => tt + paise(x.taxable), 0), old: paise(g.old_bills.total), cn: paise(g.credit_notes.amount),
+    };
+    assert(w && JSON.stringify(got) === JSON.stringify(w), `${g.heading}: all ${JSON.stringify(got)} vs shops ${JSON.stringify(w)}`);
+  }
+  const dayGot = { cash: 0, upi: 0, other: 0, refunds: 0, due: 0, count: 0 };
+  for (const d of all.days) {
+    for (const f of ['cash', 'upi', 'other', 'refunds', 'due']) dayGot[f] += paise(d[f]);
+    dayGot.count += d.count;
+  }
+  assert(JSON.stringify(dayGot) === JSON.stringify(dayWant), `days all ${JSON.stringify(dayGot)} vs shops ${JSON.stringify(dayWant)}`);
 });
 
 // ─── Cleanup ─────────────────────────────────────────────────────────
