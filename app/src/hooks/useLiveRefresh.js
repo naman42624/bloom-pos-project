@@ -26,10 +26,22 @@ export default function useLiveRefresh(kinds, reload, { enabled = true } = {}) {
       debRef.current.cancel();
       reloadRef.current && reloadRef.current();
     } else if (out.reload === 'debounced') {
-      debRef.current.schedule(() => reloadRef.current && reloadRef.current());
+      debRef.current.schedule(() => {
+        const st = stateRef.current;
+        if (st.focused && st.enabled) reloadRef.current && reloadRef.current();
+        else stateRef.current = { ...st, stale: true };
+      });
     }
   };
-  const dispatch = (e) => dispatchRef.current(e);
+  const dispatch = (e) => {
+    const type = typeof e === 'string' ? e : e.type;
+    // A reload waiting on the debounce must not fire once the screen is blurred or disabled.
+    if ((type === 'blur' || type === 'disable') && debRef.current.pending()) {
+      debRef.current.cancel();
+      stateRef.current = { ...stateRef.current, stale: true };
+    }
+    dispatchRef.current(e);
+  };
 
   // focus / blur / enabled changes (skip the very first run: the screen loads itself)
   const first = useRef(true);

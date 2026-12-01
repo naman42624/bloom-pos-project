@@ -30,8 +30,8 @@ export function liveStep(state, event) {
       return { state: { ...state, focused: false }, reload: null };
     case 'enable': {
       const next = { ...state, enabled: true };
-      if (next.focused) return { state: { ...next, stale: false }, reload: 'now' };
-      return { state: { ...next, stale: true }, reload: null };
+      if (next.focused && next.stale) return { state: { ...next, stale: false }, reload: 'now' };
+      return { state: next, reload: null };
     }
     case 'disable':
       return { state: { ...state, enabled: false }, reload: null };
@@ -47,6 +47,9 @@ export function makeDebouncer(ms, setT, clearT) {
     schedule(fn) {
       if (handle !== null) clearT(handle);
       handle = setT(() => { handle = null; fn(); }, ms);
+    },
+    pending() {
+      return handle !== null;
     },
     cancel() {
       if (handle !== null) { clearT(handle); handle = null; }

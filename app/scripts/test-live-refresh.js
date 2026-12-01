@@ -50,6 +50,31 @@ test('change while disabled marks stale, enable reloads now', () => {
   assert.strictEqual(out.state.stale, false);
   assert.strictEqual(out.state.enabled, true);
 });
+test('enable reloads only when stale; unfocused enable leaves stale unchanged', () => {
+  let out = r.liveStep(S({ enabled: false }), 'enable');
+  assert.strictEqual(out.reload, null);
+  out = r.liveStep(S({ focused: false, enabled: false, stale: true }), 'enable');
+  assert.strictEqual(out.reload, null);
+  assert.strictEqual(out.state.stale, true);
+  out = r.liveStep(S({ focused: false, enabled: false, stale: false }), 'enable');
+  assert.strictEqual(out.state.stale, false);
+});
+test('pending debounce cancelled by disable: no reload, then enable reloads now', () => {
+  const timers = new Map(); let id = 0;
+  const d = r.makeDebouncer(800, (fn) => { timers.set(++id, fn); return id; }, (h) => timers.delete(h));
+  let calls = 0;
+  let st = S();
+  const out = r.liveStep(st, { type: 'change', kinds: ['order'] });
+  assert.strictEqual(out.reload, 'debounced');
+  d.schedule(() => { calls += 1; });
+  assert.strictEqual(d.pending(), true);
+  // what the hook does on disable
+  d.cancel(); st = { ...out.state, stale: true };
+  st = r.liveStep(st, 'disable').state;
+  timers.forEach((fn) => fn());
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(r.liveStep(st, 'enable').reload, 'now');
+});
 test('disable turns enabled off', () => {
   const out = r.liveStep(S(), 'disable');
   assert.strictEqual(out.state.enabled, false);
