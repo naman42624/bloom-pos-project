@@ -5,6 +5,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { payNoteTarget } from '../utils/payAccount';
@@ -40,6 +41,8 @@ export default function NotificationCenterScreen({ navigation }) {
   useFocusEffect(useCallback(() => {
     fetchNotifications();
   }, []));
+
+  useLiveRefresh(['order', 'delivery', 'order_request', 'production'], () => fetchNotifications());
 
   const handleMarkAllRead = async () => {
     try {

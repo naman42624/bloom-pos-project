@@ -48,7 +48,10 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
     const myRequestId = ++requestIdRef.current;
     if (!append && !opts.silent) setLoading(true);
     const offset = append ? offsetRef.current : 0;
-    const merged = { ...filters, search: searchValueRef.current, limit: pageSize, offset, ...(sort ? { sort } : {}) };
+    // A quiet (live) reload re-reads as many rows as are already on screen so
+    // "Load more" pages are not dropped.
+    const limit = opts.quiet ? Math.max(pageSize, offsetRef.current) : pageSize;
+    const merged = { ...filters, search: searchValueRef.current, limit, offset, ...(sort ? { sort } : {}) };
     // A "removed" filter (ActiveFilterChips's onRemove calls setFilter(key,
     // undefined)) must leave that key entirely absent from the outgoing
     // request, not present with value undefined — URLSearchParams would
@@ -70,6 +73,7 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
       setRefreshing(false);
     }).catch((err) => {
       if (myRequestId !== requestIdRef.current) return; // a superseded request's error must not overwrite a later request's state
+      if (opts.quiet) return; // a background reload that fails leaves the list as it is
       setError(err?.message || 'Could not load orders. Pull down to try again.');
       setLoading(false);
       setRefreshing(false);
@@ -111,6 +115,12 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
     runFetch(false, { silent: true });
   }, [runFetch]);
 
+  // Live reload: no spinner, no pull-down indicator, keeps loaded pages and
+  // filters, and never turns a failed background read into an error banner.
+  const refreshQuiet = useCallback(() => {
+    runFetch(false, { silent: true, quiet: true });
+  }, [runFetch]);
+
   const loadMore = useCallback(() => {
     if (loading || items.length >= total) return;
     runFetch(true);
@@ -119,7 +129,7 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
   const hasMore = items.length < total;
 
   return {
-    items, loading, refreshing, error, total, hasMore, loadMore, refresh,
+    items, loading, refreshing, error, total, hasMore, loadMore, refresh, refreshQuiet,
     search, setSearch, filters, setFilter, clearFilters, sort, setSort,
     activeFilterCount: countActiveFilters(filters),
   };

@@ -2,6 +2,7 @@ import React, { useCallback, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, Modal, TextInput, ActivityIndicator, RefreshControl, Platform, Linking } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { useFocusEffect } from '@react-navigation/native';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import Button from '../components/Button';
@@ -33,12 +34,12 @@ export default function OrderRequestsScreen({ navigation }) {
   const [declineReason, setDeclineReason] = useState('');
   const [declining, setDeclining] = useState(false);
 
-  const fetchRequests = useCallback(async (currentStatus) => {
+  const fetchRequests = useCallback(async (currentStatus, opts) => {
     try {
       const res = await api.getOrderRequests({ status: currentStatus });
       setRequests(res.data.requests || []);
     } catch (err) {
-      appAlert('Error', err.message || 'Could not load order requests');
+      if (!(opts && opts.silent === true)) appAlert('Error', err.message || 'Could not load order requests');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -51,6 +52,8 @@ export default function OrderRequestsScreen({ navigation }) {
       fetchRequests(status);
     }, [status, fetchRequests])
   );
+
+  useLiveRefresh(['order_request'], () => fetchRequests(status, { silent: true }));
 
   // Open-link requests have no customer yet. Register or match one first,
   // then carry on into the order form exactly like a per-customer request.

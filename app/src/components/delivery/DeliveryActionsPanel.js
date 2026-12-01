@@ -75,7 +75,8 @@ function DeliveryActionsPanel({ deliveryId, navigation, onChanged, compact = fal
       setLoadState(res.data ? 'ready' : 'error');
     } catch (err) {
       console.error('Delivery actions load error:', err);
-      setLoadState('error');
+      // A failed background reload keeps the buttons that are already showing.
+      setLoadState((prev) => (prev === 'ready' ? prev : 'error'));
     }
   }, [deliveryId]);
 

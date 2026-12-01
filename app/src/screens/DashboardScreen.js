@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import { useAuth } from '../context/AuthContext';
 import useBreakpoint from '../hooks/useBreakpoint';
 import api from '../services/api';
@@ -329,7 +330,9 @@ export default function DashboardScreen({ navigation }) {
   // plan, 2026-09-01). Both that file and the animation are gone now — the
   // Stage board's OrderCard does not pulse. Kept as a breadcrumb only.
 
-  const fetchDashboard = useCallback(async () => {
+  const fetchDashboard = useCallback(async (opts) => {
+    // Live reloads pass { silent: true }: no alert if the background read fails.
+    const silent = opts && opts.silent === true;
     try {
       // ─── Customer: fetch nothing ─────────────────────────────
       // Deliberately first, and deliberately before any request: this screen
@@ -645,7 +648,7 @@ export default function DashboardScreen({ navigation }) {
         setRegisters([]);
       }
     } catch (err) {
-      showAlert('Dashboard', err?.message || 'Failed to load dashboard data.');
+      if (!silent) showAlert('Dashboard', err?.message || 'Failed to load dashboard data.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -687,6 +690,8 @@ export default function DashboardScreen({ navigation }) {
     }
     wasLockedRef.current = locked;
   }, [locked, fetchDashboard]);
+
+  useLiveRefresh(['order', 'delivery', 'production', 'order_request'], () => fetchDashboard({ silent: true }));
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);

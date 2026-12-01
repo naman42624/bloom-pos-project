@@ -13,6 +13,7 @@ import {
 import StageBadge from '../components/StageBadge';
 import useOrderListData from '../hooks/useOrderListData';
 import useAtRiskIds from '../hooks/useAtRiskIds';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import OrderListToolbar from '../components/orders/OrderListToolbar';
 import FilterDrawer from '../components/orders/FilterDrawer';
 import ActiveFilterChips from '../components/orders/ActiveFilterChips';
@@ -466,6 +467,12 @@ export default function DeliveriesScreen({ navigation }) {
   // on every render, never stored (CLAUDE.md's "derived values computed
   // fresh" rule).
   const [routeAssignPicker, setRouteAssignPicker] = useState(null); // { deliveryIds: Set } | null
+
+  // Paused while staff are ticking deliveries or choosing a rider/route, so the
+  // list never shifts under a half-made choice.
+  useLiveRefresh(['delivery', 'order'], () => list.refreshQuiet(), {
+    enabled: !batchMode && selectedIds.size === 0 && !riderPicker && !routeAssignPicker && !preparerPicker,
+  });
   const [routeAssignRouteId, setRouteAssignRouteId] = useState(null);
   const [routeAssignConfirming, setRouteAssignConfirming] = useState(false);
 

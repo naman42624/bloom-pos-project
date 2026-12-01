@@ -2,6 +2,7 @@ import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { View, Text, StyleSheet, FlatList, SectionList, TouchableOpacity, ActivityIndicator, RefreshControl, ScrollView, Modal, TextInput, Platform, Image, useWindowDimensions, Animated } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -653,6 +654,13 @@ export default function ProductionQueueScreen({ navigation, route }) {
     setPendingStep(null);
     setTasks((list) => list.map((t) => (t.id === step.task.id ? { ...t, status: step.prevStatus } : t)));
   };
+
+  // fetchTasks / fetchOrders only show the loader on focus, so they are already
+  // quiet reloads. Paused while a step is waiting out its Undo window (or being
+  // sent) and while the assign popup is open.
+  useLiveRefresh(['production', 'order'], () => (viewMode === 'tasks' ? fetchTasks() : fetchOrders()), {
+    enabled: !pendingStep && !showAssign,
+  });
 
   // Leaving the screen saves the waiting step straight away
   useFocusEffect(useCallback(() => () => flushStep(), [flushStep]));
