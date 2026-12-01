@@ -156,6 +156,17 @@ A filled spare never changes what any register shows, closed or open, now or whe
   - credit notes dated in it. A refund still works: it gets a credit note dated today, which is normal.
 - The owner can unlock, and both lock and unlock are audited.
 
+### 6.8 Changes after PR 1 (owner approved 2026-11-29)
+PR 1 shipped with a final-review fix round (`CLAUDE.md`, bills on request). These six points update §6 to match it:
+1. **Owner bills an earlier day:** the bill takes that day's first open spare, with bill date = that day (no "For sale on" line, since the dates match). If that day has no open spare (a day before PR 2 went live, or all used), the PR 1 behaviour stays: a new number dated today with "For sale on <day>".
+2. **Taking back a hand bill whose money came from the close top-up:** marking it Not used (or editing its money place) puts the amount back onto the top-up sale and its cash payment, so that session still matches to the paisa.
+3. **A filled spare is a real bill** (`billed_at` set), so PR 1's lock applies to it (no Edit Sale item change, cancel or undo until all paid is refunded). The owner's own routes here (edit hand bill, take back a link, Not used) are the only way to change it. Edit Sale refuses a hand-bill sale (`entry_mode = 'spare'`) outright, since its payment method change would credit the open register.
+4. **Where spares live until PR 3:** an owner-only "Spare bills" screen (Reports hub tile, and a dashboard row while any spare older than today is empty). The morning reminder opens it. Lock month lives there too. PR 3 moves it into Accounting; until then the lock copy says "Unlock it in Spare bills".
+5. **Register safety, confirmed list:** the only queries that add up payments into a register are `computeRegisterClose` (close, close preview, `GET /register/status`, `scripts/reconcile-registers.js`) and `computeShutTimePayments`. `GET /register/history` reads the saved totals; helper bags only count `held_by` cash. Each gets a test that a backdated spare payment changes nothing. Sales reports keep counting a spare on its own day (a real sale).
+6. **Branch:** `feature/bill-spares`, built on `feature/bills-on-request` (PR #56). Its PR base is decided when #56 lands.
+
+My calls while planning (correct me if wrong): a hand bill links no customer account (name and phone only, no dues or total spent); a hand bill is never rounded off (it must equal the money on the paper bill); its sale number is made like any sale's; spares reserved for a day before 1 April use the earlier financial year; reservation is tracked per shop and day in `bill_spare_days`, so a day is never reserved twice even with 0 spares that day; the first day with spares is the day the server first runs PR 2 (setting `bill_spares_from`, set once).
+
 ## 7. PR 3: accounting screen and downloads (owner only)
 
 ### 7.1 Screen

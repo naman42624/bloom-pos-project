@@ -30,6 +30,8 @@ const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
+const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
+const { assertMonthOpen } = require('../utils/bill-locks');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -1264,6 +1266,11 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     // Fetch existing sale state for the audit log
     const oldSale = await db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId);
     if (!oldSale) return res.status(404).json({ success: false, message: 'Sale not found' });
+    // A paper bill filled in from a spare number keeps its payments outside
+    // the register; it is changed only from Spare bills.
+    if (oldSale.entry_mode === 'spare') {
+      return res.status(409).json({ success: false, message: 'Change this paper bill from Spare bills.' });
+    }
     if (oldSale.status === 'cancelled') {
       return res.status(400).json({ success: false, message: "This sale was undone or cancelled — it can't be changed." });
     }
@@ -1382,7 +1389,12 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     // Every write below is one transaction. Lock order: the sale row, then
     // the open register (only when payments change).
     const newState = await withMoneyTx(async (db) => {
-    await db.prepare('SELECT id FROM sales WHERE id = ? FOR UPDATE').get(saleId);
+    const locked = await db.prepare("SELECT location_id, billed_at, to_char(bill_date, 'YYYY-MM-DD') AS bill_date FROM sales WHERE id = ? FOR UPDATE").get(saleId);
+    // What the bill prints (name, phone, address, how it was paid) stays as
+    // filed while the bill's month is locked. Notes still change.
+    if (locked && locked.billed_at && ['customer_name', 'customer_phone', 'delivery_address', 'payments'].some((k) => req.body[k] !== undefined)) {
+      await assertMonthOpen(db, locked.location_id, locked.bill_date || localToday(parseServerDate(locked.billed_at)));
+    }
     const updates = [];
     const params = [];
 
@@ -1661,7 +1673,8 @@ router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee
 // Bills on request (2026-11-29): gives a sale its bill number. Safe to repeat:
 // a sale that already has one answers with it. Staff may only bill a sale
 // whose bill day (the day it was fully paid) is today; the owner may bill any
-// day and the bill is dated today.
+// day: the bill takes that day's first open spare number and is dated that
+// day, or, when none is left, a new number dated today.
 router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
   try {
     const saleId = Number(req.params.id);
@@ -1680,6 +1693,12 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
 
       if (sale.invoice_number) {
         // Already billed: fill only the buyer details the sale does not have
+        // (a change to the bill, so not in a locked month)
+        const fills = (gstin && !sale.buyer_gstin) || (legalName && !sale.buyer_legal_name) || (address && !sale.buyer_address);
+        if (fills) {
+          const billDay = sale.bill_date ? String(sale.bill_date).slice(0, 10) : (sale.billed_at ? localToday(parseServerDate(sale.billed_at)) : localToday());
+          await assertMonthOpen(db, sale.location_id, billDay);
+        }
         await db.prepare(`
           UPDATE sales SET
             buyer_gstin = COALESCE(buyer_gstin, ?),
@@ -1687,7 +1706,8 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
             buyer_address = COALESCE(buyer_address, ?)
           WHERE id = ?
         `).run(gstin || null, legalName || null, address || null, saleId);
-        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true } } };
+        const fromSpare = !!(await db.prepare("SELECT 1 AS ok FROM bill_spares WHERE sale_id = ? AND status = 'used' LIMIT 1").get(saleId));
+        return { status: 200, body: { success: true, data: { invoice_number: sale.invoice_number, bill_date: sale.bill_date, already: true, from_spare: fromSpare } } };
       }
 
       // A refunded sale could never get its credit note, so it gets no bill
@@ -1697,11 +1717,31 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
       if (!shop || !String(shop.gst_number || '').trim()) return fail(409, 'Add the shop GSTIN in Settings → Bill first');
 
       const today = localToday();
-      if (req.user.role !== 'owner') {
-        const day = await billDayFor(db, saleId);
-        if (day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+      const day = await billDayFor(db, saleId);
+      if (req.user.role !== 'owner' && day !== today) return fail(403, 'Only the owner can make a bill for an earlier day.');
+
+      // Bills PR 2: the owner billing an earlier day takes that day's first
+      // open spare number, so the bill sits in its own day. Reserving first
+      // makes sure that day has its spares (ruling R1).
+      if (req.user.role === 'owner' && day < today) {
+        await reserveDueSpares(db, { locationId: sale.location_id });
+        const spare = await lockFirstOpenSpare(db, sale.location_id, day);
+        if (spare) {
+          // A locked month refuses (and rolls the reservation back with it)
+          await assertMonthOpen(db, sale.location_id, day);
+          const bill = await billFromSpare(db, {
+            sale, spare, userId: req.user.id,
+            buyer: { name: buyerName, legalName, gstin, address },
+          });
+          await db.prepare(`
+            INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+            VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
+          `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null, spare_id: spare.id }), JSON.stringify({ invoice_number: bill.invoice_number, bill_date: bill.bill_date, spare_id: spare.id }));
+          return { status: 200, body: { success: true, data: { invoice_number: bill.invoice_number, bill_date: bill.bill_date, already: false, from_spare: true } } };
+        }
       }
 
+      await assertMonthOpen(db, sale.location_id, today);
       const invoice = await nextInvoiceNumber(db, sale.location_id, 'invoice', today, { series: 'bill' });
       await db.prepare(`
         UPDATE sales SET
@@ -1719,7 +1759,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
         VALUES ('sale', ?, ?, 'bill_generated', ?, ?, CURRENT_TIMESTAMP)
       `).run(saleId, req.user.id, JSON.stringify({ invoice_number: null }), JSON.stringify({ invoice_number: invoice.number, bill_date: today }));
 
-      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false } } };
+      return { status: 200, body: { success: true, data: { invoice_number: invoice.number, bill_date: today, already: false, from_spare: false } } };
     });
 
     res.status(outcome.status).json(outcome.body);
@@ -3762,6 +3802,8 @@ router.post(
         // A refund on a sale that has a bill gets a credit note number (new
         // bill series, old bills too; taken in this transaction so a failed
         // refund never uses one up). An unbilled sale gets none.
+        // Dated today, so not while this month is locked
+        if (sale.invoice_number) await assertMonthOpen(db, sale.location_id, localToday());
         const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
           `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)

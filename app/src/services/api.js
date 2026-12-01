@@ -588,6 +588,55 @@ class ApiService {
     return this.request(`/sales/${saleId}/bill`, { method: 'POST', body: JSON.stringify(body) });
   }
 
+  // ─── Spare bills (owner only, server/routes/bill-spares.js) ──
+  getBillSpares(params = {}) {
+    const q = new URLSearchParams(params).toString();
+    return this.request(`/bill-spares${q ? `?${q}` : ''}`);
+  }
+
+  getBillSpareSummary() {
+    return this.request('/bill-spares/summary');
+  }
+
+  getBillLocks() {
+    return this.request('/bill-spares/locks');
+  }
+
+  // body: { location_id | null, month: 'YYYY-MM', confirm? }
+  lockBillMonth(body) {
+    return this.request('/bill-spares/locks', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  unlockBillMonth(lockId) {
+    return this.request(`/bill-spares/locks/${lockId}`, { method: 'DELETE' });
+  }
+
+  getSpareCandidates(spareId, q = '') {
+    return this.request(`/bill-spares/${spareId}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+  }
+
+  // body: { sale_id, buyer_name, buyer_legal_name, buyer_gstin, buyer_address }
+  linkSpare(spareId, body) {
+    return this.request(`/bill-spares/${spareId}/link`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  unlinkSpare(spareId) {
+    return this.request(`/bill-spares/${spareId}/unlink`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  markSpareNotUsed(spareId, note = '') {
+    return this.request(`/bill-spares/${spareId}/not-used`, { method: 'POST', body: JSON.stringify({ note }) });
+  }
+
+  getSpareTopups(spareId) {
+    return this.request(`/bill-spares/${spareId}/topups`);
+  }
+
+  // body: see utils/spareRules.js handBillBody. editing = PUT (change it)
+  saveHandBill(spareId, body, editing = false) {
+    return this.request(`/bill-spares/${spareId}/hand-bill`, { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
+  }
+
   getCreditNote(id) {
     return this.request(`/sales/${id}/credit-note`);
   }

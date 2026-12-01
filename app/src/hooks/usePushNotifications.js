@@ -84,6 +84,9 @@ export default function usePushNotifications(isExpoGo = false, navigationRef) {
             if (pay) {
               // Pay reminders and ran-ahead notes (owner only): Pay account in the More tab.
               navigationRef.current.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
+            } else if (data.screen === 'SpareBills') {
+              // Spare bills reminder (owner only), in the More tab
+              navigationRef.current.navigate('More', { screen: 'SpareBills', initial: false });
             } else if (data.screen === 'SaleDetail' && data.saleId) {
               // SaleDetail is in DashboardStack → Dashboard tab
               navigationRef.current.navigate('Dashboard', {

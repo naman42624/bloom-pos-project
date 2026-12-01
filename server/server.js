@@ -43,6 +43,7 @@ const saleAttachmentsRoutes = require('./routes/sale-attachments');
 const diagnosticsRoutes = require('./routes/diagnostics');
 const staffMoneyRoutes = require('./routes/staff-money');
 const riderKmRoutes = require('./routes/rider-km');
+const billSparesRoutes = require('./routes/bill-spares');
 const payRoutes = require('./routes/pay');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { performanceMonitor } = require('./middleware/performance-monitor');
@@ -102,6 +103,7 @@ app.use('/api/helper-cash', helperCashRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/staff-money', staffMoneyRoutes);
 app.use('/api/rider-km', riderKmRoutes);
+app.use('/api/bill-spares', billSparesRoutes); // owner only; router applies authenticate
 app.use('/api/pay', payRoutes); // staff pay account; router applies authenticate
 app.use('/api/customers', customersRoutes);
 app.use('/api/order-requests', orderRequestsRoutes);
@@ -219,6 +221,9 @@ const server = httpServer.listen(PORT, () => {
 
   // Staff pay account: payday reminders to the owner, once at boot then hourly (after 08:00 shop time)
   require('./utils/pay-reminders').schedulePayReminders(getAsyncDb);
+
+  // Spare bill numbers: reserve ended shop days after 00:30, remind after 09:00 (every 30 minutes)
+  require('./utils/bill-spares').scheduleBillSpares(getAsyncDb);
 
   // ─── Geofence timeout auto clock-out (check every 60 seconds) ──
   const CLOCKOUT_SWEEP_GRACE_HOURS = 4; // hours past the last matched shift-segment end before auto-closing

@@ -103,7 +103,15 @@ async function assertBillPrefixChangeAllowed(db, locationId, currentPrefix, next
 }
 
 // kind: 'invoice' | 'credit_note'. opts.series: 'old' (default) or 'bill'.
-async function nextNumber(db, locationId, kind, when, { series = 'old' } = {}) {
+// A new-series bill first reserves the spare numbers of earlier shop days
+// that have none yet (utils/bill-spares.js), so the series stays in date
+// order; skipSpares is for that reservation itself. Credit notes never do.
+async function nextNumber(db, locationId, kind, when, { series = 'old', skipSpares = false } = {}) {
+  if (series === 'bill' && kind === 'invoice' && !skipSpares) {
+    if (!db.isMoneyTx) throw new Error('nextNumber must run inside withMoneyTx');
+    const day = typeof when === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(when) ? when : todayStr(when || new Date());
+    await require('./bill-spares').reserveDueSpares(db, { locationId, today: day });
+  }
   const mode = await setting(db, 'invoice_series_mode', 'shop');
   const { fy, short } = financialYear(when);
   const isBill = series === 'bill';

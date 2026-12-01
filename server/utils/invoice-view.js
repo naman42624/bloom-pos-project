@@ -10,7 +10,7 @@
  */
 const { amountInWords, shareOut, splitInclusive, toPaise } = require('./gst');
 const { billDayFromRows } = require('./bill-day');
-const { todayStr } = require('./time');
+const { todayStr, parseServerDate } = require('./time');
 
 const SHOW_KEYS = ['customer_phone', 'order_number', 'ship_to', 'payments', 'words', 'gst_table'];
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -138,8 +138,11 @@ async function buildInvoiceView(db, saleId) {
     bill_date: billDate,
     for_sale_on: forSaleOn,
     order_number: cfg.show.order_number ? sale.sale_number : '',
-    // A billed sale prints the day its bill was made; others the sale day
-    date: sale.billed_at || sale.created_at,
+    // A billed sale prints the day its bill was made; others the sale day.
+    // A bill dated an earlier day (a spare bill) prints that day, date only.
+    date: billDate && sale.billed_at && todayStr(parseServerDate(sale.billed_at)) !== billDate
+      ? billDate
+      : (sale.billed_at || sale.created_at),
     place_of_supply: kind === 'tax_invoice' ? [sale.loc_state, stateCode ? `(${stateCode})` : ''].filter(Boolean).join(' ') : '',
     bill_to: billToName || billToPhone ? { name: billToName, phone: cfg.show.customer_phone ? billToPhone : '' } : null,
     buyer_gstin: sale.buyer_gstin || '',
