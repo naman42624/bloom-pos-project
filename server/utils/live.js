@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const { getDb } = require('../config/database-async');
 const { refuseIfExpired } = require('./helper-access');
+const { ACTIVE_USER_SQL, refuseInactive } = require('./active-user');
 
 // One hub for "something changed, refresh your screen" messages.
 // The payload is only { kinds, locationId } - never any order or money data.
@@ -19,7 +20,7 @@ function emitChange({ kinds, locationId } = {}) {
   if (!ioRef) return;
   const clean = [...new Set((Array.isArray(kinds) ? kinds : []).filter((k) => LIVE_KINDS.includes(k)))];
   if (clean.length === 0) return;
-  const hasLoc = locationId !== undefined && locationId !== null && locationId !== '' && Number.isFinite(Number(locationId));
+  const hasLoc = locationId !== undefined && locationId !== null && locationId !== '' && Number.isInteger(Number(locationId)) && Number(locationId) > 0;
   const payload = { kinds: clean, locationId: hasLoc ? Number(locationId) : null };
   if (hasLoc) {
     ioRef.to(`loc:${payload.locationId}`).to('owners').emit(EVENT, payload);
@@ -38,11 +39,9 @@ async function socketUserFor(token) {
     throw new Error('Invalid token');
   }
   const db = await getDb();
-  const user = await db
-    .prepare('SELECT id, phone, email, name, role, is_active, access_until FROM users WHERE id = ?')
-    .get(decoded.id);
-  if (!user) throw new Error('User no longer exists.');
-  if (!user.is_active) throw new Error('Account has been deactivated. Contact your manager.');
+  const user = await db.prepare(ACTIVE_USER_SQL).get(decoded.id);
+  const refusal = refuseInactive(user);
+  if (refusal) throw new Error(refusal.message);
   const expiredMsg = refuseIfExpired(user);
   if (expiredMsg) throw new Error(expiredMsg);
 

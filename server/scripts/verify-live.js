@@ -20,7 +20,7 @@ const ORIGIN = API_BASE.replace(/\/api\/?$/, '');
 const JOURNAL = path.join(__dirname, '..', '.verify-live.state.json');
 
 const tokenFor = (id, role) => jwt.sign({ id, role }, process.env.JWT_SECRET);
-const created = { userIds: [] };
+const created = { userIds: [], saleIds: [] };
 const sockets = [];
 
 function saveJournal() { fs.writeFileSync(JOURNAL, JSON.stringify(created)); }
@@ -35,8 +35,29 @@ async function deleteUsers(ids) {
   }
 }
 
+async function api(method, url, token, body) {
+  const res = await fetch(`${API_BASE}${url}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await res.json(); } catch { /* no body */ }
+  return { status: res.status, body: json };
+}
+
+// Cancels throwaway sales so nothing is left open. Already cancelled is fine.
+async function cancelSales(ids) {
+  const token = tokenFor(OWNER_ID, 'owner');
+  for (const id of ids) {
+    try { await api('PUT', `/sales/${id}/cancel`, token, { reason: 'live test cleanup' }); }
+    catch (err) { console.error(`   (cleanup warning: sale ${id}: ${err.message})`); }
+  }
+}
+
 async function cleanup() {
   sockets.forEach((s) => s.close());
+  await cancelSales(created.saleIds);
   await deleteUsers(created.userIds);
   try { fs.unlinkSync(JOURNAL); } catch { /* none */ }
 }
@@ -62,8 +83,9 @@ function open(token, opts = {}) {
   return new Promise((resolve, reject) => {
     const s = connect(ORIGIN, { transports: ['websocket'], auth: token === undefined ? {} : { token }, reconnection: false, forceNew: true, ...opts });
     sockets.push(s);
-    s.on('connect', () => resolve(s));
-    s.on('connect_error', (e) => { s.close(); reject(new Error(e.message)); });
+    const timer = setTimeout(() => { s.close(); reject(new Error('socket connect timed out')); }, 5000);
+    s.on('connect', () => { clearTimeout(timer); resolve(s); });
+    s.on('connect_error', (e) => { clearTimeout(timer); s.close(); reject(new Error(e.message)); });
   });
 }
 
@@ -80,7 +102,11 @@ const heard = {};
 
 async function setup() {
   if (fs.existsSync(JOURNAL)) {
-    try { await deleteUsers(JSON.parse(fs.readFileSync(JOURNAL, 'utf8')).userIds || []); } catch { /* ignore */ }
+    try {
+      const old = JSON.parse(fs.readFileSync(JOURNAL, 'utf8'));
+      await cancelSales(old.saleIds || []);
+      await deleteUsers(old.userIds || []);
+    } catch { /* ignore */ }
     try { fs.unlinkSync(JOURNAL); } catch { /* none */ }
   }
   inactive = await makeUser('inactive', 'counter_staff', { active: false });
@@ -102,7 +128,7 @@ check('socket refuses a missing token', async () => {
 check('socket refuses an inactive user', async () => {
   let msg = null;
   try { await open(inactive.token); } catch (e) { msg = e.message; }
-  assert(msg, 'connection was allowed');
+  assert(msg && /deactivated/.test(msg), `got ${msg}`);
 });
 
 check('socket refuses a helper whose access ended', async () => {
@@ -114,7 +140,7 @@ check('socket refuses a helper whose access ended', async () => {
 check('socket refuses a token for a user that does not exist', async () => {
   let msg = null;
   try { await open(tokenFor(999999999, 'counter_staff')); } catch (e) { msg = e.message; }
-  assert(msg, 'connection was allowed');
+  assert(msg && /no longer exists/.test(msg), `got ${msg}`);
 });
 
 check('owner socket connects; counter socket connects', async () => {
@@ -171,6 +197,76 @@ check('a counter socket cannot use the test hook', async () => {
   heard.counter.emit('live:test-emit', { kinds: ['order'], locationId: TEST_LOCATION_ID });
   await wait(400);
   assert(heard.ownerGot.length === o, 'non-owner triggered an emit');
+});
+
+check('every mounted router in LIVE_ROUTE_KINDS sends on a successful write', async () => {
+  const { LIVE_ROUTE_KINDS } = require('../middleware/live-changes');
+  const expected = {
+    '/api/sales': ['order', 'delivery', 'production'],
+    '/api/quick-sale': ['order'],
+    '/api/helper-cash': ['order'],
+    '/api/customers': ['order'],
+    '/api/order-requests': ['order_request', 'order'],
+    '/api/order-request': ['order_request'],
+    '/api/production': ['production', 'order'],
+    '/api/deliveries': ['delivery', 'order'],
+    '/api/delivery-routes': ['delivery'],
+    '/api/recurring-orders': ['order'],
+  };
+  assert(JSON.stringify(LIVE_ROUTE_KINDS) === JSON.stringify(expected), `map differs: ${JSON.stringify(LIVE_ROUTE_KINDS)}`);
+  const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  for (const mount of Object.keys(expected)) {
+    assert(src.includes(`app.use('${mount}', liveChanges(LIVE_ROUTE_KINDS['${mount}']));`), `${mount} is not mounted with liveChanges`);
+  }
+});
+
+// Starts a quiet window: forget what was heard so far.
+function mark() {
+  return { o: heard.ownerGot.length, c: heard.counterGot.length, h: heard.helperGot.length, u: heard.customerGot.length };
+}
+
+check('a successful POST /api/sales at Test Loc 4 sends one live:change, and the cancel sends one', async () => {
+  const m = mark();
+  const res = await api('POST', '/sales', owner.token, {
+    location_id: TEST_LOCATION_ID, order_type: 'pickup', channel: 'phone',
+    items: [{ quantity: 1, unit_price: 100, product_name: 'Live Test Item' }],
+  });
+  assert(res.status === 201, `create got ${res.status}: ${JSON.stringify(res.body)}`);
+  const saleId = res.body.data.id;
+  created.saleIds.push(saleId);
+  saveJournal();
+  await wait(1500);
+  assert(heard.counterGot.length === m.c + 1, `counter got ${heard.counterGot.length - m.c} after create`);
+  assert(heard.ownerGot.length === m.o + 1, `owner got ${heard.ownerGot.length - m.o} after create`);
+  const msg = heard.counterGot[heard.counterGot.length - 1];
+  assert(JSON.stringify(msg) === JSON.stringify({ kinds: ['order', 'delivery', 'production'], locationId: TEST_LOCATION_ID }), `payload ${JSON.stringify(msg)}`);
+
+  const m2 = mark();
+  const cancel = await api('PUT', `/sales/${saleId}/cancel`, owner.token, { reason: 'live test' });
+  assert(cancel.status === 200, `cancel got ${cancel.status}: ${JSON.stringify(cancel.body)}`);
+  await wait(1500);
+  assert(heard.counterGot.length === m2.c + 1, `counter got ${heard.counterGot.length - m2.c} after cancel`);
+});
+
+check('a failed write sends nothing', async () => {
+  const m = mark();
+  const res = await api('POST', '/sales', owner.token, {});
+  assert(res.status >= 400 && res.status < 500, `expected 4xx, got ${res.status}`);
+  await wait(1500);
+  assert(heard.counterGot.length === m.c && heard.ownerGot.length === m.o, 'a failed write sent a message');
+});
+
+check('a GET sends nothing', async () => {
+  const m = mark();
+  const res = await api('GET', '/sales?limit=1', owner.token);
+  assert(res.status === 200, `got ${res.status}`);
+  await wait(1500);
+  assert(heard.counterGot.length === m.c && heard.ownerGot.length === m.o, 'a GET sent a message');
+});
+
+check('the helper and customer sockets received nothing during the run', async () => {
+  assert(heard.helperGot.length === 0, `helper heard ${heard.helperGot.length}`);
+  assert(heard.customerGot.length === 0, `customer heard ${heard.customerGot.length}`);
 });
 
 async function main() {

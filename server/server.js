@@ -7,6 +7,7 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactSecrets } = require('./utils/redact');
 const { socketUserFor, emitChange, setIo: setLiveIo } = require('./utils/live');
+const { liveChanges, LIVE_ROUTE_KINDS } = require('./middleware/live-changes');
 const path = require('path');
 
 const authRoutes = require('./routes/auth');
@@ -95,17 +96,24 @@ app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/purchase-orders', purchaseOrdersRoutes);
 app.use('/api/stock', stockRoutes);
 app.use('/api/products', productsRoutes);
+app.use('/api/sales', liveChanges(LIVE_ROUTE_KINDS['/api/sales']));
 app.use('/api/sales', salesRoutes);
 app.use('/api/sales', saleAttachmentsRoutes);
+app.use('/api/quick-sale', liveChanges(LIVE_ROUTE_KINDS['/api/quick-sale']));
 app.use('/api/quick-sale', quickSaleRoutes);
+app.use('/api/helper-cash', liveChanges(LIVE_ROUTE_KINDS['/api/helper-cash']));
 app.use('/api/helper-cash', helperCashRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/staff-money', staffMoneyRoutes);
 app.use('/api/rider-km', riderKmRoutes);
 app.use('/api/pay', payRoutes); // staff pay account; router applies authenticate
+app.use('/api/customers', liveChanges(LIVE_ROUTE_KINDS['/api/customers']));
 app.use('/api/customers', customersRoutes);
+app.use('/api/order-requests', liveChanges(LIVE_ROUTE_KINDS['/api/order-requests']));
 app.use('/api/order-requests', orderRequestsRoutes);
+app.use('/api/production', liveChanges(LIVE_ROUTE_KINDS['/api/production']));
 app.use('/api/production', productionRoutes);
+app.use('/api/deliveries', liveChanges(LIVE_ROUTE_KINDS['/api/deliveries']));
 app.use('/api/deliveries', deliveriesRoutes);
 // No `authenticate` middleware — this is the app's first public route.
 // See server/routes/track.js and server/utils/tracking-token.js.
@@ -118,8 +126,11 @@ app.use('/api/slip', slipPublicRoutes);
 // No `authenticate` middleware — public, like /api/track. Own rate
 // limiter (see server/routes/order-request-public.js), not shared with
 // track's.
+app.use('/api/order-request', liveChanges(LIVE_ROUTE_KINDS['/api/order-request']));
 app.use('/api/order-request', orderRequestPublicRoutes);
+app.use('/api/delivery-routes', liveChanges(LIVE_ROUTE_KINDS['/api/delivery-routes']));
 app.use('/api/delivery-routes', deliveryRoutesRoutes);
+app.use('/api/recurring-orders', liveChanges(LIVE_ROUTE_KINDS['/api/recurring-orders']));
 app.use('/api/recurring-orders', recurringOrdersRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/staff', staffManagementRoutes);
