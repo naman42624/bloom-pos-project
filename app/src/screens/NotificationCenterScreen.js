@@ -68,8 +68,8 @@ export default function NotificationCenterScreen({ navigation }) {
         // Pay account lives in the owner's More tab.
         navigation.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
       } else if (data.screen === 'SpareBills') {
-        // Spare bills reminder (owner only): the screen lives in the More tab
-        navigation.navigate('More', { screen: 'SpareBills', initial: false });
+        // Spare bills reminder (owner only): Accounting's Spares tab, in the More tab
+        navigation.navigate('More', { screen: 'Accounting', initial: false, params: { tab: 'spares' } });
       } else if (data.screen === 'SaleDetail' && data.saleId) {
         navigation.navigate('SaleDetail', { saleId: data.saleId });
       } else if (data.screen === 'CustomerOrderDetail' && data.saleId) {

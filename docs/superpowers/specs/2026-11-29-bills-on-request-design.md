@@ -210,6 +210,16 @@ Every sheet has frozen headers, ₹ number format and a totals row. File name: `
 - **Native:** `printToFileAsync` → share sheet.
 - **Web:** open in a new tab and print to PDF. Copy: "Pick 'Save as PDF' in the print window."
 
+### 7.4 Changes after PR 2 (owner approved 2026-11-30)
+PR 2 shipped as #57 (`feature/bill-spares`). These seven points update §7 to match it:
+1. **Spare bills moves into Accounting.** The Spare bills screen becomes Accounting's Spares tab; Lock month moves to Accounting's top bar. The Reports tile becomes "Accounting" (owner only, keeps the empty-spare badge). The dashboard row, the morning reminder and Sale Details' paper-bill line open Accounting on the Spares tab (the old `SpareBills` route still works and lands there). Lock copy becomes "<Month> is locked. Unlock it in Accounting to change it." How spares work does not change.
+2. **Paper bills are bills.** A filled spare (linked or typed in) is listed in the Bills tab, the bill register and the PDF like any bill. A spare marked Not used is a cancelled number (register status "Not used", and one line each on the PDF cover page). Open spares are listed as "Empty spare".
+3. **One day rule everywhere.** A billed sale counts on its `bill_date`. An unbilled sale counts on its bill day (`billDayFromRows`: the day it became fully paid, else the day it was made). Day-wise sales, cash/UPI by day and the GST summary all use it, so their totals agree. Cancelled sales are left out. A refund counts on the day it was processed.
+4. **Paper-bill money outside the register.** Day-wise sales gets a column "Kept outside register" (payments with `outside_register = 1`, by method), so the accountant can match cash against register closes.
+5. **Grouped by GSTIN.** The GST summary (and the Summary tab's tax lines) is worked out per GSTIN. With "All shops", each GSTIN gets its own block; sales at a shop with no GSTIN go in a block headed "No GSTIN — not in any return". The bill register lists every shop, with a Shop column.
+6. **Downloads.** Excel: on a phone, the file is saved and the share sheet opens; on web it is saved to Downloads. Bills PDF: built on the phone from `buildInvoiceA4Html` (bills) and `buildCreditNoteHtml` (credit notes), one per page in number order; on web it opens the print window with "Pick 'Save as PDF' in the print window." New server dependency: `exceljs` (approved in §2).
+7. **Branch:** `feature/bill-accounting`, built on `feature/bill-spares` (#57). Its PR base is decided when #57 lands.
+
 ## 8. Constraints
 - **Additive schema only.** New columns `sales.billed_at`, `billed_by`, `bill_date`, `buyer_address`; `locations.bill_prefix`; `payments.outside_register`; tables `bill_spares`, `bill_locks`; settings `bill_prefix`, `bill_spares_per_day`. All are seeded `ON CONFLICT DO NOTHING`, with no apostrophes in SQL comments. Read `db-migration-safety` first.
 - **Async DB layer only** for new code; numbers inside `withMoneyTx`.

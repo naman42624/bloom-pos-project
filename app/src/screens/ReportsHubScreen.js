@@ -12,7 +12,7 @@ const REPORTS = [
   { key: 'CustomerInsights', icon: 'people', label: 'Customer Insights', desc: 'Top customers & segments', color: '#2196F3' },
   { key: 'EmployeePerformance', icon: 'person', label: 'Employee Performance', desc: 'Sales, attendance & tasks', color: '#FF9800' },
   { key: 'StaffSales', icon: 'receipt', label: 'Staff sales', desc: 'Who sold what, discounts & undone sales', color: '#9C27B0', ownerOnly: true },
-  { key: 'SpareBills', icon: 'documents', label: 'Spare bills', desc: 'Fill or close spare bill numbers', color: '#607D8B', ownerOnly: true, badge: 'spares' },
+  { key: 'Accounting', icon: 'documents', label: 'Accounting', desc: 'Bills, spares and files for the accountant', color: '#607D8B', ownerOnly: true, badge: 'spares' },
 ];
 
 export default function ReportsHubScreen({ navigation }) {

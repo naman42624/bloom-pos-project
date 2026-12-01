@@ -143,7 +143,7 @@ export default function BillSettingsScreen({ navigation }) {
           onChangeText={(t) => set('bill_spares_per_day')(t.replace(/[^0-9]/g, '').slice(0, 2))}
           keyboardType="number-pad" placeholder="3" maxLength={2}
         />
-        <Text style={styles.desc}>Bill numbers kept free at the end of each shop day, for paper bills and sales billed later. 0 to 10; 0 turns it off. Fill them in Reports → Spare bills.</Text>
+        <Text style={styles.desc}>Bill numbers kept free at the end of each shop day, for paper bills and sales billed later. 0 to 10; 0 turns it off. Fill them in Reports → Accounting → Spares.</Text>
         <Input label="Credit note number start" value={vals.credit_note_prefix} onChangeText={(t) => set('credit_note_prefix')(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))} placeholder="CN" maxLength={5} autoCapitalize="characters" />
         {toggle('One series for all shops', seriesAll, setSeriesAll, seriesAll
           ? 'Every shop shares one run of numbers.'

@@ -603,7 +603,7 @@ check('Edit Sale refuses a hand-bill sale', async () => {
   assert(s.entry_mode === 'spare', `entry_mode ${s.entry_mode}`);
   for (const body of [{ order_notes: 'changed' }, { payments: [{ method: 'cash', amount: 100 }] }]) {
     const r = await api('PUT', `/sales/${t2.saleId}`, owner.token, body);
-    assert(r.status === 409 && r.body.message === 'Change this paper bill from Spare bills.', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
+    assert(r.status === 409 && r.body.message === 'Change this paper bill from Accounting.', `${JSON.stringify(body)}: ${r.status} ${JSON.stringify(r.body)}`);
   }
   const after = await db.prepare('SELECT customer_notes, (SELECT COUNT(*) FROM payments WHERE sale_id = ?) AS n FROM sales WHERE id = ?').get(t2.saleId, t2.saleId);
   assert(after.customer_notes !== 'changed' && Number(after.n) === 6, `sale changed: ${JSON.stringify(after)}`);
@@ -1330,7 +1330,7 @@ check('a paper bill whose top-up was billed or undone since: Edit and Not used g
 
 process.env.DISABLE_PUSH = '1'; // reminders run in this process
 const monthLong = (m) => new Date(`${m}-15T12:00:00Z`).toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Spare bills to change it.`;
+const msgLocked = (m) => `${monthLong(m)} is locked. Unlock it in Accounting to change it.`;
 const msgOpenSpares = (n, m) => (n === 1
   ? `1 spare bill in ${monthLong(m)} is still empty. It will be marked Not used.`
   : `${n} spare bills in ${monthLong(m)} are still empty. They will be marked Not used.`);

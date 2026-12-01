@@ -19,3 +19,5 @@ server/uploads/
 
 # verify-bill-spares.js run journal (an interrupted run is cleaned up by the next)
 server/scripts/.verify-bill-spares.state.json
+# verify-accounting.js run journal (an interrupted run is cleaned up by the next)
+server/scripts/.verify-accounting.state.json
