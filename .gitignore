@@ -16,3 +16,7 @@ server/uploads/
 # Local dev server config (DB connection string, JWT secret) — never commit
 .env
 .env.local
+
+# Verify-script crash journals
+.verify-accounting.state.json
+.verify-live.state.json

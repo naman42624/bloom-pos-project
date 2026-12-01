@@ -6,6 +6,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactSecrets } = require('./utils/redact');
+const { socketUserFor, emitChange, setIo: setLiveIo } = require('./utils/live');
 const path = require('path');
 
 const authRoutes = require('./routes/auth');
@@ -52,7 +53,6 @@ const { todayStr, parseServerDate, getTimezone } = require('./utils/time');
 const { normalizeSegments, timestampToMinutes, matchSegmentForTime } = require('./utils/shift-work');
 const http = require('http');
 const { Server: SocketServer } = require('socket.io');
-const jwt = require('jsonwebtoken');
 
 const app = express();
 // One Nginx hop in production (VPS_DEPLOYMENT_GUIDE.md §9). If a CDN such as
@@ -148,22 +148,32 @@ const io = new SocketServer(httpServer, {
   pingTimeout: 60000,
 });
 
-// Socket.io auth middleware
-io.use((socket, next) => {
-  const token = socket.handshake.auth?.token;
-  if (!token) return next(new Error('Authentication required'));
+// Socket.io auth middleware: same checks as the HTTP login middleware
+// (real user, active, helper access not ended), then the live rooms.
+io.use(async (socket, next) => {
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'bloomcart-secret-key-2026');
-    socket.user = decoded;
+    const { user, rooms } = await socketUserFor(socket.handshake.auth?.token);
+    socket.user = { id: user.id, role: user.role };
+    socket.liveRooms = rooms;
     next();
-  } catch {
-    next(new Error('Invalid token'));
+  } catch (err) {
+    next(new Error(err.message || 'Invalid token'));
   }
 });
+setLiveIo(io);
 
 io.on('connection', (socket) => {
   const { user } = socket;
   console.log(`📍 Socket connected: ${user.id} (${user.role})`);
+  for (const room of socket.liveRooms || []) socket.join(room);
+
+  // Test-only: lets the live checks make the server send a change message.
+  // Never available in production.
+  if (process.env.NODE_ENV !== 'production' && process.env.LIVE_TEST_HOOK === '1' && user.role === 'owner') {
+    socket.on('live:test-emit', (data) => {
+      emitChange({ kinds: data?.kinds, locationId: data?.locationId });
+    });
+  }
 
   // Delivery partner joins their own room
   if (user.role === 'delivery_partner') {
