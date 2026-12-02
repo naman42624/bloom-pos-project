@@ -6,7 +6,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactSecrets } = require('./utils/redact');
-const { socketUserFor, emitChange, setIo: setLiveIo } = require('./utils/live');
+const { socketUserFor, socketErrorMessage, emitChange, setIo: setLiveIo } = require('./utils/live');
 const { liveChanges, LIVE_ROUTE_KINDS } = require('./middleware/live-changes');
 const path = require('path');
 
@@ -107,7 +107,9 @@ app.use('/api/helper-cash', liveChanges(LIVE_ROUTE_KINDS['/api/helper-cash']));
 app.use('/api/helper-cash', helperCashRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/staff-money', staffMoneyRoutes);
+app.use('/api/rider-km', liveChanges(LIVE_ROUTE_KINDS['/api/rider-km']));
 app.use('/api/rider-km', riderKmRoutes);
+app.use('/api/bill-spares', liveChanges(LIVE_ROUTE_KINDS['/api/bill-spares']));
 app.use('/api/bill-spares', billSparesRoutes); // owner only; router applies authenticate
 app.use('/api/accounting', accountingRoutes); // owner only; router applies authenticate
 app.use('/api/pay', payRoutes); // staff pay account; router applies authenticate
@@ -172,7 +174,8 @@ io.use(async (socket, next) => {
     socket.liveRooms = rooms;
     next();
   } catch (err) {
-    next(new Error(err.message || 'Invalid token'));
+    if (!err.refusal) console.error('Socket sign-in check failed:', err.message);
+    next(new Error(socketErrorMessage(err)));
   }
 });
 setLiveIo(io);
@@ -232,7 +235,7 @@ io.on('connection', (socket) => {
 // Make io accessible to routes
 app.set('io', io);
 
-const server = httpServer.listen(PORT, () => {
+httpServer.listen(PORT, () => {
   console.log(`\n🌸 BloomCart POS API running on http://localhost:${PORT}`);
   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
   console.log(`🔌 Socket.io: enabled for live delivery tracking`);
@@ -394,21 +397,23 @@ const server = httpServer.listen(PORT, () => {
   }, 60 * 1000);
 });
 
-// Graceful shutdown
-process.on('SIGINT', () => {
+// Graceful shutdown. io.close ends every live socket and closes the HTTP
+// server too; the apps see a transport close and reconnect on their own.
+const SHUTDOWN_FORCE_MS = 5000;
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('\n🔄 Shutting down gracefully...');
-  closeDb();
-  closeAsyncDb().catch(() => {});
-  server.close(() => {
+  setTimeout(() => process.exit(1), SHUTDOWN_FORCE_MS).unref();
+  io.close(async () => {
+    try { closeDb(); } catch { /* shutting down anyway */ }
+    await closeAsyncDb().catch(() => {});
     console.log('✅ Server closed');
     process.exit(0);
   });
-});
-
-process.on('SIGTERM', () => {
-  closeDb();
-  closeAsyncDb().catch(() => {});
-  server.close(() => process.exit(0));
-});
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 module.exports = app;

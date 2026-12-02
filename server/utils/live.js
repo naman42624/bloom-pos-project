@@ -29,21 +29,32 @@ function emitChange({ kinds, locationId } = {}) {
   }
 }
 
+// A refusal the person may read. Any other error stays on the server.
+function refuse(message) {
+  const err = new Error(message);
+  err.refusal = true;
+  return err;
+}
+
+function socketErrorMessage(err) {
+  return err && err.refusal && err.message ? err.message : 'Try again';
+}
+
 // Checks the token the same way the HTTP middleware does and works out the rooms.
 async function socketUserFor(token) {
-  if (!token) throw new Error('Authentication required');
+  if (!token) throw refuse('Authentication required');
   let decoded;
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET || 'bloomcart-secret-key-2026');
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch {
-    throw new Error('Invalid token');
+    throw refuse('Invalid token');
   }
   const db = await getDb();
   const user = await db.prepare(ACTIVE_USER_SQL).get(decoded.id);
   const refusal = refuseInactive(user);
-  if (refusal) throw new Error(refusal.message);
+  if (refusal) throw refuse(refusal.message);
   const expiredMsg = refuseIfExpired(user);
-  if (expiredMsg) throw new Error(expiredMsg);
+  if (expiredMsg) throw refuse(expiredMsg);
 
   const rooms = [`user:${user.id}`];
   if (STAFF_ROLES.includes(user.role)) {
@@ -58,4 +69,4 @@ async function socketUserFor(token) {
   return { user, rooms };
 }
 
-module.exports = { setIo, emitChange, socketUserFor, STAFF_ROLES, LIVE_KINDS, EVENT };
+module.exports = { setIo, emitChange, socketUserFor, socketErrorMessage, STAFF_ROLES, LIVE_KINDS, EVENT };

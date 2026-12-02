@@ -8,6 +8,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const jwt = require('jsonwebtoken');
 const { io: connect } = require('socket.io-client');
 const h = require('./lib/verify-harness');
@@ -22,6 +23,7 @@ const JOURNAL = path.join(__dirname, '..', '.verify-live.state.json');
 const tokenFor = (id, role) => jwt.sign({ id, role }, process.env.JWT_SECRET);
 const created = { userIds: [], saleIds: [] };
 const sockets = [];
+const children = [];
 
 function saveJournal() { fs.writeFileSync(JOURNAL, JSON.stringify(created)); }
 
@@ -57,6 +59,7 @@ async function cancelSales(ids) {
 
 async function cleanup() {
   sockets.forEach((s) => s.close());
+  children.forEach((c) => { if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL'); });
   await cancelSales(created.saleIds);
   await deleteUsers(created.userIds);
   try { fs.unlinkSync(JOURNAL); } catch { /* none */ }
@@ -212,12 +215,74 @@ check('every mounted router in LIVE_ROUTE_KINDS sends on a successful write', as
     '/api/deliveries': ['delivery', 'order'],
     '/api/delivery-routes': ['delivery'],
     '/api/recurring-orders': ['order'],
+    '/api/bill-spares': ['order'],
+    '/api/rider-km': ['delivery', 'order'],
   };
   assert(JSON.stringify(LIVE_ROUTE_KINDS) === JSON.stringify(expected), `map differs: ${JSON.stringify(LIVE_ROUTE_KINDS)}`);
   const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   for (const mount of Object.keys(expected)) {
-    assert(src.includes(`app.use('${mount}', liveChanges(LIVE_ROUTE_KINDS['${mount}']));`), `${mount} is not mounted with liveChanges`);
+    const liveAt = src.indexOf(`app.use('${mount}', liveChanges(LIVE_ROUTE_KINDS['${mount}']));`);
+    assert(liveAt !== -1, `${mount} is not mounted with liveChanges`);
+    const routerAt = src.search(new RegExp(`app\\.use\\('${mount}', \\w+Routes\\)`));
+    assert(routerAt !== -1 && liveAt < routerAt, `${mount}: liveChanges must come before its router`);
   }
+});
+
+check('only a known refusal is told to the client; anything else says Try again', async () => {
+  const { socketUserFor, socketErrorMessage } = require('../utils/live');
+  let refusal = null;
+  try { await socketUserFor(inactive.token); } catch (e) { refusal = e; }
+  assert(refusal && /deactivated/.test(socketErrorMessage(refusal)), 'known refusal lost its message');
+  let bad = null;
+  try { await socketUserFor('not-a-token'); } catch (e) { bad = e; }
+  assert(bad && socketErrorMessage(bad) === 'Invalid token', `bad token says ${bad && socketErrorMessage(bad)}`);
+  assert(socketErrorMessage(new Error('connect ECONNREFUSED 10.0.0.1:5432')) === 'Try again', 'internal error text leaked');
+});
+
+// Runs its own server on port 3012, so the one under test keeps running.
+const OWN_PORT = 3012;
+const OWN_ORIGIN = `http://localhost:${OWN_PORT}`;
+async function startOwnServer() {
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, PORT: String(OWN_PORT), DISABLE_PUSH: '1', NODE_ENV: 'development' },
+    stdio: 'ignore',
+  });
+  children.push(child);
+  for (let i = 0; i < 240; i++) {
+    if (child.exitCode !== null) throw new Error(`own server exited with ${child.exitCode}`);
+    try { if ((await fetch(`${OWN_ORIGIN}/api/health`)).ok) return child; } catch { /* not up yet */ }
+    await wait(250);
+  }
+  throw new Error('own server did not start within 60 s');
+}
+
+check('SIGTERM ends the server within 5 s with a client connected, and the client reconnects after a restart', async () => {
+  const first = await startOwnServer();
+  const s = connect(OWN_ORIGIN, { transports: ['websocket'], auth: { token: counter.token }, forceNew: true });
+  sockets.push(s);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('client never connected')), 8000);
+    s.once('connect', () => { clearTimeout(timer); resolve(); });
+  });
+  let reason = null;
+  s.once('disconnect', (r) => { reason = r; });
+  const t0 = Date.now();
+  const ended = new Promise((resolve) => first.once('exit', (code, signal) => resolve({ code, signal })));
+  first.kill('SIGTERM');
+  first.kill('SIGTERM'); // a second signal must not break the shutdown
+  const out = await Promise.race([ended, wait(5000).then(() => null)]);
+  assert(out, 'server still running 5 s after SIGTERM');
+  assert(out.code === 0, `exit code ${out.code}, signal ${out.signal}`);
+  assert(Date.now() - t0 < 4500, `took ${Date.now() - t0} ms, so the forced exit ended it`);
+  await wait(300);
+  assert(reason === 'transport close', `client saw ${reason}`);
+  const back = new Promise((resolve) => s.once('connect', () => resolve(true)));
+  const second = await startOwnServer();
+  assert(await Promise.race([back, wait(15000).then(() => false)]), 'client did not reconnect');
+  s.close();
+  second.kill('SIGTERM');
+  await Promise.race([new Promise((r) => second.once('exit', r)), wait(6000)]);
 });
 
 // Starts a quiet window: forget what was heard so far.
