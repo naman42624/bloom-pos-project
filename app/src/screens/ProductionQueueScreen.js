@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, FlatList, SectionList, TouchableOpacity, Activi
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import useLiveRefresh from '../hooks/useLiveRefresh';
+import { makeLatest } from '../utils/latestRequest';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -451,12 +452,22 @@ export default function ProductionQueueScreen({ navigation, route }) {
   // The Pick / Start / Done step waiting to be sent (see queueStep below)
   const pendingRef = useRef(null);
 
-  const fetchTasks = useCallback(async () => {
+  // Tasks and orders are separate lists, so each keeps its own newest read.
+  const tasksLatestRef = useRef(null);
+  if (!tasksLatestRef.current) tasksLatestRef.current = makeLatest();
+  const ordersLatestRef = useRef(null);
+  if (!ordersLatestRef.current) ordersLatestRef.current = makeLatest();
+
+  const fetchTasks = useCallback(async (opts) => {
+    const latest = tasksLatestRef.current;
+    const reqId = latest.begin(!!(opts && opts.silent === true));
+    if (!reqId) return;
     try {
       const params = {};
       if (selectedLocation) params.location_id = selectedLocation;
       if (statusFilter) params.status = statusFilter;
       const res = await api.getProductionTasks(params);
+      if (!latest.current(reqId)) return; // a newer read is on its way
       // A step still waiting out its 5 seconds keeps showing on its card
       // (the server does not have it yet)
       const waiting = pendingRef.current;
@@ -467,12 +478,18 @@ export default function ProductionQueueScreen({ navigation, route }) {
     } catch (err) {
       console.error('Failed to fetch tasks:', err);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (latest.current(reqId)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+      if (latest.end(reqId)) fetchTasks({ silent: true });
     }
   }, [selectedLocation, statusFilter]);
 
-  const fetchOrders = useCallback(async () => {
+  const fetchOrders = useCallback(async (opts) => {
+    const latest = ordersLatestRef.current;
+    const reqId = latest.begin(!!(opts && opts.silent === true));
+    if (!reqId) return;
     try {
       const params = {};
       if (selectedLocation) params.location_id = selectedLocation;
@@ -485,6 +502,7 @@ export default function ProductionQueueScreen({ navigation, route }) {
       }
 
       const res = await api.getProductionQueue(params);
+      if (!latest.current(reqId)) return; // a newer read is on its way
       let data = res.data || [];
 
       if (orderTypeFilter) {
@@ -505,8 +523,11 @@ export default function ProductionQueueScreen({ navigation, route }) {
       }
       setOrders(data);
     } catch { } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (latest.current(reqId)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+      if (latest.end(reqId)) fetchOrders({ silent: true });
     }
   }, [selectedLocation, orderStatusFilter, orderTypeFilter, orderSearch]);
 
@@ -609,8 +630,10 @@ export default function ProductionQueueScreen({ navigation, route }) {
   };
   const taskName = (t) => t.product_name || t.item_product_name || 'item';
   const [pendingStep, setPendingStep] = useState(null);
+  const [sending, setSending] = useState(0); // steps being sent to the server right now
 
   const sendStep = useCallback(async (step) => {
+    setSending((n) => n + 1);
     try {
       await TASK_STEPS[step.kind].call(step.task.id);
     } catch (err) {
@@ -620,6 +643,7 @@ export default function ProductionQueueScreen({ navigation, route }) {
       );
     } finally {
       fetchTasks();
+      setSending((n) => n - 1);
     }
   }, [fetchTasks]);
 
@@ -655,11 +679,12 @@ export default function ProductionQueueScreen({ navigation, route }) {
     setTasks((list) => list.map((t) => (t.id === step.task.id ? { ...t, status: step.prevStatus } : t)));
   };
 
-  // fetchTasks / fetchOrders only show the loader on focus, so they are already
-  // quiet reloads. Paused while a step is waiting out its Undo window (or being
-  // sent) and while the assign popup is open.
-  useLiveRefresh(['production', 'order'], () => (viewMode === 'tasks' ? fetchTasks() : fetchOrders()), {
-    enabled: !pendingStep && !showAssign,
+  // fetchTasks / fetchOrders never show the loader themselves, so these are quiet
+  // reloads. Paused while a step waits out its Undo window (pendingStep), while a
+  // step is being sent (sending: flushStep clears pendingStep before it sends),
+  // and while the assign popup is open.
+  useLiveRefresh(['production', 'order'], () => (viewMode === 'tasks' ? fetchTasks({ silent: true }) : fetchOrders({ silent: true })), {
+    enabled: !pendingStep && sending === 0 && !showAssign,
   });
 
   // Leaving the screen saves the waiting step straight away

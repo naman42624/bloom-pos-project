@@ -15,6 +15,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import useLiveRefresh from '../hooks/useLiveRefresh';
+import { makeLatest, isServerOrNetworkError } from '../utils/latestRequest';
 import { useAuth } from '../context/AuthContext';
 import useBreakpoint from '../hooks/useBreakpoint';
 import api from '../services/api';
@@ -332,9 +333,21 @@ export default function DashboardScreen({ navigation }) {
   // plan, 2026-09-01). Both that file and the animation are gone now — the
   // Stage board's OrderCard does not pulse. Kept as a breadcrumb only.
 
+  const latestRef = useRef(null);
+  if (!latestRef.current) latestRef.current = makeLatest();
+
   const fetchDashboard = useCallback(async (opts) => {
     // Live reloads pass { silent: true }: no alert if the background read fails.
-    const silent = opts && opts.silent === true;
+    const silent = !!(opts && opts.silent === true);
+    const latest = latestRef.current;
+    const reqId = latest.begin(silent);
+    if (!reqId) return; // the user's own load is running; a quiet one follows it
+    // A read that fails falls back to empty, except that a background reload
+    // which cannot reach the server stops here and leaves the screen as it is.
+    const soft = (p, fb) => p.catch((e) => {
+      if (silent && isServerOrNetworkError(e)) throw e;
+      return fb;
+    });
     try {
       // ─── Customer: fetch nothing ─────────────────────────────
       // Deliberately first, and deliberately before any request: this screen
@@ -351,9 +364,10 @@ export default function DashboardScreen({ navigation }) {
       // ─── Delivery Partner: lightweight fetch ─────────────────
       if (isDeliveryPartner) {
         const [delivRes, unsettledRes] = await Promise.all([
-          api.getDeliveries({ status: 'active' }).catch(() => ({ data: [] })),
-          api.getUnsettledDeliveries({}).catch(() => ({ data: { deliveries: [], total_unsettled: 0 } })),
+          soft(api.getDeliveries({ status: 'active' }), { data: [] }),
+          soft(api.getUnsettledDeliveries({}), { data: { deliveries: [], total_unsettled: 0 } }),
         ]);
+        if (!latest.current(reqId)) return;
         setMyDeliveries(delivRes?.data?.deliveries || []);
         const unsettledData = unsettledRes?.data || {};
         setReportKPIs({ unsettledTotal: Number(unsettledData.total_unsettled || 0), unsettledCount: (unsettledData.deliveries || []).length });
@@ -364,20 +378,23 @@ export default function DashboardScreen({ navigation }) {
 
       // ─── Employee: task-focused fetch ────────────────────────
       if (isEmployee) {
-        const [myTasksRes, allTasksRes] = await Promise.all([
-          api.getMyTasks().catch(() => ({ data: [] })),
-          api.getProductionTasks({}).catch(() => ({ data: [] })),
+        const [myTasksRes, allTasksRes, registerRes] = await Promise.all([
+          soft(api.getMyTasks(), { data: [] }),
+          soft(api.getProductionTasks({}), { data: [] }),
+          // Plain `employee` (unlike florist_staff) has the POS tab and takes
+          // cash payments, so it has the exact same register-reachability
+          // need counter_staff does — reusing counterStats' register fields
+          // rather than adding a parallel state (2026-09-01 follow-up to the
+          // counter_staff fix). florist_staff never touches payments, so it
+          // skips this fetch entirely.
+          role === 'employee' && activeLocation?.id
+            ? soft(api.getRegisterStatus(activeLocation.id), {})
+            : Promise.resolve(null),
         ]);
+        if (!latest.current(reqId)) return;
         setMyTasks(myTasksRes?.data || []);
         setTaskRows(allTasksRes?.data || []);
-        // Plain `employee` (unlike florist_staff) has the POS tab and takes
-        // cash payments, so it has the exact same register-reachability
-        // need counter_staff does — reusing counterStats' register fields
-        // rather than adding a parallel state (2026-09-01 follow-up to the
-        // counter_staff fix). florist_staff never touches payments, so it
-        // skips this fetch entirely.
-        if (role === 'employee' && activeLocation?.id) {
-          const registerRes = await api.getRegisterStatus(activeLocation.id).catch(() => ({}));
+        if (registerRes) {
           setCounterStats((prev) => ({
             ...prev,
             // isOpen is false (not missing) when nobody has opened the register today;
@@ -398,32 +415,32 @@ export default function DashboardScreen({ navigation }) {
       // no revenue totals or cash amounts, per role scope) ──────
       if (isCounterStaff) {
         const [summaryRes, registerRes, pendingRes, confirmedRes, preparingRes, readyRes, tasksRes, doneTodayRes, staffTodayRes] = await Promise.all([
-          api.getTodaySummary(activeLocation?.id).catch(() => ({ data: { total_sales: 0 } })),
-          activeLocation?.id ? api.getRegisterStatus(activeLocation.id).catch(() => ({ data: null })) : Promise.resolve({ data: null }),
+          soft(api.getTodaySummary(activeLocation?.id), { data: { total_sales: 0 } }),
+          activeLocation?.id ? soft(api.getRegisterStatus(activeLocation.id), { data: null }) : Promise.resolve({ data: null }),
           // Fetched wider than the 5 we display so the today/future split
           // below has real data to count against, not just the first 5
           // pending orders regardless of date (2026-08-31 fix).
-          api.getSales({ status: 'pending', location_id: activeLocation?.id, limit: 30 }).catch(() => ({ data: { sales: [] } })),
+          soft(api.getSales({ status: 'pending', location_id: activeLocation?.id, limit: 30 }), { data: { sales: [] } }),
           // 'confirmed' is pending-equivalent everywhere (the kanban buckets
           // it into the same lane as pending, and computeOrderStage() now
           // returns the same 'new' stage for it) — it's what a reattempted
           // delivery is set to. Without its own call it never reached this
           // dashboard at all (2026-09-01 final-review fix, alongside 'ready').
-          api.getSales({ status: 'confirmed', location_id: activeLocation?.id, limit: 30 }).catch(() => ({ data: { sales: [] } })),
+          soft(api.getSales({ status: 'confirmed', location_id: activeLocation?.id, limit: 30 }), { data: { sales: [] } }),
           // GET /sales only takes one status value per call, so 'preparing'
           // needs its own request. Without this, an order advanced out of
           // 'pending' vanished from the dashboard entirely — no way to see
           // it again to mark it Ready once prep finished (2026-09-01 fix,
           // alongside adding the "Mark Ready"/"Start Preparing" quick
           // actions these two statuses need).
-          api.getSales({ status: 'preparing', location_id: activeLocation?.id, limit: 30 }).catch(() => ({ data: { sales: [] } })),
+          soft(api.getSales({ status: 'preparing', location_id: activeLocation?.id, limit: 30 }), { data: { sales: [] } }),
           // Same one-status-per-call reason as 'preparing' above: without its
           // own request, an order marked Ready vanished from this dashboard,
           // leaving the Ready / Out-for-Delivery kanban lanes permanently
           // empty for counter staff — so "Confirm Pickup"/"Mark Delivered"
           // could never appear here even though counter staff are exactly
           // who hands a ready order over (2026-09-01 final-review fix).
-          api.getSales({ status: 'ready', location_id: activeLocation?.id, limit: 30 }).catch(() => ({ data: { sales: [] } })),
+          soft(api.getSales({ status: 'ready', location_id: activeLocation?.id, limit: 30 }), { data: { sales: [] } }),
           // Production tasks, needed so OrderKanbanBoard's per-card task
           // pills/pipeline counts (Task 11, order-lifecycle plan — rebuilding
           // this dashboard onto the kanban board) reflect real prep state
@@ -432,21 +449,21 @@ export default function DashboardScreen({ navigation }) {
           // counter_staff and auto-scopes to their assigned location(s)
           // server-side, and carries no cost/margin fields (verified against
           // attachMaterialsToTasks in server/routes/production.js).
-          api.getProductionTasks({}).catch(() => ({ data: [] })),
+          soft(api.getProductionTasks({}), { data: [] }),
           // "Done today" chip: this dashboard's four fetches above only ever
           // request pending/confirmed/preparing/ready, so a completed order
           // never enters counterPendingOrders and the chip's count was always
           // 0 by construction, not merely 0 today — no live data state could
           // ever have populated it. One row is enough; GET /sales computes an
           // accurate `total` regardless of `limit`.
-          api.getSales({ status: 'completed', location_id: activeLocation?.id, filter_date: getShopTodayStr(DEFAULT_TZ), limit: 1 })
-            .catch(() => ({ data: { total: 0 } })),
+          soft(api.getSales({ status: 'completed', location_id: activeLocation?.id, filter_date: getShopTodayStr(DEFAULT_TZ), limit: 1 }), { data: { total: 0 } }),
           // "N staff not clocked in" dashboard banner (counter_staff just
           // gained backend access to this endpoint in c268b6f — no prior
           // fetch here to reuse). Same defensive catch shape as every other
           // call in this array.
-          api.getStaffToday({ location_id: activeLocation?.id }).catch(() => ({ data: { absent: [] } })),
+          soft(api.getStaffToday({ location_id: activeLocation?.id }), { data: { absent: [] } }),
         ]);
+        if (!latest.current(reqId)) return;
         setCounterStats({
           salesCount: Number(summaryRes?.data?.total_sales || 0),
           // isOpen is false (not missing) when nobody has opened the register today;
@@ -478,9 +495,12 @@ export default function DashboardScreen({ navigation }) {
 
       // ─── Owner / Manager: full fetch ─────────────────────────
       if (isOwner) {
-        api.getBillSpareSummary().then((r) => setOpenSpares(Number(r?.data?.open_older) || 0)).catch(() => {});
+        api.getBillSpareSummary().then((r) => {
+          if (latest.current(reqId)) setOpenSpares(Number(r?.data?.open_older) || 0);
+        }).catch(() => {});
       }
       const locationRes = await api.getLocations();
+      if (!latest.current(reqId)) return;
       const locationList = locationRes?.data?.locations || locationRes?.data || [];
       setLocations(Array.isArray(locationList) ? locationList : []);
 
@@ -523,9 +543,9 @@ export default function DashboardScreen({ navigation }) {
 
       if (isOwnerOrManager) {
         reqs.push(api.getStaffToday(filters));
-        reqs.push(api.getReportsDashboard(filters).catch(() => ({ data: null })));
+        reqs.push(soft(api.getReportsDashboard(filters), { data: null }));
       } else if (isStaff) {
-        reqs.push(api.getMyTasks().catch(() => ({ data: [] })));
+        reqs.push(soft(api.getMyTasks(), { data: [] }));
       }
       // "Done today" chip: literal today regardless of dateScope (the chip
       // says "today", not "the scoped day"), and independent of the now
@@ -535,11 +555,39 @@ export default function DashboardScreen({ navigation }) {
       // computes an accurate `total` regardless of `limit`.
       const doneTodayIdx = reqs.length;
       reqs.push(
-        api.getSales({ ...boardFilters, status: 'completed', filter_date: getShopTodayStr(DEFAULT_TZ), limit: 1 })
-          .catch(() => ({ data: { total: 0 } }))
+        soft(api.getSales({ ...boardFilters, status: 'completed', filter_date: getShopTodayStr(DEFAULT_TZ), limit: 1 }), { data: { total: 0 } })
       );
 
-      const results = await Promise.all(reqs);
+      // Registers are read together with the rest, so nothing is drawn until
+      // every read of this reload has answered.
+      const [results, registerCalls] = await Promise.all([
+        Promise.all(reqs),
+        Promise.all((Array.isArray(locationList) ? locationList : []).map(async (loc) => {
+          const reg = await soft(api.getRegisterStatus(loc.id), null);
+          if (!reg) {
+            return {
+              locationId: loc.id,
+              locationName: loc.name,
+              isOpen: false,
+              register: null,
+            };
+          }
+          return {
+            locationId: loc.id,
+            locationName: loc.name,
+            isOpen: reg.isOpen === true,
+            register: reg.data || null,
+            // getRegisterStatus() has returned these two fields all along
+            // (the counter_staff/employee branches above already read them
+            // off the same call) — this owner-facing map just never
+            // extracted them, so RegisterCard had nothing to show even
+            // after being given a COD row to render. Restored 2026-09-04.
+            pendingCodTotal: Number(reg.pendingCodTotal || 0),
+            pendingCodDeliveries: Number(reg.pendingCodDeliveries || 0),
+          };
+        })),
+      ]);
+      if (!latest.current(reqId)) return;
       const salesRes = results[0];
       const tasksRes = results[1];
       const doneTodayRes = results[doneTodayIdx];
@@ -620,43 +668,15 @@ export default function DashboardScreen({ navigation }) {
         ]);
       }
 
-      if (locationList.length > 0) {
-        const registerCalls = await Promise.all(
-          locationList.map(async (loc) => {
-            try {
-              const reg = await api.getRegisterStatus(loc.id);
-              return {
-                locationId: loc.id,
-                locationName: loc.name,
-                isOpen: reg?.isOpen === true,
-                register: reg?.data || null,
-                // getRegisterStatus() has returned these two fields all along
-                // (the counter_staff/employee branches above already read them
-                // off the same call) — this owner-facing map just never
-                // extracted them, so RegisterCard had nothing to show even
-                // after being given a COD row to render. Restored 2026-09-04.
-                pendingCodTotal: Number(reg?.pendingCodTotal || 0),
-                pendingCodDeliveries: Number(reg?.pendingCodDeliveries || 0),
-              };
-            } catch {
-              return {
-                locationId: loc.id,
-                locationName: loc.name,
-                isOpen: false,
-                register: null,
-              };
-            }
-          })
-        );
-        setRegisters(registerCalls);
-      } else {
-        setRegisters([]);
-      }
+      setRegisters(registerCalls);
     } catch (err) {
-      if (!silent) showAlert('Dashboard', err?.message || 'Failed to load dashboard data.');
+      if (!silent && latest.current(reqId)) showAlert('Dashboard', err?.message || 'Failed to load dashboard data.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (latest.current(reqId)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+      if (latest.end(reqId)) fetchDashboard({ silent: true });
     }
   }, [activeLocation?.id, isOwner, isOwnerOrManager, isStaff, isEmployee, isCounterStaff, isDeliveryPartner, isCustomer, locationScope, dateScope, role, user?.id, user?.name]);
 

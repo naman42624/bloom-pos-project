@@ -1,8 +1,9 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, Modal, TextInput, ActivityIndicator, RefreshControl, Platform, Linking } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { useFocusEffect } from '@react-navigation/native';
 import useLiveRefresh from '../hooks/useLiveRefresh';
+import { makeLatest } from '../utils/latestRequest';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import Button from '../components/Button';
@@ -34,15 +35,26 @@ export default function OrderRequestsScreen({ navigation }) {
   const [declineReason, setDeclineReason] = useState('');
   const [declining, setDeclining] = useState(false);
 
+  const latestRef = useRef(null);
+  if (!latestRef.current) latestRef.current = makeLatest();
+
   const fetchRequests = useCallback(async (currentStatus, opts) => {
+    const silent = !!(opts && opts.silent === true); // live reload: no alert
+    const latest = latestRef.current;
+    const reqId = latest.begin(silent);
+    if (!reqId) return;
     try {
       const res = await api.getOrderRequests({ status: currentStatus });
+      if (!latest.current(reqId)) return; // a newer read is on its way
       setRequests(res.data.requests || []);
     } catch (err) {
-      if (!(opts && opts.silent === true)) appAlert('Error', err.message || 'Could not load order requests');
+      if (!silent && latest.current(reqId)) appAlert('Error', err.message || 'Could not load order requests');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (latest.current(reqId)) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+      if (latest.end(reqId)) fetchRequests(currentStatus, { silent: true });
     }
   }, []);
 

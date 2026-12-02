@@ -3,6 +3,7 @@ import { View, Text, SectionList, TouchableOpacity, StyleSheet, Platform, Activi
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import useLiveRefresh from '../hooks/useLiveRefresh';
+import { makeLatest } from '../utils/latestRequest';
 import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -70,18 +71,26 @@ export default function PickupOrdersScreen({ navigation }) {
 
   useFocusEffect(useCallback(() => { fetchLocations(); }, [fetchLocations]));
 
+  const latestRef = useRef(null);
+  if (!latestRef.current) latestRef.current = makeLatest();
+
   const fetchOrders = useCallback(async (opts) => {
-    const silent = opts && opts.silent === true; // live reload: no spinner
+    const silent = !!(opts && opts.silent === true); // live reload: no spinner
+    const latest = latestRef.current;
+    const reqId = latest.begin(silent);
+    if (!reqId) return;
     try {
       if (!silent) setLoading(true);
       const params = { order_type: 'pickup', pickup_status: tab, limit: 200 };
       if (selectedLocation) params.location_id = selectedLocation;
       const res = await api.getSales(params);
+      if (!latest.current(reqId)) return; // a newer read is on its way
       setOrders(res.data?.sales || []);
     } catch (err) {
       console.error('Fetch pickup orders error:', err);
     } finally {
-      setLoading(false);
+      if (latest.current(reqId)) setLoading(false);
+      if (latest.end(reqId)) fetchOrders({ silent: true });
     }
   }, [tab, selectedLocation]);
 
