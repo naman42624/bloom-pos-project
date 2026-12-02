@@ -199,6 +199,61 @@ test('a tab with no screen, or a tab this person lacks', () => {
   assert.strictEqual(t.openPlan(undefined, SALE), null);
 });
 
+// ─── The notification list ─────────────────────────────────
+const nl = loadModule(path.join(__dirname, '../src/utils/notificationList.js'));
+const lrow = (id, o = {}) => ({ id, title: `t${id}`, priority: 'normal', is_read: 0, alert_key: null, ...o });
+const lurg = (id, o = {}) => lrow(id, { priority: 'urgent', alert_key: `new_order:${id}`, ...o });
+test('list: unread urgent go under Needs attention, the rest under Everything else', () => {
+  const items = nl.buildItems([lurg(1), lrow(2), lurg(3, { is_read: 1 }), lrow(4, { is_read: 1 })], true);
+  assert.deepStrictEqual(items.map((i) => i.key), ['h:needs', 'r:1', 'h:rest', 'r:2', 'r:3', 'r:4']);
+  assert.strictEqual(items[0].title, 'Needs attention');
+  assert.strictEqual(items[2].title, 'Everything else');
+});
+test('list: nothing urgent says so plainly and keeps the rest', () => {
+  const items = nl.buildItems([lrow(2)], true);
+  assert.deepStrictEqual(items.map((i) => i.key), ['h:needs', 'n:none', 'h:rest', 'r:2']);
+  assert.ok(/nothing needs/i.test(items[1].text));
+});
+test('list: people with no urgent alerts get one plain list, no headings', () => {
+  const items = nl.buildItems([lrow(1), lrow(2)], false);
+  assert.deepStrictEqual(items.map((i) => i.key), ['r:1', 'r:2']);
+  assert.deepStrictEqual(nl.buildItems([], true), []);
+});
+test('list: a live clear marks every urgent row with that key, others untouched', () => {
+  const rows = [lurg(1), lurg(2, { alert_key: 'new_order:1' }), lrow(3, { alert_key: 'new_order:1' })];
+  const next = nl.markKeyRead(rows, 'new_order:1');
+  assert.deepStrictEqual(next.map((r) => r.is_read), [1, 1, 0]);
+  assert.strictEqual(nl.markKeyRead(next, 'new_order:1'), next);
+  assert.strictEqual(nl.markKeyRead(rows, 'nope'), rows);
+});
+test('list: routine read leaves urgent rows alone', () => {
+  const next = nl.markRoutineRead([lurg(1), lrow(2), lrow(3, { is_read: 1 })]);
+  assert.deepStrictEqual(next.map((r) => r.is_read), [0, 1, 1]);
+  const same = [lurg(1)];
+  assert.strictEqual(nl.markRoutineRead(same), same);
+});
+test('list: one row marked by id', () => {
+  const rows = [lrow(1), lrow(2)];
+  assert.deepStrictEqual(nl.markIdRead(rows, 2).map((r) => r.is_read), [0, 1]);
+  assert.strictEqual(nl.markIdRead(rows, 9), rows);
+});
+test('list: an older page is added without repeats', () => {
+  const next = nl.addPage([lrow(1), lrow(2)], [lrow(2), lrow(3)]);
+  assert.deepStrictEqual(next.map((r) => r.id), [1, 2, 3]);
+});
+test('list: a quiet reload asks for everything already loaded, at least one page', () => {
+  assert.strictEqual(nl.reloadLimit(0), nl.PAGE_SIZE);
+  assert.strictEqual(nl.reloadLimit(90), 90);
+  assert.strictEqual(nl.reloadLimit(5), nl.PAGE_SIZE);
+});
+test('list: more to load only when a full page came back', () => {
+  assert.strictEqual(nl.hasMore(30, 30), true);
+  assert.strictEqual(nl.hasMore(29, 30), false);
+});
+test('list: unread routine count', () => {
+  assert.strictEqual(nl.routineUnread([lurg(1), lrow(2), lrow(3, { is_read: 1 })]), 1);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try { fn(); console.log(`PASS  ${name}`); } catch (e) { failed += 1; console.log(`FAIL  ${name}: ${e.message}`); }
