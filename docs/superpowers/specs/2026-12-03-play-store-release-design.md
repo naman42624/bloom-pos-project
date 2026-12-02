@@ -1,0 +1,70 @@
+# Play Store release (Android, staff only) — design
+
+Status: awaiting the user's approval.
+
+## Why
+The shop uses the web app on an Android device. The user wants a compliant, stable Android app on Google Play, for their own staff only. Phone push and (later) UPI reading need an installed app. Account: personal, created in 2026.
+
+## Goals
+- An Android build that meets Google Play rules, uploaded by the user to **internal testing** (up to 100 staff, no 12-tester rule).
+- Auto clock-in is kept (user: "disable it only if necessary").
+- Everything the user must submit is drafted: privacy policy, data safety answers, declarations, store text, reviewer login plan, checklists.
+- Each daily flow passes on a real phone before staff rely on the app. The web app stays as backup.
+
+Non-goals: iPhone release, customers on Play, other shops, UPI reading (its own design), public production release now. Closed test (12 testers, 14 days) is written up but not started.
+Anti-goals: a reviewer seeing real shop data; staff facing an "all the time" location request; breaking the web app.
+
+## Approaches
+1. **Location only while in use (chosen).** Auto clock-in runs while the app is open, as on the web today. Riders are tracked by a visible foreground service that they start. No ACCESS_BACKGROUND_LOCATION.
+2. Background location for attendance. Needs Google's form, video and review; may be refused. Today's native code could not work with the app closed anyway: the background task has no login token.
+3. APK outside Play. Manual updates; Android may block notification access.
+
+Why 1: the user wants auto clock-in kept, and it stays exactly as it is on the web. Background clock-in can be added later if staff miss it.
+
+## Parts
+### A. App setup (app.json, eas.json, plugins)
+- Permissions: drop ACCESS_BACKGROUND_LOCATION and duplicates. Keep coarse/fine location, FOREGROUND_SERVICE, FOREGROUND_SERVICE_LOCATION, camera, microphone, notifications. Block what no feature uses (check the merged manifest). expo-location: background off, foreground service on. iOS background mode and "always" texts removed to match.
+- No unencrypted traffic in production; the cleartext plugin applies to development builds only.
+- `android.googleServicesFile`, only when the file exists. The file is never committed.
+- Adaptive icon: foreground image added, inside the safe area.
+- Production build = AAB; a `preview` APK for phone testing. versionCode is kept by EAS (`appVersionSource: remote`). Target API 36 asserted.
+- `android.allowBackup` off, so a login is not copied to another device.
+- **User confirms before first upload:** name ("Flower point POS") and id `com.bloomcart.pos` (permanent).
+
+### B. Login storage
+- The token moves to expo-secure-store on Android/iOS; the web keeps its storage. An older stored token is moved once, then deleted. If secure storage fails, sign in again; never fall back to plain storage.
+
+### C. Location
+- Auto clock-in, native: one shared rule with the web (inside a shop's radius while the app is open). First a plain-language notice with Continue and Not now, then the system prompt. Not now is remembered; Attendance can turn it on later. Roles as today: not owner, counter staff, customer or helper.
+- Rider tracking: "Start deliveries" / "Stop" on the rider's deliveries screen, the same notice first. Runs as a foreground service with a visible notification, ends on Stop, sign-out, staff switch, or when no delivery is picked up or in transit. The background task loads the stored token itself and stops on a 401.
+- Refused permission: the app works; manual clock-in stays.
+
+### D. Other native checks
+- Printing, label windows (`window.open` use on native), scanner, photo, voice note, share, maps key, Android back button, keyboard over inputs, edge-to-edge insets, deep links. Each is listed with a pass/fail result; what fails is fixed.
+- A screen-level error boundary: "Something went wrong. Tap to try again." No crash service is added (nothing new is sent to third parties).
+
+### E. Review login and privacy
+- Reviewers use a **separate demo server and database** holding made-up data; never production. A demo build setting is not needed if Google accepts a demo video, so the demo server is set up only when Google asks for login (closed test or later).
+- Public privacy page `/privacy` in the web app: what is collected (name, phone, photo, location while in use, voice notes, customer details, device token), why, who receives it (Expo, Google/Apple push), how long, contact. Same page: how to ask for an account to be deleted. No self sign-up exists in the app, so in-app deletion is expected not to apply; the answer goes in the declaration.
+- Contact email and shop's legal name come from the user.
+
+### F. Documents, in `docs/play-store/`
+store listing, data safety answers, declarations (foreground service with video script, permissions), tester guide, release steps, closed-test plan, phone test checklist.
+
+## Who does what
+User: Play Console, Firebase project and file, Expo login, EAS build and submit, keystore and keys, accepting terms, screenshots on a real phone, filming the video. No password or key is given to Claude.
+Claude: code, tests, drafts, and reading build logs.
+
+## Constraints
+Additive server changes only. Web behaviour unchanged except `/privacy`. `/privacy` needs the same Nginx fallback as `/track/`. Server before app. Existing rules on test logins, Test Loc and registers apply.
+
+## Order of work (one PR each)
+1. A, B, error boundary. 2. C. 3. E, F. 4. Build, phone test, fixes.
+
+## Open facts
+- Google's pages do not say how long internal testing may run, or whether declarations are checked there.
+- The end of Google's API-level extension passed on 1 Nov 2026; API 36 is required.
+- Nothing has been built natively yet; phone testing may find more.
+
+## Left to the builder
+File layout, test shape, notice wording within staff-ux-checklist.
