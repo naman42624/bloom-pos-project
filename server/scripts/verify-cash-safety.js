@@ -200,7 +200,7 @@ check('a sale and a close at the same moment: the sale is either counted or refu
 check('B16: cash taken at pickup adds to expected cash and keeps the expenses', async () => {
   const owner = await loginOwner();
   await openRegister(owner.token, LOC, 1000);
-  const ex = await api('POST', '/expenses', owner.token, { location_id: LOC, category: 'supplies', amount: 100, payment_method: 'cash', expense_date: new Date().toISOString().slice(0, 10), description: 'cash safety' });
+  const ex = await api('POST', '/expenses', owner.token, { location_id: LOC, category: 'supplies', amount: 100, payment_method: 'cash', expense_date: require('../utils/time').todayStr(), description: 'cash safety' });
   assert(ex.status === 201, `expense ${ex.status} ${JSON.stringify(ex.body)}`);
   createdExpenseIds.push(ex.body.data.id);
   const s1 = await sale(owner.token, { amount: 250, paid: false, orderType: 'pickup' });
