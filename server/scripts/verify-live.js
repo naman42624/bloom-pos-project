@@ -329,6 +329,73 @@ check('a GET sends nothing', async () => {
   assert(heard.counterGot.length === m.c && heard.ownerGot.length === m.o, 'a GET sent a message');
 });
 
+// Waits for a socket to be closed by the server; resolves with the reason or null.
+function closedWithin(s, ms) {
+  if (s.disconnected) return Promise.resolve('already');
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    s.once('disconnect', (reason) => { clearTimeout(timer); resolve(reason); });
+  });
+}
+
+// Asks the server (test hook, owner only) to run recheckSockets now.
+function askRecheck(ownerSocket, userId) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 4000);
+    ownerSocket.emit('live:test-recheck', { userId }, (n) => { clearTimeout(timer); resolve(n); });
+  });
+}
+
+check('deactivating a person through the route closes their open socket within 2 s', async () => {
+  const u = await makeUser('deactivate me', 'counter_staff');
+  const s = await open(u.token);
+  const closed = closedWithin(s, 2000);
+  const res = await api('PUT', `/users/${u.id}`, owner.token, { is_active: 0 });
+  assert(res.status === 200, `put got ${res.status}: ${JSON.stringify(res.body)}`);
+  assert(await closed, 'socket still open 2 s after deactivation');
+});
+
+check('a helper whose access date passes is closed by recheckSockets()', async () => {
+  const nextWeek = new Date(Date.now() + 7 * 86400 * 1000).toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 36 * 3600 * 1000).toISOString().slice(0, 10);
+  const u = await makeUser('helper expiring', 'helper', { accessUntil: nextWeek });
+  const s = await open(u.token);
+  const db = await getDb();
+  await db.prepare('UPDATE users SET access_until = ? WHERE id = ?').run(yesterday, u.id);
+  const closed = closedWithin(s, 3000);
+  const n = await askRecheck(heard.owner, undefined);
+  assert(n >= 1, `recheckSockets returned ${n}`);
+  assert(await closed, 'helper socket still open after the recheck');
+});
+
+check('a user removed from location 4 stops receiving live:change for it', async () => {
+  const u = await makeUser('unlinked', 'counter_staff');
+  const s = await open(u.token);
+  const got = listen(s);
+  heard.owner.emit('live:test-emit', { kinds: ['order'], locationId: TEST_LOCATION_ID });
+  await wait(600);
+  assert(got.length === 1, `before unassign got ${got.length}`);
+  const res = await api('POST', `/locations/${TEST_LOCATION_ID}/unassign`, owner.token, { user_ids: [u.id] });
+  assert(res.status === 200, `unassign got ${res.status}: ${JSON.stringify(res.body)}`);
+  await wait(800);
+  heard.owner.emit('live:test-emit', { kinds: ['order'], locationId: TEST_LOCATION_ID });
+  await wait(600);
+  assert(got.length === 1, `after unassign got ${got.length}`);
+  assert(s.connected, 'a still-active person should stay connected');
+});
+
+check('a role change to customer takes the socket out of the staff rooms', async () => {
+  const u = await makeUser('demoted', 'counter_staff');
+  const s = await open(u.token);
+  const got = listen(s);
+  const res = await api('PUT', `/users/${u.id}/change-role`, owner.token, { role: 'customer' });
+  assert(res.status === 200, `change-role got ${res.status}: ${JSON.stringify(res.body)}`);
+  await wait(800);
+  heard.owner.emit('live:test-emit', { kinds: ['production'] });
+  await wait(600);
+  assert(got.length === 0, `customer socket heard ${got.length}`);
+});
+
 check('the helper and customer sockets received nothing during the run', async () => {
   assert(heard.helperGot.length === 0, `helper heard ${heard.helperGot.length}`);
   assert(heard.customerGot.length === 0, `customer heard ${heard.customerGot.length}`);
