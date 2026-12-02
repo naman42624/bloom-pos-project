@@ -8,6 +8,7 @@ const { getDb: getAsyncDb, withTransaction } = require('../config/database-async
 const { authenticate, authorize } = require('../middleware/auth');
 const { hashPin } = require('../utils/pin');
 const { publicUser } = require('../utils/public-user');
+const { recheckSockets } = require('../utils/live');
 const QRCode = require('qrcode');
 const { createJoinToken, joinUrl } = require('../utils/join-token');
 const { publicUrlMissingInProduction } = require('../utils/public-url');
@@ -436,6 +437,10 @@ router.put(
         throw err;
       }
 
+      // The write is committed: close or re-room this person's open sockets.
+      // Never delays or fails the answer.
+      recheckSockets(parseInt(req.params.id)).catch(() => {});
+
       const user = db
         .prepare(`SELECT ${USER_SELECT_FIELDS} FROM users WHERE id = ?`)
         .get(req.params.id);
@@ -665,6 +670,8 @@ router.put(
         });
       }
 
+      recheckSockets(targetId).catch(() => {});
+
       const updatedUser = db.prepare(`SELECT ${USER_SELECT_FIELDS} FROM users WHERE id = ?`).get(targetId);
 
       res.json({
@@ -725,6 +732,8 @@ router.delete('/:id', authorize('owner'), (req, res, next) => {
     // Soft delete (preserve FK integrity)
     db.prepare("UPDATE users SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(userId);
     db.prepare('DELETE FROM user_locations WHERE user_id = ?').run(userId);
+
+    recheckSockets(userId).catch(() => {});
 
     res.json({ success: true, message: 'User deactivated' });
   } catch (error) { next(error); }
