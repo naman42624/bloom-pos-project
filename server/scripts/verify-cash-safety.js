@@ -4,6 +4,7 @@
  * Run against a server started from this checkout, with VERIFY_OWNER_PHONE /
  * VERIFY_OWNER_PASSWORD set. Throwaway data at Test Loc only.
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { getDb: getSyncDb } = require('../config/database');
 const { withMoneyTx } = require('../config/database-async');

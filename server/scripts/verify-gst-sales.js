@@ -7,6 +7,7 @@
  * Run against a server started from this checkout, with VERIFY_OWNER_PHONE /
  * VERIFY_OWNER_PASSWORD set.
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { computeBill } = require('../utils/gst');
 const { check, assert, getDb, api, loginOwner, openRegister, TEST_LOCATION_ID } = h;

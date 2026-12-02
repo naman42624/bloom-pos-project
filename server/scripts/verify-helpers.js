@@ -4,6 +4,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node scripts/verify-helpers.js
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { isAccessExpired } = require('../utils/helper-access');
 const { redactSecrets } = require('../utils/redact');

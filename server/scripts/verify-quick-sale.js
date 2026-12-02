@@ -5,6 +5,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node scripts/verify-quick-sale.js
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 

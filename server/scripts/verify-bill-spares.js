@@ -13,6 +13,7 @@
  * spares, spare days, sales, registers and shops it made and restores every
  * bill counter row and setting it changed, even after a failed check.
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { withMoneyTx } = require('../config/database-async');
 const inv = require('../utils/invoice-number');

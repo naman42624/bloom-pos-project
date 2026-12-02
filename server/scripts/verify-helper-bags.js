@@ -9,6 +9,7 @@
  * register someone else opened is already open at Test Loc, the register
  * checks refuse to run rather than close it.
  */
+require('./lib/alert-cleanup');
 const crypto = require('crypto');
 const h = require('./lib/verify-harness');
 const { hashPin } = require('../utils/pin');

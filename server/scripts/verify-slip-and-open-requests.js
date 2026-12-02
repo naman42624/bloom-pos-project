@@ -6,6 +6,7 @@
  *
  * Usage: TRACKING_LINK_SECRET=... VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node scripts/verify-slip-and-open-requests.js
  */
+require('./lib/alert-cleanup');
 require('dotenv').config();
 const { getDb } = require('../config/database-async');
 const { generateSlipToken, verifySlipToken } = require('../utils/slip-token');

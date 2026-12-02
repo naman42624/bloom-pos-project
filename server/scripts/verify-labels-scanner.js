@@ -3,6 +3,7 @@
  * Live verification of product label codes, options and the labels endpoint.
  * Local dev only.
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { ALPHABET, ensureLabelCode, generateLabelCode, labelUrl } = require('../utils/label-code');
 const { publicUrlMissingInProduction, publicUrlHost, DEV_FALLBACK, normalizeBaseUrl } = require('../utils/public-url');

@@ -6,6 +6,7 @@
  * Throwaway users are listed in .verify-live.state.json so a crashed run
  * is cleaned up on the next start.
  */
+require('./lib/alert-cleanup');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
