@@ -399,6 +399,9 @@ httpServer.listen(PORT, () => {
 // never be what keeps the process (or a shutdown) waiting.
 setInterval(() => { recheckSockets().catch((err) => console.error('Live re-check failed:', err.message)); }, 60 * 1000).unref();
 
+// Every minute, alert the shop about deliveries that just became late
+require('./utils/late-deliveries').scheduleLateSweep();
+
 // Graceful shutdown. io.close ends every live socket and closes the HTTP
 // server too; the apps see a transport close and reconnect on their own.
 const SHUTDOWN_FORCE_MS = 5000;

@@ -33,7 +33,7 @@ const { io: connect } = require('socket.io-client');
 const { check, checks, assert, getDb, assertLocalTarget, TEST_LOCATION_ID } = require('./lib/verify-harness');
 
 const JOURNAL = path.join(__dirname, '..', '.verify-alerts.state.json');
-const created = { userIds: [], keys: [] };
+const created = { userIds: [], keys: [], saleIds: [], requestIds: [], productIds: [], recurringIds: [] };
 const sockets = [];
 let server; let io; let base;
 
@@ -53,10 +53,32 @@ function freshId(event) {
 
 async function wipe(st) {
   const db = await getDb();
+  for (const id of st.saleIds || []) {
+    const ds = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').all(id);
+    for (const d of ds) {
+      await db.prepare("DELETE FROM notifications WHERE alert_key IN (?, ?) OR alert_key LIKE ?").run(`late:${d.id}`, `failed:${d.id}`, `assigned:${d.id}:%`);
+    }
+    await db.prepare('DELETE FROM notifications WHERE alert_key = ?').run(`new_order:${id}`);
+    await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'sale' AND entity_id = ?").run(id);
+    for (const t of ['production_logs', 'production_tasks', 'payments', 'pre_orders', 'pickup_load_checks', 'sale_items', 'deliveries']) {
+      await db.prepare(`DELETE FROM ${t} WHERE sale_id = ?`).run(id);
+    }
+    await db.prepare('UPDATE order_requests SET created_sale_id = NULL WHERE created_sale_id = ?').run(id);
+    await db.prepare('DELETE FROM sales WHERE id = ?').run(id);
+  }
+  for (const id of st.requestIds || []) {
+    await db.prepare('DELETE FROM notifications WHERE alert_key = ?').run(`order_request:${id}`);
+    await db.prepare('DELETE FROM order_requests WHERE id = ?').run(id);
+  }
+  for (const id of st.recurringIds || []) await db.prepare('DELETE FROM recurring_orders WHERE id = ?').run(id);
+  for (const id of st.productIds || []) {
+    await db.prepare('DELETE FROM product_stock WHERE product_id = ?').run(id);
+    await db.prepare('DELETE FROM products WHERE id = ?').run(id);
+  }
   for (const k of st.keys || []) await db.prepare('DELETE FROM notifications WHERE alert_key = ?').run(k);
   for (const id of st.userIds || []) {
-    for (const t of ['notifications', 'push_tokens', 'user_locations']) {
-      await db.prepare(`DELETE FROM ${t} WHERE user_id = ?`).run(id);
+    for (const t of ['notifications', 'push_tokens', 'user_locations', 'customer_addresses']) {
+      await db.prepare(`DELETE FROM ${t} WHERE ${t === 'customer_addresses' ? 'customer_id' : 'user_id'} = ?`).run(id);
     }
     await db.prepare('DELETE FROM users WHERE id = ?').run(id);
   }
@@ -125,6 +147,9 @@ async function setup() {
   const app = express();
   app.use(express.json());
   app.use('/api/notifications', notes);
+  for (const [at, file] of [['/api/sales', 'sales'], ['/api/deliveries', 'deliveries'], ['/api/production', 'production'],
+    ['/api/order-request', 'order-request-public'], ['/api/order-requests', 'order-requests']]) app.use(at, require(`../routes/${file}`));
+  app.use((err, req, res, next) => res.status(err.statusCode || 500).json({ success: false, message: err.message }));
   server = http.createServer(app);
   io = new Server(server);
   io.use(async (socket, next) => {
@@ -148,6 +173,7 @@ async function setup() {
   P.helper = await makeUser('helper', 'helper');
   P.customer = await makeUser('customer', 'customer');
   P.rider = await makeUser('rider', 'delivery_partner');
+  P.rider2 = await makeUser('rider2', 'delivery_partner');
   P.elsewhere = await makeUser('elsewhere', 'counter_staff', { location: false });
   P.gone = await makeUser('inactive', 'counter_staff', { active: 0 });
   for (const u of Object.values(P)) if (u !== P.gone) await listen(u); else u.got = [];
@@ -429,15 +455,484 @@ check('a message that cannot be sent, or a row that cannot be written, never thr
   assert((await rowsFor('bogus:1')).length === 0, 'an unknown event was stored');
 });
 
+// ─── The events ──────────────────────────────────────────────
+async function http_(method, url, user, body) {
+  const res = await fetch(`${base}/api${url}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(user ? { Authorization: `Bearer ${user.token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const out = { status: res.status, body: await res.json().catch(() => null) };
+  // The response is out; now let the alert work finish. Runs as its own job.
+  await alerts.inBackground(() => {});
+  return out;
+}
+const must = async (method, url, user, body) => {
+  const r = await http_(method, url, user, body);
+  assert(r.status >= 200 && r.status < 300, `${method} ${url}: ${r.status} ${r.body && r.body.message}`);
+  return r.body;
+};
+async function order(type, user = P.creator, extra = {}) {
+  const r = await must('POST', '/sales', user, {
+    location_id: TEST_LOCATION_ID, order_type: type, customer_id: P.customer.id, customer_name: 'Asha',
+    items: [{ product_name: 'Alert bunch', quantity: 1, unit_price: 1250, tax_rate: 0 }],
+    ...(type === 'delivery' ? { delivery_address: '12 Rose Lane', scheduled_date: '2031-05-10', scheduled_time: '18:30' } : {}),
+    ...(type === 'pre_order' ? { scheduled_date: '2031-05-10' } : {}), ...extra,
+  });
+  created.saleIds.push(r.data.id); saveJournal();
+  const d = await (await getDb()).prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(r.data.id);
+  return { id: r.data.id, no: r.data.sale_number, total: r.data.grand_total, d: d && d.id };
+}
+const sql = async (q, ...a) => (await getDb()).prepare(q).run(...a);
+const one = async (q, ...a) => (await getDb()).prepare(q).get(...a);
+const unread = async (key) => (await rowsFor(key)).filter((r) => Number(r.is_read) === 0);
+const isOn = async (key) => (await unread(key)).length > 0;
+const at = (o, date, time, status = 'pending') => sql('UPDATE deliveries SET scheduled_date = ?, scheduled_time = ?, status = ?, late_alerted_at = NULL WHERE id = ?', date, time, status, o.d);
+const NOON = { date: '2031-05-10', time: '12:00:00' };
+const late = () => require('../utils/late-deliveries');
+const sweep = (now = NOON) => late().runLateSweep({ locationId: TEST_LOCATION_ID, now });
+// A delivery that is late at NOON, with its alert raised.
+async function lateOrder() {
+  const o = await order('delivery');
+  await at(o, '2031-05-10', '11:30');
+  await sweep();
+  assert(await isOn(`late:${o.d}`), 'the late alert was not raised');
+  return o;
+}
+// A delivery out with the rider.
+async function outWith(rider) {
+  const o = await order('delivery');
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: rider.id });
+  await sql("UPDATE sales SET status = 'ready' WHERE id = ?", o.id);
+  await must('PUT', `/deliveries/${o.d}/pickup`, rider);
+  return o;
+}
+async function failedOrder() {
+  const o = await outWith(P.rider);
+  await must('PUT', `/deliveries/${o.d}/fail`, P.rider, { failure_reason: 'Nobody home' });
+  return o;
+}
+async function product() {
+  const r = await sql("INSERT INTO products (name, sku, category, type, selling_price, is_active) VALUES (?, ?, 'other', 'standard', 100, 1)", 'Alert test product', `ALERT-${RUN}-${++seq}`);
+  created.productIds.push(Number(r.lastInsertRowid)); saveJournal();
+  return Number(r.lastInsertRowid);
+}
+
+check('a delivery, pickup or pre-order alerts the shop, minus its creator', async () => {
+  for (const [type, word] of [['delivery', 'Delivery'], ['pickup', 'Pickup'], ['pre_order', 'Pre-order']]) {
+    await reset();
+    const o = await order(type);
+    const rows = await rowsFor(`new_order:${o.id}`);
+    const got = ids(rows);
+    for (const w of ['owner', 'manager', 'employee', 'counter']) assert(got.includes(P[w].id), `${type}: ${w} missed it`);
+    for (const w of ['creator', 'florist', 'helper', 'customer', 'rider', 'elsewhere']) assert(!got.includes(P[w].id), `${type}: ${w} got it`);
+    const r = rows[0];
+    assert(r.title === 'New order' && r.body === `${o.no} — ${word} · ₹1,250 · Asha`, `${r.title} / ${r.body}`);
+    assert(JSON.stringify(alerts.parseData(r.data)) === JSON.stringify({ saleId: o.id, screen: 'SaleDetail' }), r.data);
+    assert(r.priority === 'urgent' && r.type === 'new_order', r.type);
+  }
+});
+
+check('an order made by the owner alerts the others, not that owner', async () => {
+  const o = await order('pickup', P.owner);
+  const got = ids(await rowsFor(`new_order:${o.id}`));
+  assert(got.includes(P.creator.id) && !got.includes(P.owner.id), 'wrong people');
+});
+
+check('a walk-in, a quick sale and a helper sale alert nobody', async () => {
+  const pid = await product();
+  const w = await order('walk_in');
+  const h = await must('POST', '/sales', P.helper, {
+    location_id: TEST_LOCATION_ID, order_type: 'walk_in', client_ref: `alert-${RUN}-helper-ref`,
+    items: [{ product_id: pid, quantity: 1, unit_price: 100 }], payments: [{ method: 'upi', amount: 100 }],
+  });
+  created.saleIds.push(h.data.id); saveJournal();
+  const q = await must('POST', '/sales', P.creator, {
+    location_id: TEST_LOCATION_ID, order_type: 'walk_in', channel: 'walk_in', entry_mode: 'quick',
+    items: [{ product_name: 'Quick', quantity: 1, unit_price: 50 }], payments: [{ method: 'upi', amount: 50 }],
+  });
+  created.saleIds.push(q.data.id); saveJournal();
+  assert((await one('SELECT entry_mode FROM sales WHERE id = ?', q.data.id)).entry_mode === 'quick', 'not a quick sale');
+  for (const id of [w.id, h.data.id, q.data.id]) assert((await rowsFor(`new_order:${id}`)).length === 0, `sale ${id} alerted`);
+});
+
+check('a repeat order alerts the whole shop; a repeat walk-in alerts nobody', async () => {
+  const { processRecurringOrders } = require('../routes/recurring-orders');
+  const made = [];
+  for (const type of ['delivery', 'walk_in']) {
+    const r = await sql(`INSERT INTO recurring_orders (customer_id, location_id, order_type, frequency, delivery_address, items, next_run_date, created_by)
+      VALUES (?, ?, ?, 'daily', '9 Lily Road', ?, '2000-01-01', ?)`, P.customer.id, TEST_LOCATION_ID, type,
+    '[{"product_name":"Repeat bunch","quantity":1,"unit_price":500,"tax_rate":0}]', P.creator.id).catch(async (e) => { if (type === 'walk_in') return null; throw e; });
+    if (!r) continue;
+    const id = Number(r.lastInsertRowid);
+    created.recurringIds.push(id); saveJournal();
+    await processRecurringOrders({ onlyIds: [id] });
+    await alerts.inBackground(() => {});
+    const s = await one('SELECT id, sale_number FROM sales WHERE customer_id = ? AND source = ? ORDER BY id DESC LIMIT 1', P.customer.id, 'recurring');
+    created.saleIds.push(s.id); saveJournal();
+    made.push({ type, ...s });
+  }
+  const d = made[0];
+  const rows = await rowsFor(`new_order:${d.id}`);
+  for (const w of ['owner', 'manager', 'employee', 'counter', 'creator']) assert(ids(rows).includes(P[w].id), `${w} missed it`);
+  assert(rows[0].title === 'New order' && rows[0].body === `${d.sale_number} — Delivery · ₹500 · AlertTest customer`, rows[0].body);
+  if (made[1]) assert((await rowsFor(`new_order:${made[1].id}`)).length === 0, 'a repeat walk-in alerted');
+});
+
+check('cancelling, finishing or deleting an order clears its new-order alert', async () => {
+  const a = await order('delivery');
+  assert(await isOn(`new_order:${a.id}`), 'not raised');
+  await must('PUT', `/sales/${a.id}/cancel`, P.counter);
+  assert(!(await isOn(`new_order:${a.id}`)), 'cancel');
+  const b = await order('pickup');
+  await sql("UPDATE sales SET status = 'ready', is_credit_sale = 1 WHERE id = ?", b.id);
+  await must('PUT', `/sales/${b.id}/status`, P.counter, { status: 'completed' });
+  assert(!(await isOn(`new_order:${b.id}`)), 'completed');
+  const c = await order('delivery');
+  await at(c, '2031-05-10', '11:30'); await sweep();
+  assert(await isOn(`late:${c.d}`), 'late not raised');
+  await must('DELETE', `/sales/${c.id}`, P.owner);
+  assert(!(await isOn(`new_order:${c.id}`)) && !(await isOn(`late:${c.d}`)), 'delete');
+  await sql('DELETE FROM notifications WHERE alert_key = ?', `late:${c.d}`);
+});
+
+check('cancelling an order clears its late, failed and assigned alerts too', async () => {
+  const o = await failedOrder();
+  await alerts.notifyUrgent({ event: 'late', id: o.d, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
+  assert(await isOn(`failed:${o.d}`) && await isOn(`late:${o.d}`), 'not raised');
+  await must('PUT', `/sales/${o.id}/cancel`, P.counter);
+  for (const k of [`failed:${o.d}`, `late:${o.d}`, `new_order:${o.id}`, `assigned:${o.d}:${P.rider.id}`]) assert(!(await isOn(k)), k);
+});
+
+// Submits through the public form and returns the new request id.
+async function request(body = {}) {
+  const r = await must('POST', '/order-request/open', null, {
+    requester_name: `Alert ${RUN}`, requester_phone: '9876500011', recipient_name: 'Meera', recipient_phone: '9876500012',
+    order_type: 'pickup', requested_date: '2031-05-10', items: [{ custom: true, description: 'Roses', quantity: 1 }], ...body,
+  });
+  assert(r.data.status_url, 'no status page');
+  const { id } = await one('SELECT id FROM order_requests WHERE requester_name = ? ORDER BY id DESC LIMIT 1', `Alert ${RUN}`);
+  created.requestIds.push(id); saveJournal();
+  return id;
+}
+
+check('three order requests in a row: three rows each, one chime', async () => {
+  await reset();
+  require('../utils/alert-events').resetRequestChime();
+  const reqs = [await request(), await request(), await request()];
+  await wait(300);
+  for (const id of reqs) {
+    const rows = await rowsFor(`order_request:${id}`);
+    for (const w of ['owner', 'manager', 'employee', 'counter', 'elsewhere']) assert(ids(rows).includes(P[w].id), `${w} missed ${id}`);
+    for (const w of ['florist', 'helper', 'customer', 'rider']) assert(!ids(rows).includes(P[w].id), `${w} got ${id}`);
+    assert(rows[0].title === 'New order request' && rows[0].body === `Alert ${RUN} sent an order request`, rows[0].body);
+    assert(JSON.stringify(alerts.parseData(rows[0].data)) === JSON.stringify({ requestId: id, screen: 'OrderRequests' }), rows[0].data);
+  }
+  assert(P.counter.got.map((m) => m.chime).join() === 'true,false,false', P.counter.got.map((m) => m.chime).join());
+  assert(P.elsewhere.got.map((m) => m.chime).join() === 'true,false,false', 'other shop');
+  const { requestChimeAllowed, resetRequestChime } = require('../utils/alert-events');
+  resetRequestChime();
+  assert(requestChimeAllowed(1000000) && !requestChimeAllowed(1000000 + 119999) && requestChimeAllowed(1000000 + 120000), 'window');
+});
+
+check('a request through a customer link names the customer', async () => {
+  const token = `alerttest${RUN}`;
+  await sql('UPDATE users SET order_request_token = ? WHERE id = ?', token, P.customer.id);
+  const r = await must('POST', `/order-request/${token}`, null, {
+    recipient_name: 'Meera', recipient_phone: '9876500012', order_type: 'pickup', requested_date: '2031-05-10', items: [{ custom: true, description: 'Roses', quantity: 1 }],
+  });
+  created.requestIds.push(r.data.id); saveJournal();
+  assert((await rowsFor(`order_request:${r.data.id}`))[0].body === 'AlertTest customer sent an order request', 'body');
+});
+
+check('a declined or approved request clears its alert; the approved order alerts as new', async () => {
+  const a = await request();
+  assert(await isOn(`order_request:${a}`), 'not raised');
+  await must('PUT', `/order-requests/${a}/decline`, P.counter, { reason: 'Shut' });
+  assert(!(await isOn(`order_request:${a}`)), 'declined, still on');
+  const b = await request();
+  const o = await order('pickup', P.counter, { source_order_request_id: b });
+  assert(!(await isOn(`order_request:${b}`)), 'approved, still on');
+  const got = ids(await rowsFor(`new_order:${o.id}`));
+  assert(got.includes(P.creator.id) && !got.includes(P.counter.id), 'new order people');
+});
+
+check('assigning tells the rider once; the same rider again says nothing', async () => {
+  await reset();
+  const o = await order('delivery');
+  const key = `assigned:${o.d}:${P.rider.id}`;
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  const rows = await rowsFor(key);
+  assert(rows.length === 1 && rows[0].title === 'New delivery for you' && rows[0].body === 'To 12 Rose Lane', JSON.stringify(rows));
+  const data = alerts.parseData(rows[0].data);
+  assert(data.deliveryId === o.d && data.screen === 'DeliveryDetail', rows[0].data);
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  await must('POST', '/deliveries/batch-assign', P.counter, { delivery_ids: [o.d], delivery_partner_id: P.rider.id });
+  assert((await rowsFor(key)).length === 1, 'alerted twice');
+  const two = await order('delivery');
+  await Promise.all([1, 2, 3].map(() => must('PUT', `/deliveries/${two.d}/assign`, P.counter, { delivery_partner_id: P.rider.id })));
+  assert((await rowsFor(`assigned:${two.d}:${P.rider.id}`)).length === 1, 'three taps at once alerted more than once');
+});
+
+check('giving it to another rider clears the first rider', async () => {
+  const o = await order('delivery');
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider2.id });
+  assert(!(await isOn(`assigned:${o.d}:${P.rider.id}`)) && await isOn(`assigned:${o.d}:${P.rider2.id}`), 'after assign');
+  await must('POST', '/deliveries/batch-assign', P.counter, { delivery_ids: [o.d], delivery_partner_id: P.rider.id });
+  assert(await isOn(`assigned:${o.d}:${P.rider.id}`) && !(await isOn(`assigned:${o.d}:${P.rider2.id}`)), 'after batch');
+});
+
+check('a batch: one alert each, one chime, none for skipped ids', async () => {
+  await reset();
+  const [a, b, done, mine] = [await order('delivery'), await order('delivery'), await order('delivery'), await order('delivery')];
+  await sql("UPDATE deliveries SET status = 'delivered' WHERE id = ?", done.d);
+  await must('PUT', `/deliveries/${mine.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  await sql('UPDATE deliveries SET late_alerted_at = NOW() WHERE id IN (?, ?)', a.d, mine.d);
+  await wait(250); P.rider.got = [];
+  const r = await must('POST', '/deliveries/batch-assign', P.counter, { delivery_ids: [a.d, b.d, done.d, mine.d, 99999999], delivery_partner_id: P.rider.id });
+  assert(r.data.assigned === 3 && r.data.skipped === 2 && /^BATCH-/.test(r.data.batch_id) && r.data.partner_name, JSON.stringify(r.data));
+  assert(r.message === `Assigned 3 deliveries to ${r.data.partner_name}. 2 skipped (invalid status).`, r.message);
+  await wait(250);
+  assert(P.rider.got.length === 2 && P.rider.got.filter((m) => m.chime).length === 1, JSON.stringify(P.rider.got));
+  for (const o of [a, b]) assert((await rowsFor(`assigned:${o.d}:${P.rider.id}`)).length === 1, 'row');
+  assert((await rowsFor(`assigned:${done.d}:${P.rider.id}`)).length === 0, 'a skipped id alerted');
+  const row = await one('SELECT status, batch_id, failure_reason, late_alerted_at FROM deliveries WHERE id = ?', a.d);
+  assert(row.status === 'assigned' && row.batch_id === r.data.batch_id && row.failure_reason === null && row.late_alerted_at === null, JSON.stringify(row));
+});
+
+check('picking up, delivering or cancelling clears the assigned and late alerts', async () => {
+  const a = await lateOrder();
+  await must('PUT', `/deliveries/${a.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  assert(await isOn(`late:${a.d}`), 'assigning is not the end of being late');
+  await sql("UPDATE sales SET status = 'ready' WHERE id = ?", a.id);
+  await must('PUT', `/deliveries/${a.d}/pickup`, P.rider);
+  assert(!(await isOn(`late:${a.d}`)) && !(await isOn(`assigned:${a.d}:${P.rider.id}`)), 'picked up');
+  await must('PUT', `/deliveries/${a.d}/deliver`, P.rider, {});
+  assert(!(await isOn(`new_order:${a.id}`)), 'delivered');
+
+  const b = await lateOrder();
+  await must('PUT', `/deliveries/${b.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  await must('PUT', `/deliveries/${b.d}/cancel`, P.counter, {});
+  assert(!(await isOn(`late:${b.d}`)) && !(await isOn(`assigned:${b.d}:${P.rider.id}`)), 'cancelled');
+  assert(await isOn(`new_order:${b.id}`), 'the order itself is still open');
+});
+
+check('changing a delivery to pickup clears its alerts', async () => {
+  const o = await lateOrder();
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  await must('PUT', `/sales/${o.id}/convert-type`, P.manager, { new_order_type: 'pickup' });
+  assert(!(await isOn(`late:${o.d}`)) && !(await isOn(`assigned:${o.d}:${P.rider.id}`)), 'still on');
+});
+
+check('an order marked ready clears late, by each route that can do it', async () => {
+  const a = await lateOrder();
+  await sql("UPDATE sales SET status = 'preparing' WHERE id = ?", a.id);
+  await sql("UPDATE production_tasks SET status = 'completed' WHERE sale_id = ?", a.id);
+  await must('PUT', `/sales/${a.id}/status`, P.counter, { status: 'ready' });
+  assert(!(await isOn(`late:${a.d}`)), 'status');
+
+  const pid = await product();
+  const withProduct = async () => {
+    const o = await order('delivery', P.creator, { items: [{ product_id: pid, quantity: 1, unit_price: 100, tax_rate: 0 }] });
+    await at(o, '2031-05-10', '11:30'); await sweep();
+    assert(await isOn(`late:${o.d}`), 'not raised');
+    return o;
+  };
+  const b = await withProduct();
+  const t = await one('SELECT id FROM production_tasks WHERE sale_id = ?', b.id);
+  await must('PUT', `/production/tasks/${t.id}/complete`, P.counter, {});
+  assert(!(await isOn(`late:${b.d}`)), 'production task');
+
+  const c = await withProduct();
+  const item = await one('SELECT id FROM sale_items WHERE sale_id = ?', c.id);
+  await sql('INSERT INTO product_stock (product_id, location_id, quantity) VALUES (?, ?, 5)', pid, TEST_LOCATION_ID)
+    .catch(() => sql('UPDATE product_stock SET quantity = 5 WHERE product_id = ?', pid));
+  await must('POST', `/sales/${c.id}/fulfill-from-stock`, P.counter, { sale_item_id: item.id });
+  assert(!(await isOn(`late:${c.d}`)), 'fulfil from stock');
+});
+
+check('a pickup order marked ready then taken clears its alert', async () => {
+  const o = await order('pickup');
+  await must('PUT', `/deliveries/pickup/${o.id}/ready`, P.counter);
+  assert(await isOn(`new_order:${o.id}`), 'ready is not finished');
+  await sql('UPDATE sales SET is_credit_sale = 1 WHERE id = ?', o.id);
+  await must('PUT', `/deliveries/pickup/${o.id}/picked-up`, P.manager, {});
+  assert(!(await isOn(`new_order:${o.id}`)), 'picked up, still on');
+});
+
+check('a failed delivery alerts the shop, not the rider; sending it again clears it and tells the rider', async () => {
+  await reset();
+  const o = await failedOrder();
+  const rows = await rowsFor(`failed:${o.d}`);
+  for (const w of ['owner', 'manager', 'employee', 'counter', 'creator']) assert(ids(rows).includes(P[w].id), `${w} missed it`);
+  assert(!ids(rows).includes(P.rider.id), 'the rider got it');
+  assert(rows[0].title === 'Delivery failed' && rows[0].body === `${o.no}: Nobody home`, rows[0].body);
+  assert(alerts.parseData(rows[0].data).screen === 'DeliveryDetail' && alerts.parseData(rows[0].data).deliveryId === o.d, rows[0].data);
+  await sql('UPDATE deliveries SET late_alerted_at = NOW() WHERE id = ?', o.d);
+  const key = `assigned:${o.d}:${P.rider.id}`;
+  assert((await rowsFor(key)).length === 1 && !(await isOn(key)), 'before');
+  await must('PUT', `/deliveries/${o.d}/reattempt`, P.counter);
+  assert(!(await isOn(`failed:${o.d}`)), 'failed still on');
+  assert((await unread(key)).length === 1, 'the rider was not told');
+  assert((await one('SELECT late_alerted_at AS l FROM deliveries WHERE id = ?', o.d)).l === null, 'late_alerted_at kept');
+});
+
+check('a manager who marks it failed is not told; a failed delivery given to a new rider clears it', async () => {
+  const o = await outWith(P.rider);
+  await must('PUT', `/deliveries/${o.d}/fail`, P.manager, { failure_reason: 'Wrong address' });
+  const got = ids(await rowsFor(`failed:${o.d}`));
+  assert(!got.includes(P.manager.id) && got.includes(P.counter.id), 'people');
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider2.id });
+  assert(!(await isOn(`failed:${o.d}`)), 'still on');
+});
+
+check('the sweep alerts a late delivery once', async () => {
+  const o = await order('delivery');
+  await at(o, '2031-05-10', '11:30');
+  assert(await sweep() === 1, 'first sweep');
+  assert(await sweep() === 0, 'second sweep');
+  const rows = await rowsFor(`late:${o.d}`);
+  for (const w of ['owner', 'manager', 'employee', 'counter', 'creator']) assert(ids(rows).filter((i) => i === P[w].id).length === 1, w);
+  for (const w of ['florist', 'helper', 'customer', 'rider', 'elsewhere']) assert(!ids(rows).includes(P[w].id), w);
+  assert(rows[0].title === 'Delivery is late' && rows[0].body === `${o.no} was due at 11:30 AM`, rows[0].body);
+  assert(alerts.parseData(rows[0].data).deliveryId === o.d && alerts.parseData(rows[0].data).screen === 'DeliveryDetail', rows[0].data);
+});
+
+check('two sweeps at the same moment alert once', async () => {
+  for (let i = 0; i < 3; i++) {
+    const o = await order('delivery');
+    await at(o, '2031-05-10', '11:00');
+    const n = await Promise.all([1, 2, 3].map(() => late().sweepOnce({ locationId: TEST_LOCATION_ID, now: NOON })));
+    assert(n.reduce((a, b) => a + b, 0) === 1, n.join());
+    assert(ids(await rowsFor(`late:${o.d}`)).filter((x) => x === P.counter.id).length === 1, 'rows');
+  }
+});
+
+check('the sweep skips old, untimed, badly timed, future and finished deliveries', async () => {
+  const o = await order('delivery');
+  const none = async (label, now = NOON) => { assert(await sweep(now) === 0 && !(await isOn(`late:${o.d}`)), label); };
+  for (const t of ['09:00', '09:59', null, '', 'morning', '10:00 AM', '11:30 or later', '11:75', '10:5', '00', '12:30', '12:01']) {
+    await at(o, '2031-05-10', t); await none(`time ${t}`);
+  }
+  await at(o, '2031-05-09', '11:30'); await none('yesterday');
+  await at(o, '2031-05-09', null); await none('yesterday, no time');
+  for (const st of ['picked_up', 'in_transit', 'failed', 'cancelled', 'delivered']) { await at(o, '2031-05-10', '11:30', st); await none(st); }
+  await at(o, '2031-05-10', '11:30');
+  for (const st of ['ready', 'completed', 'cancelled']) { await sql('UPDATE sales SET status = ? WHERE id = ?', st, o.id); await none(`sale ${st}`); }
+});
+
+check('the two-hour window works across midnight and at its edges', async () => {
+  const o = await order('delivery');
+  const at1 = async (date, time, now, want) => {
+    await at(o, date, time);
+    assert(await sweep(now) === want, `${date} ${time} at ${now.date} ${now.time}`);
+  };
+  await at1('2031-05-09', '23:30', { date: '2031-05-10', time: '00:30:00' }, 1);
+  await at1('2031-05-09', '22:29', { date: '2031-05-10', time: '00:30:00' }, 0);
+  await at1('2031-05-31', '23:30', { date: '2031-06-01', time: '00:15:00' }, 1);
+  await at1('2031-05-10', '23:30', { date: '2031-05-10', time: '00:30:00' }, 0);
+  await at1('2031-05-10', '00:00', { date: '2031-05-10', time: '00:00:30' }, 1);
+  await at1('2031-05-10', '10:00:00', NOON, 1);
+  await at1('2031-05-10', '12:00', NOON, 1);
+});
+
+check('reassigning lets a still-late delivery alert again, without a second unread row', async () => {
+  const o = await lateOrder();
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  assert((await one('SELECT late_alerted_at AS l FROM deliveries WHERE id = ?', o.d)).l === null, 'not cleared');
+  assert(await sweep() === 1, 'did not alert again');
+  assert((await unread(`late:${o.d}`)).filter((r) => Number(r.user_id) === P.counter.id).length === 1, 'two unread rows');
+});
+
+check('the sweep timer: off with DISABLE_LATE_ALERTS=1, never keeps the process alive', async () => {
+  const was = process.env.DISABLE_LATE_ALERTS;
+  try {
+    process.env.DISABLE_LATE_ALERTS = '1';
+    assert(late().scheduleLateSweep() === null, 'still scheduled');
+    delete process.env.DISABLE_LATE_ALERTS;
+    const t = late().scheduleLateSweep();
+    assert(t && t.hasRef() === false, 'holds the process');
+    clearInterval(t);
+  } finally { if (was === undefined) delete process.env.DISABLE_LATE_ALERTS; else process.env.DISABLE_LATE_ALERTS = was; }
+});
+
+// The at-risk query as it was before the late half moved out of the route.
+async function oldAtRisk(locationId) {
+  const { todayStr, nowTimeStr } = require('../utils/time');
+  const today = todayStr(); const threshold = nowTimeStr();
+  let q = `
+      SELECT d.id as delivery_id, d.sale_id, d.scheduled_date, d.scheduled_time,
+             d.status as delivery_status, d.delivery_address, d.customer_name, d.customer_phone,
+             s.sale_number, s.status as order_status, s.order_type, s.grand_total,
+             'delivery' as type
+      FROM deliveries d
+      LEFT JOIN sales s ON d.sale_id = s.id
+      WHERE d.status IN ('pending', 'assigned')
+        AND s.status NOT IN ('ready', 'completed', 'cancelled')
+        AND d.scheduled_date IS NOT NULL
+        AND (
+          d.scheduled_date < ? OR
+          (d.scheduled_date = ? AND d.scheduled_time IS NOT NULL AND d.scheduled_time <= ?)
+        )`;
+  const params = [today, today, threshold];
+  if (locationId) { q += ' AND d.location_id = ?'; params.push(locationId); }
+  q += `
+      UNION ALL
+      SELECT NULL as delivery_id, s2.id as sale_id, s2.scheduled_date, s2.scheduled_time,
+             NULL as delivery_status, NULL as delivery_address, s2.customer_name, s2.customer_phone,
+             s2.sale_number, s2.status as order_status, s2.order_type, s2.grand_total,
+             'pickup' as type
+      FROM sales s2
+      WHERE s2.order_type = 'pickup'
+        AND s2.pickup_status IN ('waiting')
+        AND s2.status NOT IN ('ready', 'completed', 'cancelled')
+        AND s2.scheduled_date IS NOT NULL
+        AND (
+          s2.scheduled_date < ? OR
+          (s2.scheduled_date = ? AND s2.scheduled_time IS NOT NULL AND s2.scheduled_time <= ?)
+        )`;
+  params.push(today, today, threshold);
+  if (locationId) { q += ' AND s2.location_id = ?'; params.push(locationId); }
+  q += ' ORDER BY scheduled_date ASC, scheduled_time ASC';
+  return (await getDb()).prepare(q).all(...params);
+}
+
+check('the at-risk list is the same as before: rows, fields and order', async () => {
+  const o = await order('delivery'); await at(o, '2020-01-01', '10:00');
+  const p = await order('pickup'); await sql("UPDATE sales SET scheduled_date = '2020-01-02', scheduled_time = '09:00' WHERE id = ?", p.id);
+  for (const loc of [TEST_LOCATION_ID, null]) {
+    const r = await must('GET', `/deliveries/at-risk${loc ? `?location_id=${loc}` : ''}`, P.counter);
+    assert(r.data.some((x) => x.delivery_id === o.d) && r.data.some((x) => x.sale_id === p.id), 'rows missing');
+    assert(JSON.stringify(r.data) === JSON.stringify(await oldAtRisk(loc)), `location ${loc} differs`);
+  }
+  assert((await must('GET', '/deliveries/at-risk?location_id=abc', P.counter)).data.length === 0, 'bad location');
+});
+
+check('alert trouble never fails the request, and later alerts still work', async () => {
+  const badHub = { to() { throw new Error('test: socket layer is down'); } };
+  live.setIo(badHub);
+  let o;
+  try { o = await order('delivery'); await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id }); } finally { live.setIo(io); }
+  assert(await isOn(`new_order:${o.id}`), 'row missing');
+  let threw = false;
+  await alerts.inBackground(() => { throw new Error('test: job failed'); }).catch(() => { threw = true; });
+  assert(!threw, 'a failed job rejected');
+  const p = await order('pickup');
+  assert(await isOn(`new_order:${p.id}`), 'the queue stopped');
+});
+
 check('routine calls push nothing to staff; urgent calls and customers are pushed (stubbed)', async () => {
   const db = await getDb();
-  for (const u of [P.counter, P.customer, P.gone]) {
+  for (const u of [P.counter, P.customer, P.gone, P.rider]) {
     await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(u.id, `ExponentPushToken[alert-test-${u.label}]`);
   }
   const key = `late:${freshId('late')}`;
+  const batchIds = [freshId('assigned'), freshId('assigned')];
+  for (const id of batchIds) riderKey(`assigned:${id}`, P.rider);
   const r = spawnSync(process.execPath, [__filename, '--push-child'], {
     cwd: path.join(__dirname, '..'), encoding: 'utf8',
-    env: { ...process.env, DISABLE_PUSH: '', ALERT_TEST: JSON.stringify({ c: P.counter.id, u: P.customer.id, g: P.gone.id, key }) },
+    env: { ...process.env, DISABLE_PUSH: '', ALERT_TEST: JSON.stringify({ c: P.counter.id, u: P.customer.id, g: P.gone.id, r: P.rider.id, key, ids: batchIds }) },
   });
   assert(r.status === 0, `child: ${r.stdout}${r.stderr}`);
   const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT ')).slice(7));
@@ -445,12 +940,14 @@ check('routine calls push nothing to staff; urgent calls and customers are pushe
   assert(out.routineCustomer === 'customer', `routine customer: ${out.routineCustomer}`);
   assert(out.urgent === 'counter', `urgent: ${out.urgent}`);
   assert(out.noPush === '', `push: false pushed to ${out.noPush}`);
+  assert(out.batch === 'rider:2 deliveries:Deliveries', `batch pushed ${out.batch}`);
+  assert(out.single === 'rider:To 12 Rose Lane:DeliveryDetail', `single pushed ${out.single}`);
   assert(out.direct === '', `pushToUsers from the spares reminder pushed to ${out.direct}`);
 });
 
 async function pushChild() {
   assertLocalTarget();
-  const { c, u, g, key } = JSON.parse(process.env.ALERT_TEST);
+  const { c, u, g, r, key, ids: dids } = JSON.parse(process.env.ALERT_TEST);
   const N = require('../routes/notifications');
   const A = require('../utils/alerts');
   const take = async () => { await wait(200); return pushed.splice(0).flatMap((p) => p.messages.map((m) => /alert-test-(\w+)/.exec(m.to)[1])).sort().join(','); };
@@ -461,6 +958,10 @@ async function pushChild() {
   const [event, id] = key.split(':');
   await A.notifyUrgent({ event, id, userIds: [c], title: 'u', body: 'u', push: false }); out.noPush = await take();
   await N.pushToUsers(await getDb(), [c], { title: 'r', body: 'r' }); out.direct = await take();
+  const E = require('../utils/alert-events');
+  const raw = async () => { await wait(200); return pushed.splice(0).flatMap((p) => p.messages.map((m) => `${/alert-test-(\w+)/.exec(m.to)[1]}:${m.body}:${m.data.screen}`)).join('|'); };
+  E.alertAssigned(r, dids.map((id) => ({ id, sale_id: 1, delivery_address: 'A' }))); await A.inBackground(() => {}); out.batch = await raw();
+  E.alertAssigned(r, [{ id: dids[0], sale_id: 1, delivery_address: '12 Rose Lane' }]); await A.inBackground(() => {}); out.single = await raw();
   console.log(`RESULT ${JSON.stringify(out)}`);
   process.exit(0);
 }

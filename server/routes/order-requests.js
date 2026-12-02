@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { normalizeIndianPhone, normalizedPhoneSql } = require('../utils/phone');
+const { settleAlerts } = require('../utils/alert-events');
 const { buildOrderRequestUrl } = require('../utils/order-request-token');
 
 const REVIEW_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
@@ -173,6 +174,7 @@ router.put(
       `).run(req.body.reason || null, req.user.id, req.params.id);
 
       res.json({ success: true });
+      settleAlerts({ requestId: existing.id });
     } catch (err) { next(err); }
   }
 );

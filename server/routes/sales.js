@@ -3,7 +3,7 @@ const { body, query, validationResult } = require('express-validator');
 const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { notifyByRole, createNotification } = require('./notifications');
+const { createNotification } = require('./notifications');
 const { todayStr: localToday, nowLocal, nowTimeStr, parseServerDate } = require('../utils/time');
 const { safeParseJSON } = require('../utils/json');
 const { hasOpenRegister, lockOpenRegister, registerClosedError, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
@@ -18,6 +18,7 @@ const { helperSaleGate, answerClientRefConflict, approveHelperDiscount } = requi
 const { verifyApprovalPin } = require('../utils/approval-pin');
 const { writeOffError, recordWriteOff, WRITE_OFF_METHOD } = require('../utils/write-off');
 const { listBags, readCashMode, lockBag } = require('../utils/helper-bags');
+const { alertNewOrder, settleAlerts } = require('../utils/alert-events');
 const QRCode = require('qrcode');
 const { getChecklistForSale, setCheck, loadSaleForChecks } = require('../utils/load-checks');
 
@@ -2870,16 +2871,8 @@ router.post(
       res.status(201).json({ success: true, data: sale });
 
       // Fire notifications (non-blocking)
-      if (sale.order_type !== 'walk_in') {
-        notifyByRole({
-          roles: ['owner', 'manager'],
-          locationId: sale.location_id,
-          title: 'New Order',
-          body: `${sale.sale_number} — ${(sale.order_type || '').replace('_', ' ')} • ₹${(sale.grand_total || 0).toFixed(0)}${sale.customer_name ? ' from ' + sale.customer_name : ''}`,
-          type: 'new_order',
-          data: { saleId: sale.id, screen: 'SaleDetail' },
-        });
-      }
+      if (source_order_request_id) settleAlerts({ requestId: source_order_request_id });
+      alertNewOrder(sale, req.user.id);
       if (sale.customer_id) {
         createNotification({
           userIds: sale.customer_id,
@@ -3130,6 +3123,7 @@ router.put(
       await cancelTx();
 
       res.json({ success: true, message: 'Sale cancelled and stock handled' });
+      settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
   }
 );
@@ -3385,6 +3379,8 @@ router.put(
       if (req.user.role !== 'owner') delete updated.vendor_name;
       res.json({ success: true, data: updated });
 
+      settleAlerts({ saleId: sale.id });
+
       // Notify customer on status change
       if (sale.customer_id && (status === 'ready' || status === 'completed')) {
         const statusLabel = status === 'ready' ? 'Ready' : 'Completed';
@@ -3477,6 +3473,7 @@ router.post(
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
       if (req.user.role !== 'owner') delete updated.vendor_name;
       res.json({ success: true, message: 'Item fulfilled from stock', data: updated });
+      settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
   }
 );
@@ -3721,6 +3718,7 @@ router.put(
       if (delivery) updated.delivery = delivery;
       if (req.user.role !== 'owner') delete updated.vendor_name;
       res.json({ success: true, message: `Order converted to ${new_order_type}`, data: updated });
+      settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
   }
 );
@@ -4060,6 +4058,8 @@ router.delete('/:id', authenticate, authorize('owner'), (req, res, next) => {
     const sale = db.prepare('SELECT id FROM sales WHERE id = ?').get(req.params.id);
     if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
 
+    const goneDeliveryIds = db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').all(sale.id).map((d) => d.id);
+
     // Cascade delete
     db.prepare('DELETE FROM production_tasks WHERE sale_id = ?').run(sale.id);
     db.prepare('DELETE FROM deliveries WHERE sale_id = ?').run(sale.id);
@@ -4068,6 +4068,7 @@ router.delete('/:id', authenticate, authorize('owner'), (req, res, next) => {
     db.prepare('DELETE FROM sales WHERE id = ?').run(sale.id);
 
     res.json({ success: true, message: 'Sale deleted' });
+    settleAlerts({ saleId: sale.id, goneDeliveryIds });
   } catch (err) { next(err); }
 });
 

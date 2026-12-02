@@ -13,6 +13,7 @@
 const express = require('express');
 const router = express.Router();
 const { body, validationResult } = require('express-validator');
+const { alertOrderRequest } = require('../utils/alert-events');
 const crypto = require('crypto');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { normalizeIndianPhone } = require('../utils/phone');
@@ -167,7 +168,7 @@ router.post(
 
       const statusToken = crypto.randomBytes(24).toString('hex');
       const db = await getAsyncDb();
-      await db.prepare(`
+      const made = await db.prepare(`
         INSERT INTO order_requests (
           customer_id, recipient_name, recipient_phone, order_type, delivery_address,
           message, requested_date, requested_time, items_json, payment_claimed, payment_reference,
@@ -179,6 +180,7 @@ router.post(
       );
 
       res.status(201).json({ success: true, data: { status_url: `/order-request/status/${statusToken}` } });
+      alertOrderRequest(made.lastInsertRowid, req.body.requester_name.trim());
     } catch (err) { next(err); }
   }
 );
@@ -265,7 +267,7 @@ router.post(
 
       const db = await getAsyncDb();
       const customer = await db.prepare(
-        "SELECT id FROM users WHERE order_request_token = ? AND role = 'customer'"
+        "SELECT id, name FROM users WHERE order_request_token = ? AND role = 'customer'"
       ).get(req.params.token);
       if (!customer) return res.status(404).json({ success: false, message: 'Not found' });
 
@@ -280,6 +282,7 @@ router.post(
       `).run(customer.id, ...parsed.fields);
 
       res.status(201).json({ success: true, data: { id: insertResult.lastInsertRowid, status: 'pending' } });
+      alertOrderRequest(insertResult.lastInsertRowid, customer.name);
     } catch (err) { next(err); }
   }
 );

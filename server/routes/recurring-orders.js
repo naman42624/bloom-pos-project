@@ -14,6 +14,7 @@ const { generateSaleNumber } = require('../utils/sale-number');
 const { authenticate, authorize } = require('../middleware/auth');
 const { nowLocal, nowTimeStr, localToday } = require('../utils/time');
 const { safeParseJSON } = require('../utils/json');
+const { alertNewOrder } = require('../utils/alert-events');
 const { emitChange } = require('../utils/live');
 
 // ─── GET /api/recurring-orders ───────────────────────────────
@@ -287,12 +288,16 @@ async function createSaleForRecurring(roId, tomorrowStr, today) {
     const nextDate = calculateNextRunDate(ro.frequency, ro.custom_days, ro.next_run_date);
     await db.prepare('UPDATE recurring_orders SET last_generated_date = ?, next_run_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(today, nextDate, ro.id);
-    return { saleId, scheduledDate, locationId: ro.location_id };
+    return {
+      saleId, scheduledDate, locationId: ro.location_id,
+      sale: { id: saleId, sale_number: saleNumber, order_type: ro.order_type, grand_total: grandTotal, customer_name: customer.name, location_id: ro.location_id },
+    };
   });
 }
 
 let processing = false;
-async function processRecurringOrders() {
+// onlyIds: tests run their own repeat orders and nobody else's.
+async function processRecurringOrders({ onlyIds } = {}) {
   if (processing) return;
   processing = true;
   try {
@@ -309,9 +314,11 @@ async function processRecurringOrders() {
 
     const touched = new Set();
     for (const { id } of dueOrders) {
+      if (onlyIds && !onlyIds.includes(id)) continue;
       try {
         const made = await createSaleForRecurring(id, tomorrowStr, today);
         if (made) touched.add(made.locationId);
+        if (made) alertNewOrder(made.sale);
         if (made) console.log(`📦 Recurring order #${id} → Sale #${made.saleId} generated (scheduled for ${made.scheduledDate})`);
       } catch (err) {
         console.error(`❌ Recurring order #${id} not generated:`, err.message);
