@@ -40,6 +40,13 @@ export function liveStep(state, event) {
   }
 }
 
+// Wait before trying a refused socket again: 2, 5, 15, 30, then every 60 s.
+const SOCKET_RETRY_MS = [2000, 5000, 15000, 30000, 60000];
+export function socketRetryDelay(attempt) {
+  const i = Math.max(0, Math.floor(Number(attempt) || 0));
+  return SOCKET_RETRY_MS[Math.min(i, SOCKET_RETRY_MS.length - 1)];
+}
+
 // Trailing debounce with injectable timers so it can be tested with fake ones.
 export function makeDebouncer(ms, setT, clearT) {
   let handle = null;

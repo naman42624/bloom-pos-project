@@ -110,6 +110,11 @@ test('input state is not mutated', () => {
   r.liveStep(s, { type: 'change', kinds: ['order'] });
   assert.strictEqual(s.stale, false);
 });
+test('refused socket waits 2, 5, 15, 30 then 60 s, and stays at 60', () => {
+  assert.deepStrictEqual([0, 1, 2, 3, 4, 5, 50].map(r.socketRetryDelay), [2000, 5000, 15000, 30000, 60000, 60000, 60000]);
+  assert.strictEqual(r.socketRetryDelay(-1), 2000);
+  assert.strictEqual(r.socketRetryDelay(undefined), 2000);
+});
 test('10 changes within 500 ms give exactly one reload, 800 ms after the last', () => {
   let now = 0;
   const timers = new Map();
