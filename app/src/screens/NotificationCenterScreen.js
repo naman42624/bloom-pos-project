@@ -16,7 +16,7 @@ import { ALERT_ROLES } from '../utils/alertRules';
 import { makeReloadGate } from '../utils/alertGate';
 import {
   PAGE_SIZE, buildItems, markKeyRead, markIdRead, markRoutineRead, routineUnread,
-  addPage, reloadLimit, hasMore,
+  addPage, reloadLimit, hasMore, keysSince, dropRaised,
 } from '../utils/notificationList';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { parseServerDate, formatDate } from '../utils/datetime';
@@ -69,6 +69,7 @@ export default function NotificationCenterScreen() {
   const version = useRef(0); // goes up on every local change
   const askedRef = useRef(PAGE_SIZE);
   const clearedKeys = useRef(new Set()); // answered here, so a late page cannot bring them back
+  const clearedSeq = useRef(cleared ? cleared.seq : 0); // older answers are already in what the server sends
   const moreRef = useRef(false);
 
   const put = useCallback((next) => {
@@ -93,6 +94,7 @@ export default function NotificationCenterScreen() {
       onAnswer: (res, fresh) => {
         if (!fresh) return; // something changed here meanwhile: the gate asks again
         const got = (res && res.data && res.data.notifications) || [];
+        dropRaised(clearedKeys.current, got);
         put(got);
         setMore(hasMore(got.length, askedRef.current));
         moreRef.current = hasMore(got.length, askedRef.current);
@@ -118,13 +120,19 @@ export default function NotificationCenterScreen() {
   useFocusEffect(useCallback(() => { reload(); }, [reload]));
   useLiveRefresh(['order', 'delivery', 'order_request', 'production'], reload);
   // A new alert or a read elsewhere: fetch again, nothing on screen resets.
-  useEffect(() => subscribeNotifications((msg) => { if (msg && (msg.refresh || msg.id)) reload(); }), [subscribeNotifications, reload]);
+  useEffect(() => subscribeNotifications((msg) => {
+    if (msg && msg.id) dropRaised(clearedKeys.current, [msg]);
+    if (msg && (msg.refresh || msg.id)) reload();
+  }), [subscribeNotifications, reload]);
 
   // An alert answered here (banner or list) or on another device.
   useEffect(() => {
-    if (!cleared || cleared.seq === 0) return;
-    cleared.keys.forEach((k) => clearedKeys.current.add(k));
-    change((r) => cleared.keys.reduce((acc, k) => markKeyRead(acc, k), r));
+    if (!cleared) return;
+    const keys = keysSince(cleared, clearedSeq.current);
+    clearedSeq.current = cleared.seq;
+    if (keys.length === 0) return;
+    keys.forEach((k) => clearedKeys.current.add(k));
+    change((r) => keys.reduce((acc, k) => markKeyRead(acc, k), r));
   }, [cleared && cleared.seq]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadMore = async () => {

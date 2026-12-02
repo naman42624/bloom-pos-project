@@ -254,6 +254,30 @@ test('list: unread routine count', () => {
   assert.strictEqual(nl.routineUnread([lurg(1), lrow(2), lrow(3, { is_read: 1 })]), 1);
 });
 
+test('cleared: only keys added since the last look', () => {
+  let c = { seq: 0, keys: [] };
+  c = nl.addCleared(c, ['late:1', 'late:2']);
+  assert.deepStrictEqual(nl.keysSince(c, 0), ['late:1', 'late:2']);
+  const seen = c.seq;
+  assert.deepStrictEqual(nl.keysSince(c, seen), []);
+  c = nl.addCleared(c, ['new_order:9']);
+  assert.deepStrictEqual(nl.keysSince(c, seen), ['new_order:9']);
+});
+test('cleared: a long history keeps working past the cut', () => {
+  let c = { seq: 0, keys: [] };
+  for (let i = 0; i < 150; i += 1) c = nl.addCleared(c, [`k:${i}`]);
+  assert.strictEqual(c.keys.length, 100);
+  assert.deepStrictEqual(nl.keysSince(c, 148), ['k:148', 'k:149']);
+  assert.strictEqual(nl.keysSince(c, 0).length, 100);
+});
+test('cleared: an alert raised again is not read by an old clear', () => {
+  const keys = new Set(['late:5', 'new_order:1']);
+  nl.dropRaised(keys, [{ id: 8, priority: 'urgent', alert_key: 'late:5', is_read: 0 }, { id: 9, priority: 'urgent', alert_key: 'new_order:1', is_read: 1 }, { id: 10, priority: 'normal', is_read: 0 }]);
+  assert.deepStrictEqual([...keys], ['new_order:1']);
+  nl.dropRaised(keys, [{ id: 11, priority: 'urgent', alert_key: 'new_order:1' }]); // a socket message has no is_read
+  assert.deepStrictEqual([...keys], []);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try { fn(); console.log(`PASS  ${name}`); } catch (e) { failed += 1; console.log(`FAIL  ${name}: ${e.message}`); }

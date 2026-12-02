@@ -5,6 +5,7 @@ import { useAuth } from './AuthContext';
 import { useLive } from './LiveContext';
 import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
 import { makeReloadGate, makeSeenQueue, accessEnded, keepFailed } from '../utils/alertGate';
+import { addCleared } from '../utils/notificationList';
 import { playChime, stopChime } from '../utils/chime';
 
 const RELOAD_MS = 60000;
@@ -24,7 +25,7 @@ export function AlertProvider({ children }) {
   const [failed, setFailed] = useState([]); // keys whose Seen could not be saved
   // Alerts answered here or on another device, for screens that show them (the list).
   const [cleared, setCleared] = useState({ seq: 0, keys: [] });
-  const noteCleared = useCallback((keys) => setCleared((c) => ({ seq: c.seq + 1, keys: c.keys.concat(keys).slice(-100) })), []);
+  const noteCleared = useCallback((keys) => setCleared((c) => addCleared(c, keys)), []);
 
   const gone = useRef(false);
   const listRef = useRef([]);

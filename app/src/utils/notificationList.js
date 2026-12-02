@@ -65,3 +65,20 @@ export function reloadLimit(loaded) {
 export function hasMore(received, asked) {
   return received >= asked;
 }
+
+// Alerts answered lately. seq counts every key ever added, so each screen can
+// take only what is new to it.
+export function addCleared(cleared, keys) {
+  return { seq: cleared.seq + keys.length, keys: cleared.keys.concat(keys).slice(-100) };
+}
+
+export function keysSince(cleared, seq) {
+  const added = cleared.seq - seq;
+  return added > 0 ? cleared.keys.slice(-added) : [];
+}
+
+// An alert can be raised again after it was answered (a late order tried
+// again): forget the old answer. Changes the set.
+export function dropRaised(keys, rows) {
+  for (const n of rows) if (needsAttention(n)) keys.delete(alertKeyOf(n));
+}
