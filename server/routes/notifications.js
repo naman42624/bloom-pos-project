@@ -1,40 +1,11 @@
 const express = require('express');
-const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
+const { sendPush: sendToPhones } = require('../utils/push');
 const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
 
 const router = express.Router();
-
-// ─── Expo Push Notification Sender ───────────────────────────
-async function sendExpoPush(tokens, title, body, data = {}) {
-  if (!tokens || tokens.length === 0) return;
-
-  const messages = tokens
-    .filter((t) => t && t.startsWith('ExponentPushToken'))
-    .map((token) => ({
-      to: token,
-      sound: 'default',
-      title,
-      body,
-      data,
-    }));
-
-  if (messages.length === 0) return;
-
-  try {
-    const resp = await fetch('https://exp.host/--/api/v2/push/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(messages),
-    });
-    const result = await resp.json();
-    return result;
-  } catch (err) {
-    console.error('Push notification error:', err.message);
-  }
-}
 
 // ─── Notification rows and pushes (shared) ───────────────────
 // Both take the db handle to use: the sync layer, the async pool, or a
@@ -64,20 +35,22 @@ function emitRefresh(userIds) {
 
 /** Sends a push to every device of these users, fire and forget. Staff are
  * pushed only for urgent alerts; customers always. Does nothing when
- * DISABLE_PUSH=1. Never throws. */
-async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'normal' }) {
+ * DISABLE_PUSH=1. Never throws.
+ * @param {Object} [opts.rows] - [{ id, userId }] from insertNotifications, so each phone is told its own row */
+async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'normal', alertKey = null, rows = [] }) {
   if (process.env.DISABLE_PUSH === '1') return;
   try {
     const ids = cleanIds(userIds);
     if (ids.length === 0) return;
     const who = priority === 'urgent' ? "(u.role = 'customer' OR u.is_active = 1)" : "u.role = 'customer'";
     const tokens = await db.prepare(
-      `SELECT t.token FROM push_tokens t JOIN users u ON u.id = t.user_id WHERE u.id IN (${ids.map(() => '?').join(',')}) AND ${who}`
+      `SELECT t.token, t.user_id FROM push_tokens t JOIN users u ON u.id = t.user_id WHERE u.id IN (${ids.map(() => '?').join(',')}) AND ${who}`
     ).all(...ids);
-    if (tokens.length > 0) {
-      // Fire and forget — don't await in hot path (sendExpoPush catches its own errors)
-      sendExpoPush(tokens.map((t) => t.token), title, body, data);
-    }
+    const rowOf = new Map(rows.map((r) => [Number(r.userId), r.id]));
+    // Not awaited: the caller must not wait for Expo. It catches its own errors.
+    sendToPhones(tokens.map((t) => ({
+      to: t.token, title, body, data, priority, alertKey, notificationId: rowOf.get(Number(t.user_id)) ?? null,
+    })));
   } catch (err) {
     console.error('push notification error:', err.message);
   }
@@ -85,7 +58,8 @@ async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'no
 
 // ─── Notification Helper (used by other routes) ─────────────
 /**
- * Create in-app notification and optionally send push. Never throws.
+ * Create in-app notification and optionally send push. Never throws; resolves
+ * to true when the rows were saved, false when not.
  * All rows are written together, so nobody can clear an alert while other
  * people are still being given it. Messages go out after the commit.
  * @param {Object} opts
@@ -102,7 +76,7 @@ async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'no
 async function createNotification({ userIds, title, body, type = 'general', data = {}, sendPush = true, priority = 'normal', alertKey = null, chime = true }) {
   try {
     const ids = cleanIds(userIds);
-    if (ids.length === 0) return;
+    if (ids.length === 0) return true;
     const createdAt = nowLocal();
     const rows = await withTransaction((tx) => insertNotifications(tx, ids, { title, body, type, data, priority, alertKey, createdAt }));
     if (priority === 'urgent') {
@@ -112,9 +86,11 @@ async function createNotification({ userIds, title, body, type = 'general', data
     } else {
       emitRefresh(ids);
     }
-    if (sendPush) await pushToUsers(await getAsyncDb(), ids, { title, body, data, priority });
+    if (sendPush) await pushToUsers(await getAsyncDb(), ids, { title, body, data, priority, alertKey, rows });
+    return true;
   } catch (err) {
     console.error('createNotification error:', err.message);
+    return false;
   }
 }
 
@@ -135,7 +111,7 @@ async function createNotification({ userIds, title, body, type = 'general', data
 async function notifyByRole({ roles, locationId, title, body, type = 'general', data = {}, priority = 'normal', alertKey = null, excludeUserIds = [], push = true, chime = true }) {
   try {
     const roleList = Array.isArray(roles) ? roles : [roles];
-    if (roleList.length === 0) return;
+    if (roleList.length === 0) return true;
     const db = await getAsyncDb();
     const marks = roleList.map(() => '?').join(',');
 
@@ -157,9 +133,10 @@ async function notifyByRole({ roles, locationId, title, body, type = 'general', 
 
     const skip = new Set(cleanIds(excludeUserIds));
     const ids = users.map((u) => Number(u.id)).filter((id) => !skip.has(id));
-    await createNotification({ userIds: ids, title, body, type, data, priority, alertKey, sendPush: push, chime });
+    return await createNotification({ userIds: ids, title, body, type, data, priority, alertKey, sendPush: push, chime });
   } catch (err) {
     console.error('notifyByRole error:', err.message);
+    return false;
   }
 }
 
@@ -168,16 +145,18 @@ async function notifyByRole({ roles, locationId, title, body, type = 'general', 
 // ═══════════════════════════════════════════════════════════════
 
 // ─── POST /api/notifications/register-token ──────────────────
-router.post('/register-token', authenticate, (req, res) => {
+// One phone, one person: the token is taken from everyone else, then saved for
+// the caller. One lock per token, so two devices registering the same token at
+// once wait for each other, whether or not the table has a unique index.
+router.post('/register-token', authenticate, async (req, res) => {
   try {
-    const db = getDb();
-    const { token, platform } = req.body;
-    if (!token) return res.status(400).json({ success: false, message: 'Token required' });
-
-    db.prepare(
-      'INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?) ON CONFLICT (user_id, token) DO NOTHING'
-    ).run(req.user.id, token, platform || 'expo');
-
+    const { token, platform } = req.body || {};
+    if (!token || typeof token !== 'string' || token.length > 300) return res.status(400).json({ success: false, message: 'Token required' });
+    await withTransaction(async (tx) => {
+      await tx.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`push_token:${token}`);
+      await tx.prepare('DELETE FROM push_tokens WHERE token = ?').run(token);
+      await tx.prepare('INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?)').run(req.user.id, token, String(platform || 'expo').slice(0, 20));
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -185,14 +164,15 @@ router.post('/register-token', authenticate, (req, res) => {
 });
 
 // ─── DELETE /api/notifications/unregister-token ──────────────
-router.delete('/unregister-token', authenticate, (req, res) => {
+// With a token: that token only (and only the caller's). Without: all the caller's.
+router.delete('/unregister-token', authenticate, async (req, res) => {
   try {
-    const db = getDb();
-    const { token } = req.body;
+    const db = await getAsyncDb();
+    const token = req.body && req.body.token;
     if (token) {
-      db.prepare('DELETE FROM push_tokens WHERE user_id = ? AND token = ?').run(req.user.id, token);
+      await db.prepare('DELETE FROM push_tokens WHERE user_id = ? AND token = ?').run(req.user.id, String(token));
     } else {
-      db.prepare('DELETE FROM push_tokens WHERE user_id = ?').run(req.user.id);
+      await db.prepare('DELETE FROM push_tokens WHERE user_id = ?').run(req.user.id);
     }
     res.json({ success: true });
   } catch (err) {
@@ -236,7 +216,8 @@ router.get('/', authenticate, async (req, res) => {
 });
 
 // ─── GET /api/notifications/unread-count ─────────────────────
-// People who get urgent alerts have only those counted. One indexed query (idx_notifications_unread_urgent / _unread_user).
+// People who get urgent alerts have only those counted.
+// One indexed query (idx_notifications_unread_urgent / _unread_user).
 router.get('/unread-count', authenticate, async (req, res) => {
   try {
     const db = await getAsyncDb();
@@ -308,7 +289,6 @@ router.put('/read-all', authenticate, async (req, res) => {
 module.exports = router;
 module.exports.createNotification = createNotification;
 module.exports.notifyByRole = notifyByRole;
-module.exports.sendExpoPush = sendExpoPush;
 module.exports.insertNotifications = insertNotifications;
 module.exports.pushToUsers = pushToUsers;
 module.exports.emitRefresh = emitRefresh;
