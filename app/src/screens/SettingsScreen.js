@@ -126,6 +126,13 @@ const PREFERENCE_SETTINGS = [
     icon: 'checkmark-done-outline',
     iconColor: '#0EA5E9',
   },
+  {
+    key: 'urgent_alert_sound',
+    label: 'Sound for new orders and alerts',
+    description: 'Play a bell when something needs attention. When off, the message still shows but every phone and computer stays silent.',
+    icon: 'volume-high-outline',
+    iconColor: Colors.primary,
+  },
 ];
 
 
