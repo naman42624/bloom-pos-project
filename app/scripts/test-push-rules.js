@@ -22,7 +22,7 @@ const test = (name, fn) => tests.push({ name, fn });
 const flush = () => new Promise((ok) => setTimeout(ok, 5));
 
 // ─── what the phone shows while the app is open ──────────────
-const urgent = { priority: 'urgent', notificationId: 5, alert_key: 'late:1', userId: 7 };
+const urgent = { priority: 'urgent', notificationId: 5, alert_key: 'late:1', toUserId: 7 };
 const on = { userId: 7, connected: true, keys: [] };
 test('foreground: urgent is hidden while live updates work, shown when not', () => {
   assert.strictEqual(p.shouldShowSystem(urgent, on), false);
@@ -32,21 +32,45 @@ test('foreground: an alert already in the banner is not sounded again', () => {
   assert.strictEqual(p.shouldShowSystem(urgent, { ...on, connected: false, keys: ['late:1'] }), false);
 });
 test('foreground: routine pushes always show', () => {
-  assert.strictEqual(p.shouldShowSystem({ priority: 'normal', userId: 7 }, on), true);
+  assert.strictEqual(p.shouldShowSystem({ priority: 'normal', toUserId: 7 }, on), true);
   assert.strictEqual(p.shouldShowSystem({}, { userId: null, connected: false, keys: [] }), true);
 });
 test('foreground: a push for someone else is hidden', () => {
-  assert.strictEqual(p.shouldShowSystem({ ...urgent, userId: 8 }, { ...on, connected: false }), false);
-  assert.strictEqual(p.shouldShowSystem({ priority: 'normal', userId: 8 }, on), false);
+  assert.strictEqual(p.shouldShowSystem({ ...urgent, toUserId: 8 }, { ...on, connected: false }), false);
+  assert.strictEqual(p.shouldShowSystem({ priority: 'normal', toUserId: 8 }, on), false);
   assert.strictEqual(p.shouldShowSystem(urgent, { userId: null, connected: false, keys: [] }), false);
 });
-test('a pushed alert already heard rings again only after 30 s', () => {
-  const s = r.heardRing(r.NO_CHIME, 'late:1', 1000);
-  const plan = r.chimePlan(s, 1000);
+test('foreground: a userId inside the data is not who the push is for', () => {
+  assert.strictEqual(p.shouldShowSystem({ ...urgent, userId: 99 }, { ...on, connected: false }), true);
+});
+const batch = { priority: 'urgent', notificationId: null, alert_key: null, toUserId: 7, alert_keys: ['assigned:1:7', 'assigned:2:7'] };
+test('foreground: a batch is hidden only when the banner has all of it', () => {
+  const off = { ...on, connected: false };
+  assert.deepStrictEqual(p.pushKeys(batch), ['assigned:1:7', 'assigned:2:7']);
+  assert.deepStrictEqual(p.pushKeys({ ...batch, alert_keys: JSON.stringify(batch.alert_keys) }), ['assigned:1:7', 'assigned:2:7']);
+  assert.deepStrictEqual(p.pushKeys(urgent), ['late:1']);
+  assert.deepStrictEqual(p.pushKeys({ ...batch, alert_keys: undefined }), []);
+  assert.strictEqual(p.shouldShowSystem(batch, off), true);
+  assert.strictEqual(p.shouldShowSystem({ ...batch, alert_keys: undefined }, off), true);
+  assert.strictEqual(p.shouldShowSystem(batch, { ...off, keys: ['assigned:1:7'] }), true);
+  assert.strictEqual(p.shouldShowSystem(batch, { ...off, keys: ['assigned:1:7', 'assigned:2:7'] }), false);
+});
+test('heard: a batch the phone sounded does not chime when the reload brings it, only 30 s on', () => {
+  const heard = { 'assigned:1:7': 1000, 'assigned:2:7': 1000 };
+  const got = r.ringHeard(r.NO_CHIME, ['assigned:1:7', 'assigned:2:7'], heard, 4000);
+  const state = r.startRings(got.state, ['assigned:1:7', 'assigned:2:7'], 4000);
+  const plan = r.chimePlan(state, 4000);
   assert.strictEqual(plan.play, false);
   assert.strictEqual(plan.nextAt, 31000);
   assert.strictEqual(r.chimePlan(plan.state, 31000).play, true);
-  assert.deepStrictEqual(r.heardRing(s, 'late:1', 9000), s);
+  assert.deepStrictEqual(got.heard, {});
+});
+test('heard: kept until its alert arrives, used once, forgotten after 2 minutes', () => {
+  const heard = { 'late:1': 1000 };
+  assert.deepStrictEqual(r.ringHeard(r.NO_CHIME, ['late:9'], heard, 2000).heard, heard);
+  assert.deepStrictEqual(r.ringHeard(r.NO_CHIME, ['late:1'], heard, 1000 + r.FRESH_MS + 1), { state: r.NO_CHIME, heard: {} });
+  const running = r.startRings(r.NO_CHIME, ['late:1'], 500);
+  assert.deepStrictEqual(r.ringHeard(running, ['late:1'], heard, 2000).state.rings, running.rings);
 });
 
 // ─── who registers, when to ask ──────────────────────────────
@@ -131,7 +155,7 @@ function line(o = {}) {
   const l = { log: [], calls: [], timers: [] };
   const send = (kind) => (token, session) => new Promise((ok, no) => { l.log.push(`${kind} ${token} ${session}`); l.calls.push({ ok, no }); });
   l.line = p.makePushLine({
-    register: send('reg'), unregister: send('un'),
+    register: send('reg'), unregister: send('un'), release: send('rel'),
     setTimer: (fn) => { l.timers.push(fn); return l.timers.length; }, clearTimer: () => {}, ...o,
   });
   return l;
@@ -211,6 +235,70 @@ test('line: a send that throws at once is only a failure', async () => {
   l.line.signIn('A'); await l.line.add('T', 'A');
   l.line.leave(3000); await flush();
   assert.deepStrictEqual(l.log, ['un T A']);
+});
+
+test('line: a helper releases the phone; a failed release is tried again, a done one is not', async () => {
+  const l = line();
+  l.line.signIn('A'); l.line.add('T', 'A'); await flush(); l.calls[0].ok(); await flush();
+  l.line.signIn('H');
+  let one = l.line.add('T', 'H', 'release'); await flush(); l.calls[1].no({ status: 0 });
+  assert.strictEqual(await one, false);
+  one = l.line.add('T', 'H', 'release'); await flush(); l.calls[2].ok();
+  assert.strictEqual(await one, true);
+  assert.strictEqual(await l.line.add('T', 'H', 'release'), true);
+  assert.deepStrictEqual(l.log, ['reg T A', 'rel T H', 'rel T H']);
+});
+test('line: a failed logout removal, then a helper: the helper releases', async () => {
+  const l = line();
+  l.line.signIn('A'); l.line.add('T', 'A'); await flush(); l.calls[0].ok(); await flush();
+  l.line.leave(3000); await flush(); l.calls[1].no({ status: 0 }); await flush();
+  l.line.signIn('H'); l.line.add('T', 'H', 'release'); await flush();
+  assert.deepStrictEqual(l.log, ['reg T A', 'un T A', 'rel T H']);
+});
+test('line: after a restart a helper releases with nothing remembered', async () => {
+  const l = line();
+  l.line.signIn('H'); l.line.add('T', 'H', 'release'); await flush();
+  assert.deepStrictEqual(l.log, ['rel T H']);
+});
+test('line: someone who registers still takes the phone over after a helper', async () => {
+  const l = line();
+  l.line.signIn('H'); l.line.add('T', 'H', 'release'); await flush(); l.calls[0].ok(); await flush();
+  l.line.signIn('B'); l.line.add('T', 'B'); await flush();
+  assert.deepStrictEqual(l.log, ['rel T H', 'reg T B']);
+});
+test('line: an add skipped because someone else signed in is not "try again"', async () => {
+  const l = line();
+  l.line.signIn('A'); const gone = l.line.add('T', 'A'); l.line.signIn('B');
+  assert.strictEqual(await gone, true);
+});
+
+// ─── syncs ───────────────────────────────────────────────────
+test('sync: one asked for while locked runs again, unlocked, when the first ends', async () => {
+  const ends = []; const seen = [];
+  const run = p.makeSyncRunner((a) => { seen.push(a); return new Promise((ok) => ends.push(ok)); });
+  run({ token: 'A', locked: true }); run({ token: 'A', locked: true }); run({ token: 'A', locked: false });
+  await flush();
+  assert.strictEqual(seen.length, 1);
+  ends[0](true); await flush();
+  assert.deepStrictEqual(seen.map((a) => a.locked), [true, false]);
+  ends[1](true); await flush();
+  assert.strictEqual(seen.length, 2);
+});
+test('sync: another person does not wait, and the end is reported', async () => {
+  const ends = []; const seen = [];
+  const run = p.makeSyncRunner((a) => { seen.push(a.token); return new Promise((ok) => ends.push(ok)); });
+  const a = run({ token: 'A' }); const b = run({ token: 'B' }); await flush();
+  assert.deepStrictEqual(seen, ['A', 'B']);
+  ends[0](false); ends[1](true);
+  assert.strictEqual(await a, false);
+  assert.strictEqual(await b, true);
+});
+test('time limit: a hung call fails, a quick one passes through', async () => {
+  let fire;
+  const hung = p.withLimit(new Promise(() => {}), 15000, (fn) => { fire = fn; return 1; }, () => {});
+  fire();
+  await assert.rejects(hung);
+  assert.strictEqual(await p.withLimit(Promise.resolve(4), 15000), 4);
 });
 
 (async () => {

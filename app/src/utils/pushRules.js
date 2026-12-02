@@ -11,21 +11,68 @@ export function shouldAsk({ granted, canAskAgain, asked, locked }) {
   return !granted && !!canAskAgain && !asked && !locked;
 }
 
+// The alerts a push stands for: several when deliveries are given together.
+export function pushKeys(data) {
+  let keys = data.alert_keys;
+  if (typeof keys === 'string') {
+    try { keys = JSON.parse(keys); } catch { keys = null; }
+  }
+  if (Array.isArray(keys) && keys.length > 0) return keys.map(String);
+  if (!data.alert_key && !data.notificationId) return [];
+  return [alertKeyOf({ alert_key: data.alert_key, id: data.notificationId })];
+}
+
+// Fails if the promise has not ended in ms.
+export function withLimit(promise, ms, setTimer = setTimeout, clearTimer = clearTimeout) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimer(() => reject(new Error('no answer in time')), ms);
+    promise.then(
+      (v) => { clearTimer(timer); resolve(v); },
+      (e) => { clearTimer(timer); reject(e); }
+    );
+  });
+}
+
+// One sync at a time per sign-in. One asked for meanwhile runs after it with
+// the newest facts (locked or not), so nothing asked for is lost.
+export function makeSyncRunner(run) {
+  const busy = new Map(); // token -> { next, done }
+  return (args) => {
+    const at = busy.get(args.token);
+    if (at) { at.next = args; return at.done; }
+    const job = { next: args, done: null };
+    busy.set(args.token, job);
+    job.done = (async () => {
+      let ok = true;
+      try {
+        while (job.next) {
+          const mine = job.next;
+          job.next = null;
+          ok = await run(mine);
+        }
+      } finally { busy.delete(args.token); }
+      return ok;
+    })();
+    return job.done;
+  };
+}
+
 // Should the phone itself show and sound a push that arrives while the app is
 // open? now: { userId, connected, keys } (keys = alerts already in the banner).
 export function shouldShowSystem(data, now) {
-  if (data.userId != null && Number(data.userId) !== Number(now.userId)) return false;
+  if (data.toUserId != null && Number(data.toUserId) !== Number(now.userId)) return false;
   if (data.priority !== 'urgent') return true;
   if (now.connected) return false; // the banner and the chime have it
-  return !now.keys.includes(alertKeyOf({ alert_key: data.alert_key, id: data.notificationId }));
+  const keys = pushKeys(data);
+  return keys.length === 0 || !keys.every((k) => now.keys.includes(k));
 }
 
 function readTap(response) {
   const request = response && response.notification && response.notification.request;
   if (!request || !request.identifier) return null;
   const data = parseData(request.content && request.content.data);
-  if (data.userId == null) return null; // whose it is is not known
-  return { id: request.identifier, userId: Number(data.userId), data };
+  if (data.toUserId == null) return null; // whose it is is not known
+  return { id: request.identifier, userId: Number(data.toUserId), data };
 }
 
 /**
@@ -65,14 +112,15 @@ export function makeTapHolder({ state, open, readDone, saveDone }) {
 }
 
 /**
- * Saves and removes this phone's token on the server, strictly one at a time
+ * Saves (register), removes (unregister: the person's own, at logout) or frees
+ * (release: from everyone else, for someone who gets no pushes) this phone's token on the server, strictly one at a time
  * and each with its own session, so one person's late request can never undo
  * the next person's. A request with no answer in limitMs is given up.
  */
-export function makePushLine({ register, unregister, limitMs = 10000, setTimer = setTimeout, clearTimer = clearTimeout }) {
+export function makePushLine({ register, unregister, release, limitMs = 10000, setTimer = setTimeout, clearTimer = clearTimeout }) {
   let current = null; // the session signed in now
   let ended = null; // the session last logged out
-  let saved = null; // { token, session } the server has, or may have
+  let saved = null; // { token, session, how } last asked of the server
   let sure = false;
   let tail = Promise.resolve();
 
@@ -88,13 +136,15 @@ export function makePushLine({ register, unregister, limitMs = 10000, setTimer =
     if (session && session !== ended) current = session;
   }
 
-  function add(token, session) {
+  // how: 'register' or 'release'. False = try again later.
+  function add(token, session, how = 'register') {
     return queue(async () => {
-      if (session !== current) return;
-      if (sure && saved.token === token && saved.session === session) return;
-      saved = { token, session };
+      if (session !== current) return true; // someone else's turn now
+      if (sure && saved.token === token && saved.session === session && saved.how === how) return true;
+      saved = { token, session, how };
       sure = false;
-      sure = await send(register, token, session);
+      sure = await send(how === 'release' ? release : register, token, session);
+      return sure;
     });
   }
 
@@ -106,7 +156,7 @@ export function makePushLine({ register, unregister, limitMs = 10000, setTimer =
       const was = saved;
       saved = null;
       sure = false;
-      if (was) await send(unregister, was.token, was.session);
+      if (was && was.how === 'register') await send(unregister, was.token, was.session);
     });
     return new Promise((resolve) => {
       const timer = setTimer(resolve, waitMs);

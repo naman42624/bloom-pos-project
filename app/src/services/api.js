@@ -1843,6 +1843,12 @@ class ApiService {
     });
   }
 
+  releasePushToken(token, session) {
+    return this.request('/notifications/release-token', {
+      method: 'POST', body: JSON.stringify({ token }), noAuth: true, headers: { Authorization: `Bearer ${session}` },
+    });
+  }
+
   unregisterPushToken(token, session) {
     return this.request('/notifications/unregister-token', {
       method: 'DELETE', body: JSON.stringify({ token }), noAuth: true, headers: { Authorization: `Bearer ${session}` },

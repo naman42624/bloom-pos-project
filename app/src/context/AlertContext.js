@@ -3,7 +3,7 @@ import { AppState, Platform } from 'react-native';
 import api from '../services/api';
 import { useAuth } from './AuthContext';
 import { useLive } from './LiveContext';
-import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, heardRing, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
+import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, ringHeard, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
 import { makeReloadGate, makeSeenQueue, accessEnded, keepFailed } from '../utils/alertGate';
 import { addCleared } from '../utils/notificationList';
 import { playChime, stopChime } from '../utils/chime';
@@ -30,6 +30,7 @@ export function AlertProvider({ children }) {
   const gone = useRef(false);
   const listRef = useRef([]);
   const chimeRef = useRef(NO_CHIME);
+  const heardRef = useRef({}); // alerts the phone's own push sound has rung for
   const timerRef = useRef(null);
   const soundRef = useRef(null); // null = the owner's choice is not known yet
   const versionRef = useRef(0); // goes up on every change made here
@@ -52,7 +53,9 @@ export function AlertProvider({ children }) {
   const apply = useCallback((next, isQuiet = () => false) => {
     const now = Date.now();
     const keys = next.map(alertKeyOf);
-    let chime = keepRings(chimeRef.current, keys);
+    const heard = ringHeard(keepRings(chimeRef.current, keys), keys, heardRef.current, now);
+    heardRef.current = heard.heard;
+    let chime = heard.state;
     chime = startRings(chime, next.filter(isQuiet).map(alertKeyOf), now, true);
     chimeRef.current = startRings(chime, keys, now);
     listRef.current = next;
@@ -122,14 +125,13 @@ export function AlertProvider({ children }) {
 
   // A phone push that came while the app is open. heard: the phone sounded it,
   // so our own sound starts with the first repeat.
-  const addPushed = useCallback((msg, heard) => {
+  // One push can stand for several alerts (keys); the reload brings those.
+  const addPushed = useCallback((msg, keys, heard) => {
     if (!active || gone.current) return;
     if (heard) {
-      const next = addAlert(listRef.current, msg);
-      if (next !== listRef.current) {
-        chimeRef.current = heardRing(chimeRef.current, alertKeyOf(next[0]), Date.now());
-        changed(next);
-      }
+      const at = Date.now();
+      keys.forEach((k) => { heardRef.current = { ...heardRef.current, [k]: at }; });
+      changed(addAlert(listRef.current, msg));
     }
     reload(); // the server's list decides; live updates may have brought it already
   }, [active, changed, reload]);

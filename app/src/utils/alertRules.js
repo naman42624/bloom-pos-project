@@ -100,10 +100,22 @@ export function startRings(state, keys, now, quiet = false) {
   return { ...state, rings };
 }
 
-// The phone's own push sound was its first ring.
-export function heardRing(state, key, now) {
-  if (state.rings[key]) return state;
-  return { rings: { ...state.rings, [key]: { start: now, count: 1 } }, lastPlay: now };
+// heard: { [alert key]: when the phone's own push sound played }. That was the
+// alert's first ring, once it is on the list. Used once, forgotten in 2 minutes.
+export function ringHeard(state, keys, heard, now) {
+  const left = {};
+  const rings = { ...state.rings };
+  let { lastPlay } = state;
+  let used = false;
+  for (const [key, at] of Object.entries(heard)) {
+    if (now - at > FRESH_MS) continue;
+    if (!keys.includes(key)) { left[key] = at; continue; }
+    if (rings[key]) continue;
+    rings[key] = { start: at, count: 1 };
+    lastPlay = Math.max(lastPlay ?? at, at);
+    used = true;
+  }
+  return { state: used ? { rings, lastPlay } : state, heard: left };
 }
 
 // Forgets alerts that are no longer on the list.

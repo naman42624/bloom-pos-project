@@ -19,6 +19,7 @@ export default function ProfileScreen() {
   const navigation = useNavigation();
   const { user, updateUser, logout } = useAuth();
 
+  const [loggingOut, setLoggingOut] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [name, setName] = useState(user?.name || '');
   const [bio, setBio] = useState(user?.bio || '');
@@ -102,10 +103,16 @@ export default function ProfileScreen() {
     }
   };
 
+  // Can take up to 3 seconds on the installed app (phone alerts stop first).
+  const doLogout = async () => {
+    setLoggingOut(true);
+    try { await logout(); } finally { setLoggingOut(false); }
+  };
+
   const handleLogout = () => {
     appAlert('Logout', 'Are you sure you want to log out?', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Logout', style: 'destructive', onPress: logout },
+      { text: 'Logout', style: 'destructive', onPress: doLogout },
     ]);
   };
 
@@ -333,7 +340,8 @@ export default function ProfileScreen() {
 
       {/* Logout */}
       <Button
-        title="Log Out"
+        title={loggingOut ? 'Logging out...' : 'Log Out'}
+        disabled={loggingOut}
         variant="danger"
         onPress={handleLogout}
         icon={<Ionicons name="log-out-outline" size={20} color={Colors.white} />}

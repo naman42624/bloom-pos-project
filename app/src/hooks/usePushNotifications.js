@@ -7,10 +7,12 @@ import { useAlerts } from '../context/AlertContext';
 import { navigationRef, openTarget } from '../navigation/navigationRef';
 import { notificationTarget, notificationListTarget } from '../utils/notificationTarget';
 import { alertKeyOf } from '../utils/alertRules';
+import { pushKeys } from '../utils/pushRules';
 import { setPushState, flushTaps, watchTaps, syncPush } from '../services/pushDevice';
 
 // Back from the background the idle lock may be about to fall: let it go first.
 const SETTLE_MS = 500;
+const RETRY_MS = 60 * 1000;
 
 // Phone push for the signed-in person. Mount once, inside AlertProvider and
 // outside the screens. Nothing happens on web.
@@ -42,7 +44,7 @@ export default function usePushNotifications() {
       open,
       onUrgent: ({ title, body, data }, shown) => addPushed({
         id: data.notificationId, title, body, data, priority: 'urgent', alert_key: data.alert_key,
-      }, shown),
+      }, pushKeys(data), shown),
     });
     flushTaps();
   });
@@ -62,14 +64,22 @@ export default function usePushNotifications() {
   }, [on]);
 
   // Every sign-in and PIN switch, the unlock (where a first-time question can
-  // be asked), and each return to the app in case the last try failed.
+  // be asked), each return to the app and reconnect, and every minute after a
+  // failure (helpers have no live connection to tell us).
   const id = user?.id;
   const role = user?.role;
   useEffect(() => {
     if (!on || !id || !token) return undefined;
-    const sync = () => syncPush({ userId: id, token, role, locked: !!locked });
+    let over = false;
+    let timer = null;
+    const sync = async () => {
+      clearTimeout(timer);
+      const ok = await syncPush({ userId: id, token, role, locked: !!locked });
+      clearTimeout(timer);
+      if (!ok && !over) timer = setTimeout(sync, RETRY_MS);
+    };
     sync();
     const sub = AppState.addEventListener('change', (s) => { if (s === 'active') sync(); });
-    return () => sub.remove();
-  }, [on, id, token, role, locked]);
+    return () => { over = true; clearTimeout(timer); sub.remove(); };
+  }, [on, id, token, role, locked, connected]);
 }
