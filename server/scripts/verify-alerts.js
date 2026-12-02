@@ -99,6 +99,8 @@ async function listen(user) {
   await new Promise((resolve, reject) => { s.once('connect', resolve); s.once('connect_error', reject); });
 }
 
+// The key of a personal assignment alert.
+const riderKey = (key, u) => { const k = `${key}:${u.id}`; created.keys.push(k); saveJournal(); return k; };
 const rowsFor = async (key) => (await getDb()).prepare('SELECT * FROM notifications WHERE alert_key = ? ORDER BY id').all(key);
 const own = async (user) => (await getDb()).prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id').all(user.id);
 const ids = (rows) => rows.map((r) => Number(r.user_id));
@@ -262,7 +264,7 @@ check('two people answering at once both get a yes', async () => {
 
 check('a personal assigned alert is one row, heard and cleared by that rider', async () => {
   await reset();
-  const key = await urgent('assigned', { userIds: [P.rider.id] });
+  const key = riderKey(await urgent('assigned', { userIds: [P.rider.id] }), P.rider);
   const rows = await rowsFor(key);
   assert(rows.length === 1 && Number(rows[0].user_id) === P.rider.id && rows[0].type === 'delivery', JSON.stringify(rows));
   await wait(250);
@@ -274,8 +276,34 @@ check('a personal assigned alert is one row, heard and cleared by that rider', a
 });
 
 check('named people who are a helper, florist, customer or inactive are skipped', async () => {
-  const rows = await rowsFor(await urgent('assigned', { userIds: [P.helper.id, P.florist.id, P.customer.id, P.gone.id, P.rider.id, P.rider.id] }));
+  const rows = await rowsFor(riderKey(await urgent('assigned', { userIds: [P.helper.id, P.florist.id, P.customer.id, P.gone.id, P.rider.id, P.rider.id] }), P.rider));
   assert(ids(rows).join(',') === String(P.rider.id), ids(rows).join(','));
+});
+
+check('an assigned key always names the delivery and the rider', async () => {
+  const base = await urgent('assigned', { userIds: [P.rider.id, P.counter.id] });
+  assert((await rowsFor(base)).length === 0, 'the key has no rider in it');
+  assert(ids(await rowsFor(riderKey(base, P.rider))).join() === String(P.rider.id), 'rider row');
+  assert(ids(await rowsFor(riderKey(base, P.counter))).join() === String(P.counter.id), 'second row');
+  const id = freshId('assigned');
+  await alerts.notifyUrgent({ event: 'assigned', id: `${id}:${P.rider.id}`, userIds: [P.rider.id], title: 'x', body: 'x' });
+  await alerts.notifyUrgent({ event: 'assigned', id, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
+  const db = await getDb();
+  const n = await db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE alert_key LIKE ?").get(`assigned:${id}%`);
+  assert(Number(n.n) === 0, 'a badly formed assigned alert was saved');
+});
+
+check('read-all and a tap at the same moment cannot block each other', async () => {
+  for (let i = 0; i < 8; i++) {
+    await reset();
+    const keys = [await urgent('late'), await urgent('late'), await urgent('failed')];
+    const rows = (await Promise.all(keys.map(rowsFor))).flat();
+    const out = await Promise.all([
+      ...[P.counter, P.manager, P.owner].map((u) => api('PUT', '/read-all', u)),
+      ...rows.filter((r) => Number(r.user_id) === P.employee.id).map((r) => api('PUT', `/${r.id}/read`, P.employee)),
+    ]);
+    assert(out.every((r) => r.status === 200), out.map((r) => r.status).join());
+  }
 });
 
 check('another person cannot clear a key they have no row for', async () => {

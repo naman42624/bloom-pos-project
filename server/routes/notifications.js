@@ -3,8 +3,7 @@ const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
-const { emitToUsers } = require('../utils/live');
-const { parseData, URGENT_ROLES } = require('../utils/alerts');
+const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
 
 const router = express.Router();
 
@@ -41,10 +40,6 @@ async function sendExpoPush(tokens, title, body, data = {}) {
 // Both take the db handle to use: the sync layer, the async pool, or a
 // money transaction (so rows can be written with other work, all or none).
 
-function cleanIds(userIds) {
-  return [...new Set([userIds].flat().map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
-}
-
 /** Writes one in-app notification row per user and returns [{ id, userId }].
  * Throws on a failed write. Sends nothing: a caller that commits must call
  * emitRefresh (or emit itself) afterwards. */
@@ -60,15 +55,6 @@ async function insertNotifications(db, userIds, { title, body, type = 'general',
     rows.push({ id: Number(r.lastInsertRowid), userId: Number(uid) });
   }
   return rows;
-}
-
-// A socket message that cannot be sent is logged, never thrown.
-function safeEmit(userIds, payload) {
-  try {
-    emitToUsers(userIds, payload);
-  } catch (err) {
-    console.error('notification message error:', err.message);
-  }
 }
 
 /** Tells these people to reload their notifications. Never throws. */
@@ -214,8 +200,8 @@ router.delete('/unregister-token', authenticate, (req, res) => {
   }
 });
 
-// The app expects data as a JSON object string. A text column already holds
-// one and is sent unchanged; a JSONB column arrives as an object.
+// The app expects data as a JSON object string, whether the column is text or
+// JSONB. It is parsed and written out again, so anything else becomes '{}'.
 function dataString(value) {
   return JSON.stringify(parseData(value));
 }
@@ -249,15 +235,12 @@ router.get('/', authenticate, async (req, res) => {
   }
 });
 
-// People who get urgent alerts: their bell counts only those.
-const URGENT_COUNT_ROLES = [...URGENT_ROLES, 'delivery_partner'];
-
 // ─── GET /api/notifications/unread-count ─────────────────────
-// One indexed query (idx_notifications_unread_urgent / _unread_user).
+// People who get urgent alerts have only those counted. One indexed query (idx_notifications_unread_urgent / _unread_user).
 router.get('/unread-count', authenticate, async (req, res) => {
   try {
     const db = await getAsyncDb();
-    const urgentOnly = URGENT_COUNT_ROLES.includes(req.user.role) ? " AND priority = 'urgent'" : '';
+    const urgentOnly = ALERT_ROLES.includes(req.user.role) ? " AND priority = 'urgent'" : '';
     const result = await db.prepare(
       `SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND is_read = 0${urgentOnly}`
     ).get(req.user.id);
@@ -270,21 +253,14 @@ router.get('/unread-count', authenticate, async (req, res) => {
 // ─── PUT /api/notifications/:id/read ─────────────────────────
 // An urgent row with an alert_key is cleared for everyone who has that alert.
 // Any other row is cleared for the caller only. The caller must own the row.
-// One statement: rows are locked in id order, so two people answering at once
-// cannot block each other.
+// One statement; see markReadCtes for the row locking.
 const READ_SQL = `
   WITH mine AS (
     SELECT id, alert_key, priority FROM notifications WHERE id = ? AND user_id = ?
-  ), wanted AS (
-    SELECT id FROM mine
+  ), ${markReadCtes(`SELECT id FROM mine
     UNION
     SELECT n.id FROM notifications n JOIN mine ON n.alert_key = mine.alert_key
-    WHERE mine.priority = 'urgent' AND n.priority = 'urgent'
-  ), locked AS (
-    SELECT id FROM notifications WHERE id IN (SELECT id FROM wanted) AND is_read IS DISTINCT FROM 1 ORDER BY id FOR UPDATE
-  ), done AS (
-    UPDATE notifications SET is_read = 1 WHERE id IN (SELECT id FROM locked) RETURNING user_id
-  )
+    WHERE mine.priority = 'urgent' AND n.priority = 'urgent'`)}
   SELECT mine.alert_key, mine.priority, ARRAY(SELECT DISTINCT user_id FROM done) AS user_ids FROM mine`;
 
 router.put('/:id/read', authenticate, async (req, res) => {
@@ -316,8 +292,8 @@ router.put('/read-all', authenticate, async (req, res) => {
     }
     const db = await getAsyncDb();
     const rows = await db.prepare(
-      `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0${priority ? " AND priority = 'normal'" : ''}
-       RETURNING alert_key, priority`
+      `WITH ${markReadCtes(`SELECT id FROM notifications WHERE user_id = ? AND is_read = 0${priority ? " AND priority = 'normal'" : ''}`)}
+       SELECT alert_key, priority FROM done`
     ).all(req.user.id);
     // Stop the banner on this person's other devices.
     const keys = new Set(rows.filter((r) => r.priority === 'urgent' && r.alert_key).map((r) => r.alert_key));
