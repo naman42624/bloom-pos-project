@@ -171,7 +171,7 @@ async function runSpareReminders(db, today = todayStr(), opts = {}) {
   const only = Array.isArray(opts.ownerIds) ? new Set(opts.ownerIds.map(Number)) : null;
   const msg = { title: 'Spare bills still empty', body: spareReminderText(n, stat.oldest), type: 'bill_spares', data: { screen: 'SpareBills' } };
   const { withMoneyTx } = require('../config/database-async');
-  const { insertNotifications, pushToUsers } = require('../routes/notifications');
+  const { insertNotifications, pushToUsers, emitRefresh } = require('../routes/notifications');
   let ids;
   try {
     ids = await withMoneyTx(async (tx) => {
@@ -193,6 +193,7 @@ async function runSpareReminders(db, today = todayStr(), opts = {}) {
     return 0;
   }
   if (!ids) return 0;
+  emitRefresh(ids);
   if (ids.length) await pushToUsers(db, ids, msg);
   return 1;
 }
