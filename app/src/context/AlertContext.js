@@ -8,7 +8,7 @@ import { makeReloadGate, makeSeenQueue, accessEnded, keepFailed } from '../utils
 import { playChime, stopChime } from '../utils/chime';
 
 const RELOAD_MS = 60000;
-const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: () => {} };
+const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: () => {}, cleared: { seq: 0, keys: [] } };
 const AlertContext = createContext(OUTSIDE);
 
 // Unanswered urgent alerts of the signed-in person, and their chime. Mount it
@@ -22,6 +22,9 @@ export function AlertProvider({ children }) {
   const [soundOn, setSoundOn] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState([]); // keys whose Seen could not be saved
+  // Alerts answered here or on another device, for screens that show them (the list).
+  const [cleared, setCleared] = useState({ seq: 0, keys: [] });
+  const noteCleared = useCallback((keys) => setCleared((c) => ({ seq: c.seq + 1, keys: c.keys.concat(keys).slice(-100) })), []);
 
   const gone = useRef(false);
   const listRef = useRef([]);
@@ -109,6 +112,7 @@ export function AlertProvider({ children }) {
         let next = listRef.current;
         ok.forEach((a) => { next = clearKey(next, alertKeyOf(a)); });
         changed(next);
+        if (ok.length) noteCleared(ok.map(alertKeyOf));
         setFailed(keepFailed(bad.map(alertKeyOf), next.map(alertKeyOf)));
       },
     });
@@ -131,10 +135,10 @@ export function AlertProvider({ children }) {
     return subscribeNotifications((msg) => {
       if (!msg || gone.current) return;
       if (msg.refresh) reload();
-      else if (msg.cleared) changed(clearKey(listRef.current, msg.cleared));
+      else if (msg.cleared) { changed(clearKey(listRef.current, msg.cleared)); noteCleared([msg.cleared]); }
       else if (msg.id) changed(addAlert(listRef.current, msg), (a) => a.id === Number(msg.id) && msg.chime === false);
     });
-  }, [active, subscribeNotifications, changed, reload]);
+  }, [active, subscribeNotifications, changed, reload, noteCleared]);
 
   // Sign-in, a renewed sign-in, reconnect, and the owner's or manager's own
   // change in Settings (which then acts at once).
@@ -160,7 +164,7 @@ export function AlertProvider({ children }) {
   }, [active, reload]);
 
   const error = failed.length > 0 ? "Couldn't save. Tap Seen again." : '';
-  const value = useMemo(() => ({ list, active, soundOn, saving, error, markSeen }), [list, active, soundOn, saving, error, markSeen]);
+  const value = useMemo(() => ({ list, active, soundOn, saving, error, markSeen, cleared }), [list, active, soundOn, saving, error, markSeen, cleared]);
   return <AlertContext.Provider value={value}>{children}</AlertContext.Provider>;
 }
 

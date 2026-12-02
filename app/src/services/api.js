@@ -1857,8 +1857,9 @@ class ApiService {
     return this.request(`/notifications/${id}/read`, { method: 'PUT' });
   }
 
-  markAllNotificationsRead() {
-    return this.request('/notifications/read-all', { method: 'PUT' });
+  // priority 'normal' leaves urgent alerts unread (the list's "Mark routine as read").
+  markAllNotificationsRead(priority) {
+    return this.request(`/notifications/read-all${priority ? `?priority=${priority}` : ''}`, { method: 'PUT' });
   }
 }
 
