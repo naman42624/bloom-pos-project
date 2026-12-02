@@ -396,6 +396,69 @@ check('a role change to customer takes the socket out of the staff rooms', async
   assert(got.length === 0, `customer socket heard ${got.length}`);
 });
 
+check('a manager demoted to employee leaves tracking:managers', async () => {
+  const m = await makeUser('demoted manager', 'manager');
+  const r = await makeUser('tracking rider', 'delivery_partner');
+  const ms = await open(m.token);
+  const rs = await open(r.token);
+  const got = [];
+  ms.on('partner:location', (p) => { if (p.user_id === r.id) got.push(p); });
+  rs.emit('location:update', { latitude: 1, longitude: 1 });
+  await wait(600);
+  assert(got.length === 1, `before the change the manager got ${got.length}`);
+  const res = await api('PUT', `/users/${m.id}/change-role`, owner.token, { role: 'employee' });
+  assert(res.status === 200, `change-role got ${res.status}: ${JSON.stringify(res.body)}`);
+  await wait(800);
+  rs.emit('location:update', { latitude: 2, longitude: 2 });
+  await wait(600);
+  assert(got.length === 1, 'the former manager still gets rider locations');
+  assert(ms.connected, 'an employee should stay connected');
+});
+
+// A private copy of utils/live.js in this process, with a replaceable database.
+async function withOwnLive(getDbStub, sockets2, fn) {
+  const livePath = require.resolve('../utils/live');
+  const dbModule = require('../config/database-async');
+  const realGetDb = dbModule.getDb;
+  const cached = require.cache[livePath];
+  delete require.cache[livePath];
+  if (getDbStub) dbModule.getDb = getDbStub;
+  try {
+    const live = require('../utils/live');
+    live.setIo({ sockets: { sockets: new Map(sockets2.map((s) => [s.id, s])) } });
+    return await fn(live);
+  } finally {
+    dbModule.getDb = realGetDb;
+    if (cached) require.cache[livePath] = cached; else delete require.cache[livePath];
+  }
+}
+
+function fakeSocket(userId, connected = true) {
+  const s = { id: `fake-${userId}`, user: { id: userId, role: 'counter_staff' }, rooms: new Set(), connected, closed: 0, joined: [] };
+  s.disconnect = () => { s.closed++; s.connected = false; };
+  s.join = (r) => { s.joined.push(r); s.rooms.add(r); };
+  s.leave = (r) => s.rooms.delete(r);
+  return s;
+}
+
+check('a DB error in recheckSockets closes nobody', async () => {
+  const s = fakeSocket(inactive.id); // would be closed if the database answered
+  const broken = async () => ({ prepare: () => ({ all: async () => { throw new Error('test: database is away'); } }) });
+  const n = await withOwnLive(broken, [s], (live) => live.recheckSockets());
+  assert(n === 0 && s.closed === 0, `returned ${n}, closed ${s.closed}`);
+  const n2 = await withOwnLive(null, [s], (live) => live.recheckSockets());
+  assert(n2 === 1 && s.closed === 1, `with a working database: returned ${n2}, closed ${s.closed}`);
+});
+
+check('recheckSockets joins no rooms for a socket that has already gone', async () => {
+  const gone = fakeSocket(COUNTER_ID, false);
+  await withOwnLive(null, [gone], (live) => live.recheckSockets());
+  assert(gone.joined.length === 0, `joined ${gone.joined.join(', ')}`);
+  const here = fakeSocket(COUNTER_ID);
+  await withOwnLive(null, [here], (live) => live.recheckSockets());
+  assert(here.joined.length > 0, 'a connected socket joined nothing');
+});
+
 check('the helper and customer sockets received nothing during the run', async () => {
   assert(heard.helperGot.length === 0, `helper heard ${heard.helperGot.length}`);
   assert(heard.customerGot.length === 0, `customer heard ${heard.customerGot.length}`);

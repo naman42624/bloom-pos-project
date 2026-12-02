@@ -120,6 +120,7 @@ async function recheckSockets(userId) {
   }
   let closed = 0;
   for (const socket of sockets) {
+    if (!socket.connected) continue; // went away while we read the database
     const user = byId.get(Number(socket.user.id));
     if (refusalFor(user)) {
       socket.disconnect(true);
