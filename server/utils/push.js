@@ -57,7 +57,7 @@ async function checkReceipts(pending) {
 
 /**
  * Sends messages to phones. Does nothing when DISABLE_PUSH=1.
- * @param {Object[]} messages - { to, title, body, data, priority: 'urgent'|'normal', notificationId, userId, alertKey }
+ * @param {Object[]} messages - { to, title, body, data, priority: 'urgent'|'normal', notificationId, toUserId, alertKey }
  */
 async function sendPush(messages) {
   if (process.env.DISABLE_PUSH === '1') return;
@@ -73,7 +73,7 @@ async function sendPush(messages) {
           title: m.title,
           body: m.body,
           sound: 'default',
-          data: { ...(m.data || {}), notificationId: m.notificationId ?? null, userId: m.userId ?? null, alert_key: m.alertKey ?? null, priority: urgent ? 'urgent' : 'normal' },
+          data: { ...(m.data || {}), notificationId: m.notificationId ?? null, toUserId: m.toUserId ?? null, alert_key: m.alertKey ?? null, priority: urgent ? 'urgent' : 'normal' },
         };
         if (urgent) { msg.channelId = 'urgent'; msg.priority = 'high'; }
         return msg;

@@ -606,6 +606,8 @@ check('helpers are refused outside their own routes', async () => {
     ['GET', '/stock'],
     ['GET', '/suppliers'],
     ['GET', '/notifications'],
+    ['POST', '/notifications/register-token'],
+    ['DELETE', '/notifications/unregister-token'],
     ['GET', '/settings'],
     ['PUT', '/auth/profile'],
   ];
@@ -628,6 +630,8 @@ check('helpers are refused outside their own routes', async () => {
   assert(reg.status === 200, `register status: ${reg.status}`);
   const mine = await api('GET', '/quick-sale/my-sales', helper.token);
   assert(mine.status !== 403, `my-sales must not be refused: ${mine.status}`);
+  const release = await api('POST', '/notifications/release-token', helper.token, { token: 'ExponentPushToken[verify-helpers-none]' });
+  assert(release.status === 200, `release-token: ${release.status}`);
   // Other roles are unaffected
   const ownerSales = await api('GET', '/sales?limit=1', owner.token);
   assert(ownerSales.status === 200, `owner GET /sales: ${ownerSales.status}`);

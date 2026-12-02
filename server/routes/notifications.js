@@ -2,7 +2,7 @@ const express = require('express');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
-const { sendPush: sendToPhones } = require('../utils/push');
+const { sendPush: sendToPhones, isExpoToken } = require('../utils/push');
 const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
 
 const router = express.Router();
@@ -49,7 +49,7 @@ async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'no
     const rowOf = new Map(rows.map((r) => [Number(r.userId), r.id]));
     // Not awaited: the caller must not wait for Expo. It catches its own errors.
     sendToPhones(tokens.map((t) => ({
-      to: t.token, title, body, data, priority, alertKey, userId: Number(t.user_id), notificationId: rowOf.get(Number(t.user_id)) ?? null,
+      to: t.token, title, body, data, priority, alertKey, toUserId: Number(t.user_id), notificationId: rowOf.get(Number(t.user_id)) ?? null,
     })));
   } catch (err) {
     console.error('push notification error:', err.message);
@@ -151,11 +151,29 @@ async function notifyByRole({ roles, locationId, title, body, type = 'general', 
 router.post('/register-token', authenticate, async (req, res) => {
   try {
     const { token, platform } = req.body || {};
-    if (!token || typeof token !== 'string' || token.length > 300) return res.status(400).json({ success: false, message: 'Token required' });
+    if (!isExpoToken(token) || token.length > 300) return res.status(400).json({ success: false, message: 'Token required' });
     await withTransaction(async (tx) => {
       await tx.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`push_token:${token}`);
       await tx.prepare('DELETE FROM push_tokens WHERE token = ?').run(token);
       await tx.prepare('INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?)').run(req.user.id, token, String(platform || 'expo').slice(0, 20));
+    });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ─── POST /api/notifications/release-token ───────────────────
+// Someone who gets no pushes (a helper) is now using this phone: it stops being
+// anyone else's. Holding the token is the proof, as in register-token. Helpers
+// may call this (HELPER_ROUTES).
+router.post('/release-token', authenticate, async (req, res) => {
+  try {
+    const { token } = req.body || {};
+    if (!isExpoToken(token) || token.length > 300) return res.status(400).json({ success: false, message: 'Token required' });
+    await withTransaction(async (tx) => {
+      await tx.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`push_token:${token}`);
+      await tx.prepare('DELETE FROM push_tokens WHERE token = ? AND user_id <> ?').run(token, req.user.id);
     });
     res.json({ success: true });
   } catch (err) {

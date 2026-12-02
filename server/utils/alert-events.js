@@ -72,7 +72,10 @@ function alertAssigned(riderId, deliveries) {
     if (!one) {
       const { pushToUsers } = require('../routes/notifications');
       await pushToUsers(await getDb(), [riderId], {
-        title, body: `${deliveries.length} deliveries`, data: { screen: 'Deliveries' }, priority: 'urgent',
+        title, body: `${deliveries.length} deliveries`, priority: 'urgent',
+        // So the phone knows which alerts it has sounded. Cut short: a push may
+        // hold 4 KB in all.
+        data: { screen: 'Deliveries', alert_keys: deliveries.slice(0, 60).map((d) => `assigned:${d.id}:${riderId}`) },
       });
     }
   });

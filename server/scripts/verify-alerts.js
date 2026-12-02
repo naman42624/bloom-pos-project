@@ -1041,6 +1041,31 @@ check('a phone token belongs to one person: it moves, and two at once never erro
   await db.prepare('DELETE FROM push_tokens WHERE token = ?').run(tok);
 });
 
+check('release-token takes a phone from everyone else; helpers may, and may not register or list', async () => {
+  const db = await getDb();
+  const tok = `ExponentPushToken[rel-${RUN}]`;
+  const holders = async () => (await db.prepare('SELECT user_id FROM push_tokens WHERE token = ?').all(tok)).map((r) => Number(r.user_id));
+  try {
+    assert((await tokenCall('POST', 'register-token', P.counter, { token: tok })).status === 200, 'register');
+    for (const bad of [undefined, '', 'nope', 5, ['x'], `ExponentPushToken[${'x'.repeat(400)}]`]) {
+      assert((await tokenCall('POST', 'release-token', P.helper, { token: bad })).status === 400, `release accepted ${bad}`);
+      assert((await tokenCall('POST', 'register-token', P.counter, { token: bad })).status === 400, `register accepted ${bad}`);
+    }
+    assert((await tokenCall('POST', 'release-token', { token: 'bad' }, { token: tok })).status === 401, 'no login');
+    assert((await tokenCall('POST', 'release-token', P.counter, { token: tok })).status === 200 && (await holders()).join() === String(P.counter.id), 'the caller lost their own');
+    const other = `ExponentPushToken[rel2-${RUN}]`;
+    await tokenCall('POST', 'register-token', P.manager, { token: other });
+    assert((await tokenCall('POST', 'release-token', P.helper, { token: tok })).status === 200, 'helper release');
+    assert((await holders()).length === 0, 'still on the old person');
+    assert((await tokenCall('POST', 'release-token', P.helper, { token: tok })).status === 200, 'again is fine');
+    assert((await db.prepare('SELECT COUNT(*) AS n FROM push_tokens WHERE token = ?').get(other)).n == 1, 'another phone was touched');
+    assert((await tokenCall('POST', 'register-token', P.helper, { token: tok })).status === 403, 'helper registered');
+    assert((await api('GET', '', P.helper)).status === 403, 'helper listed');
+  } finally {
+    await db.prepare("DELETE FROM push_tokens WHERE token IN (?, ?)").run(tok, `ExponentPushToken[rel2-${RUN}]`);
+  }
+});
+
 check('push: payload, batches, receipts, dead tokens and failures (stubbed)', async () => {
   const db = await getDb();
   for (const t of ['gone', 'rcptgone', 'live', 'bad1', 'bad2', 'bad3']) {
@@ -1055,7 +1080,7 @@ check('push: payload, batches, receipts, dead tokens and failures (stubbed)', as
   await db.prepare("DELETE FROM push_tokens WHERE token LIKE 'ExponentPushToken[pd-%'").run();
   assert(r.status === 0, `child: ${r.stdout}${r.stderr}`);
   const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT ')).slice(7));
-  assert(out.shape.length === 2, JSON.stringify(out.shape));
+  assert(out.shape.length === 2 && out.shape[0].data.userId === 99 && out.shape[0].data.toUserId === 5, JSON.stringify(out.shape));
   const [u, n] = out.shape;
   assert(u.sound === 'default' && u.channelId === 'urgent' && u.priority === 'high' && u.title === 'T' && u.body === 'B', JSON.stringify(u));
   assert(u.data.notificationId === 7 && u.data.alert_key === 'late:1' && u.data.priority === 'urgent' && u.data.screen === 'X', JSON.stringify(u.data));
@@ -1091,7 +1116,7 @@ check('routine calls push nothing to staff; urgent calls and customers are pushe
   assert(out.routineCustomer === 'customer', `routine customer: ${out.routineCustomer}`);
   assert(out.urgent === 'counter', `urgent: ${out.urgent}`);
   assert(out.noPush === '', `push: false pushed to ${out.noPush}`);
-  assert(out.batch === 'rider:2 deliveries:Deliveries', `batch pushed ${out.batch}`);
+  assert(out.batch === `rider:2 deliveries:Deliveries:${batchIds.map((id) => `assigned:${id}:${P.rider.id}`).join(':')}`, `batch pushed ${out.batch}`);
   assert(out.single === 'rider:To 12 Rose Lane:DeliveryDetail', `single pushed ${out.single}`);
   assert(out.direct === '', `pushToUsers from the spares reminder pushed to ${out.direct}`);
 });
@@ -1110,7 +1135,7 @@ async function pushChild() {
   await A.notifyUrgent({ event, id, userIds: [c], title: 'u', body: 'u', push: false }); out.noPush = await take();
   await N.pushToUsers(await getDb(), [c], { title: 'r', body: 'r' }); out.direct = await take();
   const E = require('../utils/alert-events');
-  const raw = async () => { await wait(200); return pushed.splice(0).flatMap((p) => p.messages.map((m) => `${/alert-test-(\w+)/.exec(m.to)[1]}:${m.body}:${m.data.screen}`)).join('|'); };
+  const raw = async () => { await wait(200); return pushed.splice(0).flatMap((p) => p.messages.map((m) => `${/alert-test-(\w+)/.exec(m.to)[1]}:${m.body}:${m.data.screen}${(m.data.alert_keys || []).map((k) => `:${k}`).join('')}`)).join('|'); };
   E.alertAssigned(r, dids.map((id) => ({ id, sale_id: 1, delivery_address: 'A' }))); await A.inBackground(() => {}); out.batch = await raw();
   E.alertAssigned(r, [{ id: dids[0], sale_id: 1, delivery_address: '12 Rose Lane' }]); await A.inBackground(() => {}); out.single = await raw();
   console.log(`RESULT ${JSON.stringify(out)}`);
@@ -1132,7 +1157,7 @@ async function detailChild() {
 
   let from = mark();
   await sendPush([
-    { to: tok('x1'), title: 'T', body: 'B', data: { screen: 'X' }, priority: 'urgent', notificationId: 7, alertKey: 'late:1' },
+    { to: tok('x1'), title: 'T', body: 'B', data: { screen: 'X', userId: 99 }, priority: 'urgent', toUserId: 5, notificationId: 7, alertKey: 'late:1' },
     { to: tok('x2'), title: 'T', body: 'B', priority: 'normal', notificationId: 8 },
   ]);
   out.shape = sends(from)[0].body;
@@ -1185,7 +1210,7 @@ async function detailChild() {
   await wait(200);
   const msg = sends(from).flatMap((c) => c.body).find((m) => m.to === tok('e2e'));
   const row = await db.prepare('SELECT id FROM notifications WHERE alert_key = ? AND user_id = ?').get(key, r);
-  out.e2e = msg && { notificationId: msg.data.notificationId, rowId: Number(row.id), userId: msg.data.userId, alert_key: msg.data.alert_key, priority: msg.data.priority, channelId: msg.channelId };
+  out.e2e = msg && { notificationId: msg.data.notificationId, rowId: Number(row.id), userId: msg.data.toUserId, alert_key: msg.data.alert_key, priority: msg.data.priority, channelId: msg.channelId };
   console.log(`RESULT ${JSON.stringify(out)}`);
   process.exit(0);
 }

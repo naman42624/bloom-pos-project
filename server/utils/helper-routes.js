@@ -18,6 +18,7 @@ const HELPER_ROUTES = [
   ['GET', /^\/api\/quick-sale\/my-sales\/?$/, 'own sales today'],
   ['GET', /^\/api\/helper-cash\/bags\/?$/, 'own cash bag (masked); handler returns only their own'],
   ['POST', /^\/api\/helper-cash\/bags\/\d+\/reveal\/?$/, 'own cash bag exact; handler refuses anyone else'],
+  ['POST', /^\/api\/notifications\/release-token\/?$/, 'stop the last person\'s phone alerts on this phone'],
 ];
 
 function isHelperRouteAllowed(method, fullPath) {
