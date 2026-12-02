@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useReducer, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../services/api';
+import { leavePush } from '../services/pushDevice';
 
 const AuthContext = createContext(null);
 
@@ -417,6 +418,10 @@ export function AuthProvider({ children }) {
   };
 
   const logout = async () => {
+    // Phone push first, while this session still works (3 s at most).
+    const leaving = api.token;
+    await leavePush();
+    if (api.token !== leaving) return; // someone else signed in meanwhile
     api.clearToken();
     try {
       await AsyncStorage.multiRemove([STORAGE_KEY_TOKEN, STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);

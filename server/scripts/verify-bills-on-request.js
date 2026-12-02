@@ -7,6 +7,7 @@
  * Usage: API_BASE_URL=http://localhost:3105/api DATABASE_URL=<local> \
  *   VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node scripts/verify-bills-on-request.js
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
 const inv = require('../utils/invoice-number');

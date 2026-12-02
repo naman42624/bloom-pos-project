@@ -1,10 +1,10 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const { getDb } = require('../config/database');
-const { getDb: getAsyncDb, withMoneyTx } = require('../config/database-async');
+const { getDb: getAsyncDb, withMoneyTx, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { createNotification, notifyByRole } = require('./notifications');
-const { nowLocal, todayStr, nowTimeStr } = require('../utils/time');
+const { nowLocal, todayStr } = require('../utils/time');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -15,9 +15,14 @@ const { hasOpenRegister, lockOpenRegister, registerClosedError, REGISTER_CLOSED_
 const { computeOrderStage, getStageFlags } = require('../utils/order-stage');
 const { sumCollectionsByMethod, codExceedsRemaining } = require('../utils/settlement-math');
 const { buildTrackingUrl } = require('../utils/tracking-token');
+const { alertAssigned, alertFailed, settleAlerts } = require('../utils/alert-events');
+const { lateDeliveriesSql, shopNow } = require('../utils/late-deliveries');
 const { setCheck, loadSaleForChecks } = require('../utils/load-checks');
 
 // Use todayStr() from time.js for timezone-aware date strings
+
+// False when this rider already had the delivery waiting for them.
+const isNewForRider = (d, riderId) => !(d.old_status === 'assigned' && Number(d.old_rider) === Number(riderId));
 
 // Generate unique settlement number: SETL-DDMMYY-{seq}
 async function generateSettlementNumber(db, locationId) {
@@ -316,30 +321,11 @@ router.get('/at-risk', authenticate, authorize('owner', 'manager', 'employee', '
     const db = await getAsyncDb();
     const { location_id } = req.query;
 
-    const today = todayStr();
-    const threshold = nowTimeStr();  // current shop-local time as HH:mm:ss
-
-    let sql = `
-      SELECT d.id as delivery_id, d.sale_id, d.scheduled_date, d.scheduled_time,
-             d.status as delivery_status, d.delivery_address, d.customer_name, d.customer_phone,
-             s.sale_number, s.status as order_status, s.order_type, s.grand_total,
-             'delivery' as type
-      FROM deliveries d
-      LEFT JOIN sales s ON d.sale_id = s.id
-      WHERE d.status IN ('pending', 'assigned')
-        AND s.status NOT IN ('ready', 'completed', 'cancelled')
-        AND d.scheduled_date IS NOT NULL
-        AND (
-          d.scheduled_date < ? OR
-          (d.scheduled_date = ? AND d.scheduled_time IS NOT NULL AND d.scheduled_time <= ?)
-        )
-    `;
-    const params = [today, today, threshold];
-
-    if (location_id) {
-      sql += ' AND d.location_id = ?';
-      params.push(parseInt(location_id));
-    }
+    const now = shopNow();
+    // The delivery half is shared with the late sweep (utils/late-deliveries.js)
+    const half = lateDeliveriesSql({ locationId: location_id ? parseInt(location_id) : undefined, now });
+    let { sql } = half;
+    const { params } = half;
 
     sql += `
       UNION ALL
@@ -357,7 +343,7 @@ router.get('/at-risk', authenticate, authorize('owner', 'manager', 'employee', '
           (s2.scheduled_date = ? AND s2.scheduled_time IS NOT NULL AND s2.scheduled_time <= ?)
         )
     `;
-    params.push(today, today, threshold);
+    params.push(now.date, now.date, now.time);
 
     if (location_id) {
       sql += ' AND s2.location_id = ?';
@@ -383,7 +369,7 @@ router.post(
   '/batch-assign',
   authenticate,
   authorize('owner', 'manager', 'counter_staff'),
-  (req, res, next) => {
+  async (req, res, next) => {
     try {
       const db = getDb();
       const { delivery_ids, delivery_partner_id } = req.body;
@@ -405,28 +391,34 @@ router.post(
       let assigned = 0;
       let skipped = 0;
 
-      const assignStmt = db.prepare(`
-        UPDATE deliveries 
-        SET delivery_partner_id = ?, status = 'assigned', assigned_by = ?, assigned_at = ?, 
-            batch_id = ?, failure_reason = NULL 
-        WHERE id = ? AND status IN ('pending', 'assigned', 'failed')
-      `);
-
-      const assignAll = db.transaction(() => {
-        for (const id of delivery_ids) {
-          const result = assignStmt.run(Number(delivery_partner_id), req.user.id, now, batchId, Number(id));
-          if (result.changes > 0) assigned++;
-          else skipped++;
+      // Each row is locked and read before it changes, so a delivery this
+      // rider already had is not alerted again. In id order, so two batches at
+      // once cannot block each other.
+      const changed = [];
+      await withTransaction(async (tx) => {
+        const assignStmt = tx.prepare(`
+          UPDATE deliveries d
+          SET delivery_partner_id = ?, status = 'assigned', assigned_by = ?, assigned_at = ?,
+              batch_id = ?, failure_reason = NULL,
+              late_alerted_at = CASE WHEN old.status = 'assigned' AND old.delivery_partner_id = ? THEN d.late_alerted_at ELSE NULL END
+          FROM (SELECT id, status, delivery_partner_id FROM deliveries WHERE id = ? FOR UPDATE) old
+          WHERE d.id = old.id AND d.status IN ('pending', 'assigned', 'failed')
+          RETURNING d.id, d.sale_id, d.delivery_address, old.status AS old_status, old.delivery_partner_id AS old_rider
+        `);
+        for (const id of delivery_ids.map(Number).sort((x, y) => x - y)) {
+          const row = await assignStmt.get(Number(delivery_partner_id), req.user.id, now, batchId, Number(delivery_partner_id), id);
+          if (row) { assigned++; changed.push(row); } else skipped++;
         }
       });
-
-      assignAll();
 
       res.json({
         success: true,
         message: `Assigned ${assigned} deliveries to ${partner.name}. ${skipped > 0 ? `${skipped} skipped (invalid status).` : ''}`,
         data: { batch_id: batchId, assigned, skipped, partner_name: partner.name },
       });
+
+      settleAlerts({ saleId: changed.map((d) => d.sale_id) });
+      alertAssigned(partner.id, changed.filter((d) => isNewForRider(d, partner.id)));
     } catch (err) { next(err); }
   }
 );
@@ -625,7 +617,7 @@ router.put(
   authenticate,
   authorize('owner', 'manager', 'counter_staff'),
   [body('delivery_partner_id').isInt().withMessage('Delivery partner ID required')],
-  (req, res, next) => {
+  async (req, res, next) => {
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
@@ -650,12 +642,17 @@ router.put(
       const partner = db.prepare("SELECT id, name FROM users WHERE id = ? AND role = 'delivery_partner' AND is_active = 1").get(delivery_partner_id);
       if (!partner) return res.status(404).json({ success: false, message: 'Delivery partner not found or inactive' });
 
-      db.prepare(`
-        UPDATE deliveries SET
+      // Locked and read before it changes, so two taps alert the rider once
+      const changed = await (await getAsyncDb()).prepare(`
+        UPDATE deliveries d SET
           delivery_partner_id = ?, status = 'assigned', assigned_by = ?, assigned_at = ?,
-          failure_reason = '', updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(delivery_partner_id, req.user.id, nowLocal(), delivery.id);
+          failure_reason = '',
+          late_alerted_at = CASE WHEN old.status = 'assigned' AND old.delivery_partner_id = ? THEN d.late_alerted_at ELSE NULL END, updated_at = CURRENT_TIMESTAMP
+        FROM (SELECT id, status, delivery_partner_id FROM deliveries WHERE id = ? FOR UPDATE) old
+        WHERE d.id = old.id AND d.status IN ('pending', 'assigned', 'failed', 'cancelled')
+        RETURNING d.id, d.sale_id, d.delivery_address, old.status AS old_status, old.delivery_partner_id AS old_rider
+      `).get(partner.id, req.user.id, nowLocal(), partner.id, delivery.id);
+      if (!changed) return res.status(409).json({ success: false, message: 'This delivery just changed. Refresh to see it.' });
 
       const updated = db.prepare(`
         SELECT d.*, u.name as partner_name FROM deliveries d
@@ -664,14 +661,8 @@ router.put(
 
       res.json({ success: true, data: updated });
 
-      // Notify delivery partner about new assignment
-      createNotification({
-        userIds: delivery_partner_id,
-        title: 'New Delivery Assigned',
-        body: `You have a new delivery to ${delivery.delivery_address || 'customer'}`,
-        type: 'delivery',
-        data: { deliveryId: delivery.id, screen: 'DeliveryDetail' },
-      });
+      settleAlerts({ saleId: delivery.sale_id });
+      if (isNewForRider(changed, partner.id)) alertAssigned(partner.id, [changed]);
     } catch (err) { next(err); }
   }
 );
@@ -762,6 +753,7 @@ router.put(
 
       const updated = db.prepare('SELECT * FROM deliveries WHERE id = ?').get(delivery.id);
       res.json({ success: true, data: updated });
+      settleAlerts({ saleId: delivery.sale_id });
     } catch (err) { next(err); }
   }
 );
@@ -914,6 +906,8 @@ router.put(
 
       res.json({ success: true, data: updated });
 
+      settleAlerts({ saleId: delivery.sale_id });
+
       // Notify customer about delivery completion
       const sale = db.prepare('SELECT customer_id, sale_number FROM sales WHERE id = ?').get(delivery.sale_id);
       if (sale?.customer_id) {
@@ -982,6 +976,8 @@ router.put(
 
       const updated = db.prepare('SELECT * FROM deliveries WHERE id = ?').get(delivery.id);
       res.json({ success: true, data: updated });
+      settleAlerts({ saleId: delivery.sale_id });
+      alertFailed(delivery, req.body.failure_reason, req.user.id);
     } catch (err) { next(err); }
   }
 );
@@ -1000,7 +996,7 @@ router.put('/:id(\\d+)/reattempt', authenticate, authorize('owner', 'manager', '
 
     db.prepare(`
       UPDATE deliveries
-      SET status = 'assigned', failure_reason = NULL, pickup_time = NULL, updated_at = CURRENT_TIMESTAMP
+      SET status = 'assigned', failure_reason = NULL, pickup_time = NULL, late_alerted_at = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(delivery.id);
 
@@ -1009,6 +1005,8 @@ router.put('/:id(\\d+)/reattempt', authenticate, authorize('owner', 'manager', '
 
     const updated = db.prepare('SELECT * FROM deliveries WHERE id = ?').get(delivery.id);
     res.json({ success: true, data: updated, message: 'Delivery reset for reattempt' });
+    settleAlerts({ saleId: delivery.sale_id });
+    alertAssigned(delivery.delivery_partner_id, [delivery]);
   } catch (err) { next(err); }
 });
 
@@ -1175,6 +1173,7 @@ router.put('/:id(\\d+)/cancel', authenticate, authorize('owner', 'manager', 'cou
     await cancelTx();
     const updated = db.prepare('SELECT * FROM deliveries WHERE id = ?').get(delivery.id);
     res.json({ success: true, data: updated, message: 'Delivery cancelled' });
+    settleAlerts({ saleId: delivery.sale_id });
   } catch (err) { next(err); }
 });
 
@@ -1614,6 +1613,7 @@ router.put(
       markReadyTx();
 
       res.json({ success: true, message: 'Order marked as ready for pickup' });
+      settleAlerts({ saleId: sale.id });
     } catch (err) {
       const msg = String(err?.message || '');
       if (msg.toLowerCase().includes('insufficient')) {
@@ -1742,6 +1742,7 @@ router.put(
       await pickupTx();
 
       res.json({ success: true, message: 'Order picked up by customer' });
+      settleAlerts({ saleId: sale.id });
     } catch (err) {
       if (err.message.includes('Balance due') || err.message.includes('Only manager') || err.message.includes("Register isn't open")) {
         return res.status(400).json({ success: false, message: err.message });

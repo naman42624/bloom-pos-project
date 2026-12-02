@@ -9,6 +9,7 @@
  * puts the Km rate rows back as they were.
  * Usage: source test-env.sh; node server/scripts/verify-rider-km.js
  */
+require('./lib/alert-cleanup');
 require('dotenv').config();
 const jwt = require('jsonwebtoken');
 const { getDb } = require('../config/database-async');

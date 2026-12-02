@@ -11,6 +11,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node server/scripts/verify-order-flows.js
  */
+require('./lib/alert-cleanup');
 require('dotenv').config();
 const { getDb } = require('../config/database-async');
 const { assertOwnRegister, refuseIfRegisterOpen } = require('./lib/verify-harness');
@@ -20,6 +21,7 @@ const TEST_LOCATION_ID = 4; // "Test Loc" — the project's established scratch 
 
 const checks = [];
 const createdSaleIds = [];
+require('./lib/alert-cleanup').trackSales(createdSaleIds);
 const createdUserIds = [];
 
 function check(name, fn) {

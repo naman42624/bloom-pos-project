@@ -132,7 +132,6 @@ import HelperMySalesScreen from '../screens/helper/MySalesScreen';
 import NotificationBell from '../components/NotificationBell';
 import SwitchUserButton from '../components/SwitchUserButton';
 import HeaderActions from '../components/HeaderActions';
-import usePushNotifications from '../hooks/usePushNotifications';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Colors, FontSize, Spacing } from '../constants/theme';
@@ -815,9 +814,6 @@ function StaffTabs() {
     user,
     enabled: !isExpoGo && !!user && user.role === 'delivery_partner',
   });
-
-  // Push notifications
-  usePushNotifications(isExpoGo);
 
   return (
     <Tab.Navigator

@@ -4,6 +4,7 @@ const { getDb } = require('../config/database');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { safeParseJSON } = require('../utils/json');
+const { recheckSockets } = require('../utils/live');
 
 const router = express.Router();
 const { GSTIN_RE } = require('../utils/gst-settings');
@@ -397,6 +398,8 @@ router.post(
       });
       tx();
 
+      for (const userId of req.body.user_ids) recheckSockets(parseInt(userId)).catch(() => {});
+
       res.json({
         success: true,
         message: 'Users assigned to location successfully',
@@ -434,6 +437,8 @@ router.post(
         }
       });
       tx();
+
+      for (const userId of req.body.user_ids) recheckSockets(parseInt(userId)).catch(() => {});
 
       res.json({
         success: true,

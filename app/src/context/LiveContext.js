@@ -8,7 +8,7 @@ import { socketRetryDelay } from '../utils/liveRefreshRules';
 const LIVE_ROLES = ['owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'];
 
 const noopSubscribe = () => () => {};
-const OUTSIDE = { subscribe: noopSubscribe, connected: false, reconnectCount: 0 };
+const OUTSIDE = { subscribe: noopSubscribe, subscribeNotifications: noopSubscribe, connected: false, reconnectCount: 0 };
 
 const LiveContext = createContext(OUTSIDE);
 
@@ -17,12 +17,19 @@ export function LiveProvider({ children }) {
   const role = user?.role;
   const wanted = !!(isAuthenticated && token && LIVE_ROLES.includes(role));
   const listeners = useRef(new Set());
+  const noteListeners = useRef(new Set());
   const [connected, setConnected] = useState(false);
   const [reconnectCount, setReconnectCount] = useState(0);
 
   const subscribe = useCallback((fn) => {
     listeners.current.add(fn);
     return () => { listeners.current.delete(fn); };
+  }, []);
+
+  // Messages meant for this person: an alert, { cleared: key } or { refresh: true }.
+  const subscribeNotifications = useCallback((fn) => {
+    noteListeners.current.add(fn);
+    return () => { noteListeners.current.delete(fn); };
   }, []);
 
   // Keyed on the token: a PIN staff switch closes the old socket and opens a new one.
@@ -67,6 +74,11 @@ export function LiveProvider({ children }) {
         try { fn(payload); } catch (e) { /* one bad listener must not stop the rest */ }
       });
     });
+    socket.on('live:notification', (payload) => {
+      noteListeners.current.forEach((fn) => {
+        try { fn(payload); } catch (e) { /* one bad listener must not stop the rest */ }
+      });
+    });
     return () => {
       clearRetry();
       socket.removeAllListeners();
@@ -75,7 +87,7 @@ export function LiveProvider({ children }) {
     };
   }, [wanted, token]);
 
-  const value = useMemo(() => ({ subscribe, connected, reconnectCount }), [subscribe, connected, reconnectCount]);
+  const value = useMemo(() => ({ subscribe, subscribeNotifications, connected, reconnectCount }), [subscribe, subscribeNotifications, connected, reconnectCount]);
   return <LiveContext.Provider value={value}>{children}</LiveContext.Provider>;
 }
 

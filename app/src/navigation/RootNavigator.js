@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { View, StyleSheet, Platform } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -8,7 +8,14 @@ import MainNavigator from './MainNavigator';
 import LockScreen from '../screens/LockScreen';
 import LoadingScreen from '../components/LoadingScreen';
 import useIdleLock from '../hooks/useIdleLock';
+import usePushNotifications from '../hooks/usePushNotifications';
+import { flushTaps } from '../services/pushDevice';
+import { SafeAreaInsetsContext, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LiveProvider } from '../context/LiveContext';
+import { AlertProvider, useAlerts } from '../context/AlertContext';
+import UrgentAlertBanner from '../components/UrgentAlertBanner';
+import { armChime } from '../utils/chime';
+import { navigationRef } from './navigationRef';
 
 const LockStack = createNativeStackNavigator();
 
@@ -18,6 +25,30 @@ function LockedNavigator() {
       <LockStack.Screen name="Lock" component={LockScreen} />
       <LockStack.Screen name="Login" component={AuthNavigator} />
     </LockStack.Navigator>
+  );
+}
+
+// Phone push, beside the app so alerts coming and going never redraw it.
+function PhonePush() {
+  usePushNotifications();
+  return null;
+}
+
+// The urgent banner, then the app below it: the banner pushes the app down
+// instead of covering it. It already keeps clear of the notch, so while it
+// shows the app below must not leave that space a second time.
+function BelowBanner({ locked, children }) {
+  const insets = useSafeAreaInsets();
+  const { list, active } = useAlerts();
+  const shown = active && (locked || list.length > 0);
+  const below = useMemo(() => (shown ? { ...insets, top: 0 } : insets), [shown, insets]);
+  return (
+    <>
+      {shown ? <UrgentAlertBanner locked={locked} /> : null}
+      <SafeAreaInsetsContext.Provider value={below}>
+        <View style={{ flex: 1 }}>{children}</View>
+      </SafeAreaInsetsContext.Provider>
+    </>
   );
 }
 
@@ -50,6 +81,9 @@ export default function RootNavigator() {
     };
   }, [idleLockEnabled, bump]);
 
+  // Web: the first tap (sign-in and PIN taps too) lets the alert sound play.
+  useEffect(() => armChime(), []);
+
   if (isLoading) {
     return <LoadingScreen message="Starting Flower point..." />;
   }
@@ -76,6 +110,10 @@ export default function RootNavigator() {
         </NavigationContainer>
       ) : (
         <LiveProvider>
+          {/* Keyed by person: a PIN switch starts with no alerts and no sound. */}
+          <AlertProvider key={`alerts-${user?.id}`}>
+          <PhonePush />
+          <BelowBanner locked={locked}>
           {/* MainNavigator stays mounted through a lock, instead of being
               swapped out for LockedNavigator — locking used to UNMOUNT
               whatever screen was active, wiping any in-progress local
@@ -93,7 +131,7 @@ export default function RootNavigator() {
               key changes and React remounts MainNavigator from scratch —
               so the next person never inherits a stranger's half-typed
               order or sees data they shouldn't (2026-09-01). */}
-          <NavigationContainer key={`main-${user?.id}`} onStateChange={bump}>
+          <NavigationContainer ref={navigationRef} key={`main-${user?.id}`} onStateChange={bump} onReady={flushTaps}>
             <MainNavigator />
           </NavigationContainer>
           {locked && (
@@ -103,6 +141,8 @@ export default function RootNavigator() {
               </NavigationContainer>
             </View>
           )}
+          </BelowBanner>
+          </AlertProvider>
         </LiveProvider>
       )}
     </View>

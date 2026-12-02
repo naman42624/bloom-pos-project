@@ -4,6 +4,7 @@ const { getDb } = require('../config/database');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { createNotification, notifyByRole } = require('./notifications');
+const { settleAlerts } = require('../utils/alert-events');
 const { todayStr: localToday, nowLocal } = require('../utils/time');
 const { safeParseJSON } = require('../utils/json');
 
@@ -815,6 +816,7 @@ router.put(
 
       completeTx();
       res.json({ success: true, message: 'Task completed' });
+      settleAlerts({ saleId: task.sale_id });
 
       // Check for low stock alerts after material deduction (BATCHED)
       try {

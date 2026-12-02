@@ -4,6 +4,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node scripts/verify-staff-sales.js
  */
+require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 
 const { check, api, loginOwner, openRegister, assert, getDb, TEST_LOCATION_ID } = h;

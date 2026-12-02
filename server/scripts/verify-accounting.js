@@ -14,6 +14,7 @@
  * settings it changes, even after a failed check. An interrupted run is
  * cleaned up by the next one (journal file below).
  */
+require('./lib/alert-cleanup');
 const fs = require('fs');
 const path = require('path');
 const jwt = require('jsonwebtoken');

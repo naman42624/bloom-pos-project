@@ -10,6 +10,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node server/scripts/verify-order-requests.js
  */
+require('./lib/alert-cleanup');
 require('dotenv').config();
 const { getDb } = require('../config/database-async');
 

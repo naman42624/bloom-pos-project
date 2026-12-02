@@ -2,6 +2,7 @@ const express = require('express');
 const { withTransaction, getDb } = require('../config/database-async');
 const { todayStr, shopDayRangeUtc } = require('../utils/time');
 const { authenticate, authorize } = require('../middleware/auth');
+const { settleAlerts } = require('../utils/alert-events');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
 const { lockBag } = require('../utils/helper-bags');
 const { readQuickSaleBill } = require('../utils/gst-settings');
@@ -131,6 +132,7 @@ router.post(
 
       if (outcome.code) return res.status(outcome.code).json({ success: false, message: outcome.message });
       res.json({ success: true, data: outcome.data });
+      settleAlerts({ saleId: outcome.data.id });
     } catch (err) {
       if (err && err.registerClosed) {
         const msg = req.user.role === 'helper' ? HELPER_NOT_YOURS_MESSAGE : 'The register was just closed. Open it again, then undo.';

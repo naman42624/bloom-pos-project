@@ -9,6 +9,7 @@
  *
  * Usage: VERIFY_OWNER_PHONE=... VERIFY_OWNER_PASSWORD=... node server/scripts/verify-register-expenses.js
  */
+require('./lib/alert-cleanup');
 require('dotenv').config();
 const { getDb } = require('../config/database-async');
 const { todayStr } = require('../utils/time'); // shop-local (IST) date, not UTC
