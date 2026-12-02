@@ -49,7 +49,7 @@ async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'no
     const rowOf = new Map(rows.map((r) => [Number(r.userId), r.id]));
     // Not awaited: the caller must not wait for Expo. It catches its own errors.
     sendToPhones(tokens.map((t) => ({
-      to: t.token, title, body, data, priority, alertKey, notificationId: rowOf.get(Number(t.user_id)) ?? null,
+      to: t.token, title, body, data, priority, alertKey, userId: Number(t.user_id), notificationId: rowOf.get(Number(t.user_id)) ?? null,
     })));
   } catch (err) {
     console.error('push notification error:', err.message);

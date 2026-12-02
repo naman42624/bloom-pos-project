@@ -1070,7 +1070,7 @@ check('push: payload, batches, receipts, dead tokens and failures (stubbed)', as
   assert(out.throwOk === true && out.htmlOk === true, 'a failed call threw');
   assert(JSON.stringify(out.receiptBatches) === JSON.stringify([1000, 500]), `receipt batches ${out.receiptBatches}`);
   assert(out.disabled === 0, `DISABLE_PUSH=1 made ${out.disabled} calls`);
-  assert(out.e2e && out.e2e.notificationId === out.e2e.rowId && out.e2e.alert_key === key && out.e2e.priority === 'urgent' && out.e2e.channelId === 'urgent', JSON.stringify(out.e2e));
+  assert(out.e2e && out.e2e.notificationId === out.e2e.rowId && out.e2e.userId === P.rider.id && out.e2e.alert_key === key && out.e2e.priority === 'urgent' && out.e2e.channelId === 'urgent', JSON.stringify(out.e2e));
 });
 
 check('routine calls push nothing to staff; urgent calls and customers are pushed (stubbed)', async () => {
@@ -1185,7 +1185,7 @@ async function detailChild() {
   await wait(200);
   const msg = sends(from).flatMap((c) => c.body).find((m) => m.to === tok('e2e'));
   const row = await db.prepare('SELECT id FROM notifications WHERE alert_key = ? AND user_id = ?').get(key, r);
-  out.e2e = msg && { notificationId: msg.data.notificationId, rowId: Number(row.id), alert_key: msg.data.alert_key, priority: msg.data.priority, channelId: msg.channelId };
+  out.e2e = msg && { notificationId: msg.data.notificationId, rowId: Number(row.id), userId: msg.data.userId, alert_key: msg.data.alert_key, priority: msg.data.priority, channelId: msg.channelId };
   console.log(`RESULT ${JSON.stringify(out)}`);
   process.exit(0);
 }
