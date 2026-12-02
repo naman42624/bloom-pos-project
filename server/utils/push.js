@@ -11,21 +11,36 @@ const EXPO_TOKEN = /^Expo(nent)?PushToken\[.+\]$/;
 
 const isExpoToken = (t) => typeof t === 'string' && EXPO_TOKEN.test(t);
 
-// Asks Expo; returns the parsed answer, or null when the call failed or the
-// answer was not JSON.
+// Text from Expo that is safe to log: short, and never a push token.
+const safeText = (v) => (typeof v === 'string' ? v : '').replace(/Expo(nent)?PushToken(\[[^\]\s]*\]?)?/g, '[token]').slice(0, 200);
+
+// Asks Expo; returns { status, json } (json is null when the answer was not
+// JSON, already logged), or null when the call itself failed (logged too).
 async function post(url, payload) {
+  let resp;
   try {
-    const resp = await fetch(url, {
+    resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(payload),
     });
-    const json = await resp.json();
-    return json && typeof json === 'object' ? json : null;
   } catch (err) {
-    console.error('push: Expo call failed:', err.message);
+    console.error('push: Expo call failed:', safeText(err.message));
     return null;
   }
+  try {
+    const json = await resp.json();
+    if (json && typeof json === 'object') return { status: resp.status, json };
+  } catch { /* logged below */ }
+  console.error(`push: Expo's answer was not JSON (HTTP ${resp.status})`);
+  return { status: resp.status, json: null };
+}
+
+const firstError = (json) => (Array.isArray(json.errors) && json.errors[0] && typeof json.errors[0] === 'object' ? json.errors[0] : {});
+
+function logRefused(what, { status, json }) {
+  const e = firstError(json);
+  console.error(`push: Expo refused the ${what} (HTTP ${status}) ${safeText(e.code) || safeText(e.message) || 'no reason given'}`);
 }
 
 async function dropToken(token) {
@@ -42,17 +57,74 @@ async function checkReceipts(pending) {
   for (let i = 0; i < pending.length; i += RECEIPT_BATCH) {
     const batch = pending.slice(i, i + RECEIPT_BATCH);
     const answer = await post(RECEIPTS_URL, { ids: batch.map((p) => p.id) });
-    const receipts = answer && answer.data && typeof answer.data === 'object' ? answer.data : null;
-    if (!receipts) continue;
+    if (!answer || !answer.json) continue;
+    const receipts = answer.json.data && typeof answer.json.data === 'object' ? answer.json.data : null;
+    if (!receipts) { logRefused('receipts request', answer); continue; }
     const seen = new Set();
     for (const p of batch) {
       const r = receipts[p.id];
       if (!r || r.status !== 'error') continue;
       const code = r.details && r.details.error;
       if (code === 'DeviceNotRegistered') await dropToken(p.token);
-      else if (!seen.has(code || r.message)) { seen.add(code || r.message); console.error(`push: receipt error ${code || ''} ${r.message || ''}`.trim()); }
+      else if (!seen.has(code || r.message)) { seen.add(code || r.message); console.error(`push: receipt error ${safeText(code)} ${safeText(r.message)}`.trim()); }
     }
   }
+}
+
+function toExpo(m) {
+  const urgent = m.priority === 'urgent';
+  const msg = {
+    to: m.to,
+    title: m.title,
+    body: m.body,
+    sound: 'default',
+    data: { ...(m.data || {}), notificationId: m.notificationId ?? null, toUserId: m.toUserId ?? null, alert_key: m.alertKey ?? null, priority: urgent ? 'urgent' : 'normal' },
+  };
+  if (urgent) { msg.channelId = 'urgent'; msg.priority = 'high'; }
+  return msg;
+}
+
+// Expo's { "@account/project": [tokens] } as a list of batches, one per
+// project. Null when the details are not in that shape.
+function byProject(batch, details) {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
+  const lists = Object.values(details);
+  if (lists.length === 0 || !lists.every((l) => Array.isArray(l) && l.every((t) => typeof t === 'string'))) return null;
+  const groupOf = new Map();
+  lists.forEach((l, i) => l.forEach((t) => { if (!groupOf.has(t)) groupOf.set(t, i); }));
+  const groups = lists.map((_, i) => batch.filter((m) => groupOf.get(m.to) === i)).filter((g) => g.length > 0);
+  return { groups, lost: batch.filter((m) => !groupOf.has(m.to)).length };
+}
+
+// One request. Returns the accepted tickets as [{ id, token }]. When phones of
+// several Expo projects are mixed, each project is sent on its own, once.
+async function sendBatch(batch, maySplit = true) {
+  const answer = await post(SEND_URL, batch.map(toExpo));
+  if (!answer || !answer.json) return [];
+  const pending = [];
+  const tickets = Array.isArray(answer.json.data) ? answer.json.data : null;
+  if (!tickets) {
+    logRefused('send request', answer);
+    const e = firstError(answer.json);
+    if (!maySplit || e.code !== 'PUSH_TOO_MANY_EXPERIENCE_IDS') return pending;
+    const split = byProject(batch, e.details);
+    if (!split) { console.error('push: Expo did not say which project each phone belongs to; nothing resent'); return pending; }
+    if (split.lost > 0) console.error(`push: ${split.lost} message(s) not sent, no project given for the phone`);
+    for (const group of split.groups) pending.push(...await sendBatch(group, false));
+    return pending;
+  }
+  const seen = new Set();
+  for (let j = 0; j < tickets.length && j < batch.length; j++) {
+    const t = tickets[j];
+    if (!t) continue;
+    if (t.status === 'ok' && t.id) pending.push({ id: t.id, token: batch[j].to });
+    else if (t.status === 'error') {
+      const code = t.details && t.details.error;
+      if (code === 'DeviceNotRegistered') await dropToken(batch[j].to);
+      else if (!seen.has(code || t.message)) { seen.add(code || t.message); console.error(`push: ticket error ${safeText(code)} ${safeText(t.message)}`.trim()); }
+    }
+  }
+  return pending;
 }
 
 /**
@@ -65,33 +137,7 @@ async function sendPush(messages) {
     const wanted = (messages || []).filter((m) => m && isExpoToken(m.to));
     const pending = [];
     for (let i = 0; i < wanted.length; i += SEND_BATCH) {
-      const batch = wanted.slice(i, i + SEND_BATCH);
-      const body = batch.map((m) => {
-        const urgent = m.priority === 'urgent';
-        const msg = {
-          to: m.to,
-          title: m.title,
-          body: m.body,
-          sound: 'default',
-          data: { ...(m.data || {}), notificationId: m.notificationId ?? null, toUserId: m.toUserId ?? null, alert_key: m.alertKey ?? null, priority: urgent ? 'urgent' : 'normal' },
-        };
-        if (urgent) { msg.channelId = 'urgent'; msg.priority = 'high'; }
-        return msg;
-      });
-      const answer = await post(SEND_URL, body);
-      const tickets = answer && Array.isArray(answer.data) ? answer.data : null;
-      if (!tickets) continue;
-      const seen = new Set();
-      for (let j = 0; j < tickets.length && j < batch.length; j++) {
-        const t = tickets[j];
-        if (!t) continue;
-        if (t.status === 'ok' && t.id) pending.push({ id: t.id, token: batch[j].to });
-        else if (t.status === 'error') {
-          const code = t.details && t.details.error;
-          if (code === 'DeviceNotRegistered') await dropToken(batch[j].to);
-          else if (!seen.has(code || t.message)) { seen.add(code || t.message); console.error(`push: ticket error ${code || ''} ${t.message || ''}`.trim()); }
-        }
-      }
+      pending.push(...await sendBatch(wanted.slice(i, i + SEND_BATCH)));
     }
     if (pending.length > 0) {
       const delay = Number(process.env.PUSH_RECEIPT_DELAY_MS) || RECEIPT_DELAY_MS;

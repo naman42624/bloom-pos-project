@@ -21,6 +21,18 @@ if (PUSH_CHILD) {
     expo.calls.push({ url: String(url), body });
     if (expo.mode === 'throw') throw new Error('test: network is down');
     if (expo.mode === 'html') return { ok: true, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+    const refused = (errors, status = 400) => ({ ok: false, status, json: async () => ({ errors }) });
+    if (expo.mode === 'html502') return { ok: false, status: 502, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+    if (expo.mode === 'refuse') return refused([{ code: 'SOME_REFUSAL', message: 'no' }]);
+    if (expo.mode === 'refuseMessage') return refused([{ message: 'bad ExponentPushToken[pd-secret] here' }], 429);
+    if (expo.mode === 'refuseOdd') return refused([null], 500);
+    if (expo.mode === 'projects' && String(url).endsWith('/send') && expo.details !== undefined) {
+      const details = expo.details; expo.details = undefined;
+      return refused([{ code: 'PUSH_TOO_MANY_EXPERIENCE_IDS', message: 'many', details }]);
+    }
+    if (expo.mode === 'projects' && String(url).endsWith('/send') && expo.refuseAgain && expo.refuseAgain.test(body[0].to)) {
+      return refused([{ code: 'PUSH_TOO_MANY_EXPERIENCE_IDS', message: 'many', details: { '@a/z': body.map((m) => m.to) } }]);
+    }
     if (String(url).endsWith('/send')) {
       return { ok: true, json: async () => ({ data: body.map((m) => (/pd-bad/.test(m.to)
         ? { status: 'error', message: 'rate', details: { error: 'MessageRateExceeded' } }
@@ -1068,7 +1080,7 @@ check('release-token takes a phone from everyone else; helpers may, and may not 
 
 check('push: payload, batches, receipts, dead tokens and failures (stubbed)', async () => {
   const db = await getDb();
-  for (const t of ['gone', 'rcptgone', 'live', 'bad1', 'bad2', 'bad3']) {
+  for (const t of ['gone', 'rcptgone', 'gone-b', 'rcptgone-b', 'live', 'bad1', 'bad2', 'bad3']) {
     await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(P.counter.id, `ExponentPushToken[pd-${t}]`);
   }
   await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(P.rider.id, 'ExponentPushToken[pd-e2e]');
@@ -1092,6 +1104,19 @@ check('push: payload, batches, receipts, dead tokens and failures (stubbed)', as
   assert(out.gone === false && out.live === true, `ticket pruning: gone present ${out.gone}, live present ${out.live}`);
   assert(out.rcptgoneBefore === true && out.rcptgoneAfter === false, `receipt pruning ${out.rcptgoneBefore} ${out.rcptgoneAfter}`);
   assert(out.badLogs === 1 && out.badKept === 3, `other errors: logged ${out.badLogs}, kept ${out.badKept}`);
+  const said = (list, re) => list.filter((e) => re.test(e)).length;
+  for (const k of ['refuse', 'rcptRefuse']) assert(out[k].length === 1 && said(out[k], /400.*SOME_REFUSAL/) === 1, `${k}: ${out[k]}`);
+  assert(said(out.refuseMessage, /429.*bad/) === 1, `refuseMessage: ${out.refuseMessage}`);
+  assert(said(out.refuseOdd, /500/) === 1, `refuseOdd: ${out.refuseOdd}`);
+  assert(said(out.html502, /502/) === 1 && said(out.rcptHtml, /502/) === 1, `html: ${out.html502} ${out.rcptHtml}`);
+  const pr = out.projects;
+  assert(JSON.stringify(pr.sends.map((x) => x.map((t) => t.replace(/.*pd-|\]/g, '')))) === JSON.stringify([
+    ['live', 'gone-b', 'a1', 'lost', 'rcptgone-b'], ['live', 'a1'], ['gone-b', 'rcptgone-b']]), `by project: ${JSON.stringify(pr.sends)}`);
+  assert(pr.goneB === false && pr.rcptgoneB === false && pr.live === true, `projects pruning ${JSON.stringify(pr)}`);
+  assert(pr.receiptIds === 3 && said(pr.logs, /(^|\D)1 .*no project/) === 1 && said(pr.logs, /PUSH_TOO_MANY/) === 1, `projects logs ${pr.logs} ${pr.receiptIds}`);
+  assert(out.again.sends === 3 && said(out.again.logs, /PUSH_TOO_MANY/) === 2 && out.again.rest === true, `refused again ${JSON.stringify(out.again)}`);
+  assert(out.malformed.every((m) => m.sends === 1 && m.logs === 2), `malformed ${JSON.stringify(out.malformed)}`);
+  assert(out.leaks === 0, `${out.leaks} log lines carry a push token`);
   assert(out.throwOk === true && out.htmlOk === true, 'a failed call threw');
   assert(JSON.stringify(out.receiptBatches) === JSON.stringify([1000, 500]), `receipt batches ${out.receiptBatches}`);
   assert(out.disabled === 0, `DISABLE_PUSH=1 made ${out.disabled} calls`);
@@ -1191,6 +1216,48 @@ async function detailChild() {
     expo.mode = 'throw'; await sendPush([{ to: tok('live'), title: 'T', body: 'B' }]); out.throwOk = true;
     expo.mode = 'html'; await sendPush([{ to: tok('live'), title: 'T', body: 'B' }]); out.htmlOk = true;
   } finally { console.error = was; expo.mode = 'ok'; }
+
+  // Refused requests: said in the log, never thrown, never with a token.
+  const allLogs = [];
+  const logged = async (fn) => {
+    const got = []; const before = console.error; console.error = (...a) => got.push(a.map(String).join(' '));
+    try { await fn(); } finally { console.error = before; expo.mode = 'ok'; }
+    allLogs.push(...got);
+    return got;
+  };
+  const m1 = (t) => ({ to: tok(t), title: t, body: 'B' });
+  const later = async (mode) => { await sendPush([m1('live')]); expo.mode = mode; await wait(200); };
+  for (const mode of ['refuse', 'refuseMessage', 'refuseOdd', 'html502']) out[mode] = await logged(async () => { expo.mode = mode; await sendPush([m1('live')]); });
+  out.rcptRefuse = await logged(() => later('refuse'));
+  out.rcptHtml = await logged(() => later('html502'));
+
+  // Phones of two projects in one request: one request per project, once.
+  const split = { '@a/one': [tok('live'), tok('a1')], '@b/two': [tok('rcptgone-b'), tok('gone-b')] };
+  from = mark();
+  const logs = await logged(async () => {
+    expo.mode = 'projects'; expo.details = split;
+    await sendPush(['live', 'gone-b', 'a1', 'lost', 'rcptgone-b'].map(m1));
+    await wait(250);
+  });
+  out.projects = {
+    sends: sends(from).map((c) => c.body.map((m) => m.to)), logs, receiptIds: receipts(from).flatMap((c) => c.body.ids).length,
+    goneB: await present('gone-b'), rcptgoneB: await present('rcptgone-b'), live: await present('live'),
+  };
+  from = mark();
+  const againLogs = await logged(async () => {
+    expo.mode = 'projects'; expo.details = split; expo.refuseAgain = /a1|live/;
+    await sendPush(['live', 'a1', 'gone-b'].map(m1));
+    await wait(150);
+  });
+  expo.refuseAgain = null;
+  out.again = { sends: sends(from).length, logs: againLogs, rest: sends(from).some((c) => c.body.length === 1 && c.body[0].to === tok('gone-b')) };
+  out.malformed = [];
+  for (const details of [null, 'x', [], {}, { '@a/one': 'x' }, { '@a/one': [1, null] }]) {
+    from = mark();
+    const l = await logged(async () => { expo.mode = 'projects'; expo.details = details; await sendPush([m1('live')]); });
+    out.malformed.push({ sends: sends(from).length, logs: l.length });
+  }
+  out.leaks = allLogs.filter((e) => /pd-/.test(e)).length;
 
   from = mark();
   await sendPush(Array.from({ length: 1500 }, (_, i) => ({ to: `ExponentPushToken[pd-big${i}]`, title: 'T', body: 'B' })));
