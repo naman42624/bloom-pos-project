@@ -21,6 +21,7 @@ const TEST_LOCATION_ID = 4; // "Test Loc" — the project's established scratch 
 
 const checks = [];
 const createdSaleIds = [];
+require('./lib/alert-cleanup').trackSales(createdSaleIds);
 const createdUserIds = [];
 
 function check(name, fn) {

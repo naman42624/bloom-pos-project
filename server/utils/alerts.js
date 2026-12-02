@@ -68,16 +68,26 @@ async function clearAlerts(keys) {
 
 // Alert work runs after the response, one job at a time in the order it was
 // asked for, so a clear can never overtake the alert it is clearing. A failed
-// job is logged; the next one still runs.
+// job is logged; the next one still runs. A job stuck for 30 s is given up on
+// (and logged), so it cannot hold back every later alert.
+const JOB_LIMIT_MS = 30 * 1000;
 let queue = Promise.resolve();
-function inBackground(job) {
-  const run = queue.then(job).catch((err) => { console.error('alert work failed:', err.message); });
+function inBackground(job, limitMs = JOB_LIMIT_MS) {
+  const run = queue.then(() => {
+    let timer;
+    const stuck = new Promise((resolve) => {
+      timer = setTimeout(() => { console.error(`alert work stuck for ${limitMs / 1000}s, moving on`); resolve(undefined); }, limitMs);
+      timer.unref();
+    });
+    return Promise.race([Promise.resolve().then(job), stuck]).finally(() => clearTimeout(timer));
+  }).catch((err) => { console.error('alert work failed:', err.message); });
   queue = run;
   return run;
 }
 
 /**
- * Writes one urgent alert and sends it. Never throws.
+ * Writes one urgent alert and sends it. Never throws; resolves to true when
+ * the alert was saved (or there was nobody to tell), false when it was not.
  * @param {string} opts.event - one of URGENT_EVENTS; with opts.id it makes the alert_key
  * @param {number|string} opts.id - sale, request or delivery id
  * @param {number[]} [opts.userIds] - named people only (the rider); otherwise the
@@ -90,14 +100,14 @@ async function notifyUrgent({ event, id, locationId, title, body, data = {}, exc
     const personal = event === 'assigned';
     if (!type || id === undefined || id === null || id === '' || (personal && (!userIds || !/^\d+$/.test(String(id))))) {
       console.error(`notifyUrgent: not sent, event ${event} id ${id}`);
-      return;
+      return false;
     }
     // Loaded here because routes/notifications.js uses this file too.
     const { createNotification, notifyByRole } = require('../routes/notifications');
     const alert = { title, body, type, data, priority: 'urgent', alertKey: `${event}:${id}`, chime };
     if (userIds) {
       const wanted = cleanIds(userIds);
-      if (wanted.length === 0) return;
+      if (wanted.length === 0) return true;
       const db = await getDb();
       const people = await db.prepare(
         `SELECT id FROM users WHERE is_active = 1 AND id IN (${wanted.map(() => '?').join(',')}) AND role IN (${ALERT_ROLES.map(() => '?').join(',')})`
@@ -105,21 +115,22 @@ async function notifyUrgent({ event, id, locationId, title, body, data = {}, exc
       const skip = new Set(cleanIds(excludeUserIds));
       const ids = people.map((p) => Number(p.id)).filter((n) => !skip.has(n));
       if (personal) {
-        for (const uid of ids) await createNotification({ ...alert, alertKey: `${event}:${id}:${uid}`, userIds: uid, sendPush: push });
-      } else {
-        await createNotification({ ...alert, userIds: ids, sendPush: push });
+        let saved = true;
+        for (const uid of ids) saved = (await createNotification({ ...alert, alertKey: `${event}:${id}:${uid}`, userIds: uid, sendPush: push })) && saved;
+        return saved;
       }
-      return;
+      return await createNotification({ ...alert, userIds: ids, sendPush: push });
     }
     // An order request belongs to no shop, so every reviewer is told. Any
     // other alert without a shop goes to the owners only.
     const roles = locationId || event === 'order_request' ? URGENT_ROLES : ['owner'];
-    await notifyByRole({ ...alert, roles, locationId, excludeUserIds, push });
+    return await notifyByRole({ ...alert, roles, locationId, excludeUserIds, push });
   } catch (err) {
     console.error('notifyUrgent error:', err.message);
+    return false;
   }
 }
 
 module.exports = {
-  notifyUrgent, clearAlerts, inBackground, markReadCtes, safeEmit, cleanIds, parseData, URGENT_ROLES, ALERT_ROLES, URGENT_EVENTS,
+  notifyUrgent, clearAlerts, inBackground, JOB_LIMIT_MS, markReadCtes, safeEmit, cleanIds, parseData, URGENT_ROLES, ALERT_ROLES, URGENT_EVENTS,
 };

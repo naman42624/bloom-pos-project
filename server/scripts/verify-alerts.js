@@ -9,12 +9,28 @@
  * by this run (its own alert keys, its own users) are ever deleted.
  * `--push-child` is the stubbed push process (ruling P2).
  */
-const PUSH_CHILD = process.argv[2] === '--push-child';
+const DETAIL_CHILD = process.argv[2] === '--push-detail';
+const PUSH_CHILD = process.argv[2] === '--push-child' || DETAIL_CHILD;
 const pushed = [];
+const expo = { calls: [], mode: 'ok' };
 if (PUSH_CHILD) {
   // Before any server module is loaded: nothing here can reach exp.host.
   delete process.env.DISABLE_PUSH;
-  global.fetch = async (url, opts) => {
+  global.fetch = DETAIL_CHILD ? async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    expo.calls.push({ url: String(url), body });
+    if (expo.mode === 'throw') throw new Error('test: network is down');
+    if (expo.mode === 'html') return { ok: true, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+    if (String(url).endsWith('/send')) {
+      return { ok: true, json: async () => ({ data: body.map((m) => (/pd-bad/.test(m.to)
+        ? { status: 'error', message: 'rate', details: { error: 'MessageRateExceeded' } }
+        : /pd-rcptgone/.test(m.to) ? { status: 'ok', id: `T:${m.to}` }
+          : /pd-gone/.test(m.to) ? { status: 'error', message: 'gone', details: { error: 'DeviceNotRegistered' } }
+            : { status: 'ok', id: `T:${m.to}` })) }) };
+    }
+    return { ok: true, json: async () => ({ data: Object.fromEntries(body.ids.map((id) => [id, /pd-rcptgone/.test(id)
+      ? { status: 'error', message: 'gone', details: { error: 'DeviceNotRegistered' } } : { status: 'ok' }])) }) };
+  } : async (url, opts) => {
     pushed.push({ url: String(url), messages: JSON.parse(opts.body) });
     return { ok: true, json: async () => ({ data: [] }) };
   };
@@ -117,6 +133,7 @@ async function listen(user) {
   const s = connect(base, { transports: ['websocket'], auth: { token: user.token }, reconnection: false, forceNew: true });
   sockets.push(s);
   user.got = [];
+  user.sock = s;
   s.on('live:notification', (p) => user.got.push(p));
   await new Promise((resolve, reject) => { s.once('connect', resolve); s.once('connect_error', reject); });
 }
@@ -312,8 +329,11 @@ check('an assigned key always names the delivery and the rider', async () => {
   assert(ids(await rowsFor(riderKey(base, P.rider))).join() === String(P.rider.id), 'rider row');
   assert(ids(await rowsFor(riderKey(base, P.counter))).join() === String(P.counter.id), 'second row');
   const id = freshId('assigned');
-  await alerts.notifyUrgent({ event: 'assigned', id: `${id}:${P.rider.id}`, userIds: [P.rider.id], title: 'x', body: 'x' });
-  await alerts.notifyUrgent({ event: 'assigned', id, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
+  const logs = await quiet(async () => {
+    await alerts.notifyUrgent({ event: 'assigned', id: `${id}:${P.rider.id}`, userIds: [P.rider.id], title: 'x', body: 'x' });
+    await alerts.notifyUrgent({ event: 'assigned', id, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
+  });
+  assert(logs.length === 2, `expected two refusals logged: ${logs.length}`);
   const db = await getDb();
   const n = await db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE alert_key LIKE ?").get(`assigned:${id}%`);
   assert(Number(n.n) === 0, 'a badly formed assigned alert was saved');
@@ -437,22 +457,25 @@ async function assertRejects(p) { let threw = false; try { await p; } catch { th
 
 check('a message that cannot be sent, or a row that cannot be written, never throws', async () => {
   await reset();
-  live.setIo({ to() { throw new Error('test: socket layer is down'); } });
-  try {
-    const key = await urgent('late');
-    const mine = (await rowsFor(key)).find((r) => Number(r.user_id) === P.counter.id);
-    assert(mine, 'row missing');
-    assert((await api('PUT', `/${mine.id}/read`, P.counter)).status === 200, 'the read failed');
-    assert((await api('PUT', '/read-all', P.counter)).status === 200, 'read-all failed');
-  } finally { live.setIo(io); }
-  const before = (await own(P.counter)).length;
-  await notes.createNotification({ userIds: [P.counter.id, P.manager.id], title: null, body: 'x' }); // title is NOT NULL
-  assert((await own(P.counter)).length === before, 'a bad row was written');
-  await notes.notifyByRole({ roles: [], title: 'x', body: 'x' });
-  await alerts.notifyUrgent({});
-  await alerts.notifyUrgent();
-  await alerts.notifyUrgent({ event: 'bogus', id: 1, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
-  assert((await rowsFor('bogus:1')).length === 0, 'an unknown event was stored');
+  const logs = await quiet(async () => {
+    live.setIo({ to() { throw new Error('test: socket layer is down'); } });
+    try {
+      const key = await urgent('late');
+      const mine = (await rowsFor(key)).find((r) => Number(r.user_id) === P.counter.id);
+      assert(mine, 'row missing');
+      assert((await api('PUT', `/${mine.id}/read`, P.counter)).status === 200, 'the read failed');
+      assert((await api('PUT', '/read-all', P.counter)).status === 200, 'read-all failed');
+    } finally { live.setIo(io); }
+    const before = (await own(P.counter)).length;
+    await notes.createNotification({ userIds: [P.counter.id, P.manager.id], title: null, body: 'x' }); // title is NOT NULL
+    assert((await own(P.counter)).length === before, 'a bad row was written');
+    await notes.notifyByRole({ roles: [], title: 'x', body: 'x' });
+    await alerts.notifyUrgent({});
+    await alerts.notifyUrgent();
+    await alerts.notifyUrgent({ event: 'bogus', id: 1, locationId: TEST_LOCATION_ID, title: 'x', body: 'x' });
+    assert((await rowsFor('bogus:1')).length === 0, 'an unknown event was stored');
+  });
+  assert(logs.some((l) => /socket layer is down/.test(l)) && logs.some((l) => /not sent, event bogus/.test(l)), `expected errors were not logged: ${logs.length}`);
 });
 
 // ─── The events ──────────────────────────────────────────────
@@ -482,6 +505,13 @@ async function order(type, user = P.creator, extra = {}) {
   created.saleIds.push(r.data.id); saveJournal();
   const d = await (await getDb()).prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(r.data.id);
   return { id: r.data.id, no: r.data.sale_number, total: r.data.grand_total, d: d && d.id };
+}
+// Runs fn with console.error held back; returns what it logged.
+async function quiet(fn) {
+  const was = console.error; const logs = [];
+  console.error = (...a) => { logs.push(a.join(' ')); };
+  try { await fn(); } finally { console.error = was; }
+  return logs;
 }
 const sql = async (q, ...a) => (await getDb()).prepare(q).run(...a);
 const one = async (q, ...a) => (await getDb()).prepare(q).get(...a);
@@ -576,7 +606,8 @@ check('a repeat order alerts the whole shop; a repeat walk-in alerts nobody', as
   const rows = await rowsFor(`new_order:${d.id}`);
   for (const w of ['owner', 'manager', 'employee', 'counter', 'creator']) assert(ids(rows).includes(P[w].id), `${w} missed it`);
   assert(rows[0].title === 'New order' && rows[0].body === `${d.sale_number} — Delivery · ₹500 · AlertTest customer`, rows[0].body);
-  if (made[1]) assert((await rowsFor(`new_order:${made[1].id}`)).length === 0, 'a repeat walk-in alerted');
+  assert(made.length === 2 && made[1].type === 'walk_in' && made[1].id, 'the repeat walk-in was not made');
+  assert((await rowsFor(`new_order:${made[1].id}`)).length === 0, 'a repeat walk-in alerted');
 });
 
 check('cancelling, finishing or deleting an order clears its new-order alert', async () => {
@@ -911,15 +942,135 @@ check('the at-risk list is the same as before: rows, fields and order', async ()
 
 check('alert trouble never fails the request, and later alerts still work', async () => {
   const badHub = { to() { throw new Error('test: socket layer is down'); } };
-  live.setIo(badHub);
-  let o;
-  try { o = await order('delivery'); await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id }); } finally { live.setIo(io); }
+  let o; let p; let threw = false;
+  const logs = await quiet(async () => {
+    live.setIo(badHub);
+    try { o = await order('delivery'); await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id }); } finally { live.setIo(io); }
+    await alerts.inBackground(() => { throw new Error('test: job failed'); }).catch(() => { threw = true; });
+    p = await order('pickup');
+  });
   assert(await isOn(`new_order:${o.id}`), 'row missing');
-  let threw = false;
-  await alerts.inBackground(() => { throw new Error('test: job failed'); }).catch(() => { threw = true; });
   assert(!threw, 'a failed job rejected');
-  const p = await order('pickup');
   assert(await isOn(`new_order:${p.id}`), 'the queue stopped');
+  assert(logs.some((l) => /test: job failed/.test(l)), `the failure was not logged: ${logs.join(' | ')}`);
+});
+
+check('a stuck alert job is given up on after 30 s; later alerts still go out', async () => {
+  assert(alerts.JOB_LIMIT_MS === 30000, `limit ${alerts.JOB_LIMIT_MS}`);
+  let later = false;
+  const logs = await quiet(async () => {
+    await alerts.inBackground(() => new Promise(() => {}), 80);
+    await alerts.inBackground(() => { later = true; });
+  });
+  assert(later, 'the job after the stuck one never ran');
+  assert(logs.some((l) => /stuck/.test(l)), `not logged: ${logs.join(' | ')}`);
+});
+
+check('a late alert that could not be saved is retried by the next sweep', async () => {
+  const o = await order('delivery');
+  await at(o, '2031-05-10', '11:30');
+  const real = notes.notifyByRole;
+  notes.notifyByRole = async () => false;
+  let n;
+  try { await quiet(async () => { n = await sweep(); }); } finally { notes.notifyByRole = real; }
+  assert(n === 0, `counted ${n}`);
+  assert(!(await isOn(`late:${o.d}`)), 'a row exists');
+  assert((await one('SELECT late_alerted_at AS l FROM deliveries WHERE id = ?', o.d)).l === null, 'the delivery was left marked as alerted');
+  assert(await sweep() === 1 && await isOn(`late:${o.d}`), 'the next sweep did not alert');
+  assert(await sweep() === 0, 'alerted twice');
+});
+
+check('the late sweep tells screens once per location it alerted', async () => {
+  const a = await order('delivery'); const b = await order('delivery');
+  await at(a, '2031-05-10', '11:30'); await at(b, '2031-05-10', '11:00');
+  const seen = [];
+  const on = (m) => seen.push(m);
+  P.manager.sock.on('live:change', on);
+  try {
+    assert(await sweep() === 2, 'two were not alerted');
+    await wait(250);
+    assert(await sweep() === 0, 'repeat');
+    await wait(250);
+  } finally { P.manager.sock.off('live:change', on); }
+  const mine = seen.filter((m) => m.locationId === TEST_LOCATION_ID && m.kinds.includes('delivery') && m.kinds.includes('order'));
+  assert(mine.length === 1, `got ${JSON.stringify(seen)}`);
+});
+
+check('giving a late delivery to the same rider again does not alert again; another rider does', async () => {
+  const o = await lateOrder();
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  assert(await sweep() === 1, 'the first assignment did not reset');
+  const stamp = async () => (await one('SELECT late_alerted_at AS l FROM deliveries WHERE id = ?', o.d)).l;
+  assert(await stamp() !== null, 'not stamped');
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider.id });
+  assert(await stamp() !== null && await sweep() === 0, 'single re-assign alerted again');
+  await must('POST', '/deliveries/batch-assign', P.counter, { delivery_ids: [o.d], delivery_partner_id: P.rider.id });
+  assert(await stamp() !== null && await sweep() === 0, 'batch re-assign alerted again');
+  await must('PUT', `/deliveries/${o.d}/assign`, P.counter, { delivery_partner_id: P.rider2.id });
+  assert(await stamp() === null && await sweep() === 1, 'a different rider should be told it is late');
+});
+
+const tokenCall = (method, url, user, body) => fetch(`${base}/api/notifications/${url}`, { method, headers: { Authorization: `Bearer ${user.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  .then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }));
+
+check('a phone token belongs to one person: it moves, and two at once never error', async () => {
+  const db = await getDb();
+  const tok = `ExponentPushToken[reg-${RUN}]`;
+  const other = `ExponentPushToken[reg2-${RUN}]`;
+  const holders = async (t) => (await db.prepare('SELECT user_id FROM push_tokens WHERE token = ? ORDER BY user_id').all(t)).map((r) => Number(r.user_id));
+  assert((await tokenCall('POST', 'register-token', P.counter, {})).status === 400, 'empty token accepted');
+  assert((await tokenCall('POST', 'register-token', P.counter, { token: tok, platform: 'ios' })).status === 200, 'first');
+  assert((await tokenCall('POST', 'register-token', P.counter, { token: tok })).status === 200, 'same person again');
+  assert(JSON.stringify(await holders(tok)) === JSON.stringify([P.counter.id]), 'same person twice made two rows');
+  assert((await tokenCall('POST', 'register-token', P.employee, { token: tok })).status === 200, 'moved');
+  assert(JSON.stringify(await holders(tok)) === JSON.stringify([P.employee.id]), 'token stayed with the old person');
+  const racers = [P.counter, P.manager, P.employee, P.creator, P.rider];
+  for (let round = 0; round < 3; round++) {
+    const out = await Promise.all(racers.map((u) => tokenCall('POST', 'register-token', u, { token: tok })));
+    assert(out.every((r) => r.status === 200), `a call failed: ${JSON.stringify(out.map((r) => r.status))}`);
+    assert((await holders(tok)).length === 1, `rows: ${(await holders(tok)).join()}`);
+  }
+  await tokenCall('POST', 'register-token', P.manager, { token: other });
+  await tokenCall('DELETE', 'unregister-token', P.counter, { token: other });
+  assert((await holders(other)).length === 1, 'someone else removed another person\'s token');
+  await tokenCall('DELETE', 'unregister-token', P.manager, { token: other });
+  assert((await holders(other)).length === 0, 'unregister with a token kept it');
+  await tokenCall('POST', 'register-token', P.manager, { token: other });
+  await tokenCall('DELETE', 'unregister-token', P.manager, {});
+  assert((await holders(other)).length === 0, 'unregister without a token kept it');
+  await db.prepare('DELETE FROM push_tokens WHERE token = ?').run(tok);
+});
+
+check('push: payload, batches, receipts, dead tokens and failures (stubbed)', async () => {
+  const db = await getDb();
+  for (const t of ['gone', 'rcptgone', 'live', 'bad1', 'bad2', 'bad3']) {
+    await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(P.counter.id, `ExponentPushToken[pd-${t}]`);
+  }
+  await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(P.rider.id, 'ExponentPushToken[pd-e2e]');
+  const key = `late:${freshId('late')}`;
+  const r = spawnSync(process.execPath, [__filename, '--push-detail'], {
+    cwd: path.join(__dirname, '..'), encoding: 'utf8',
+    env: { ...process.env, DISABLE_PUSH: '', PUSH_RECEIPT_DELAY_MS: '60', ALERT_TEST: JSON.stringify({ r: P.rider.id, key }) },
+  });
+  await db.prepare("DELETE FROM push_tokens WHERE token LIKE 'ExponentPushToken[pd-%'").run();
+  assert(r.status === 0, `child: ${r.stdout}${r.stderr}`);
+  const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT ')).slice(7));
+  assert(out.shape.length === 2, JSON.stringify(out.shape));
+  const [u, n] = out.shape;
+  assert(u.sound === 'default' && u.channelId === 'urgent' && u.priority === 'high' && u.title === 'T' && u.body === 'B', JSON.stringify(u));
+  assert(u.data.notificationId === 7 && u.data.alert_key === 'late:1' && u.data.priority === 'urgent' && u.data.screen === 'X', JSON.stringify(u.data));
+  assert(n.channelId === undefined && n.priority === undefined && n.sound === 'default', JSON.stringify(n));
+  assert(n.data.priority === 'normal' && n.data.notificationId === 8 && n.data.alert_key === null, JSON.stringify(n.data));
+  assert(JSON.stringify(out.bulk) === JSON.stringify([100, 100, 50]), `batches ${out.bulk}`);
+  assert(out.bulkReceipts === 1, `receipt calls ${out.bulkReceipts}`);
+  assert(out.skipped === 0, 'a non-Expo token was sent');
+  assert(out.gone === false && out.live === true, `ticket pruning: gone present ${out.gone}, live present ${out.live}`);
+  assert(out.rcptgoneBefore === true && out.rcptgoneAfter === false, `receipt pruning ${out.rcptgoneBefore} ${out.rcptgoneAfter}`);
+  assert(out.badLogs === 1 && out.badKept === 3, `other errors: logged ${out.badLogs}, kept ${out.badKept}`);
+  assert(out.throwOk === true && out.htmlOk === true, 'a failed call threw');
+  assert(JSON.stringify(out.receiptBatches) === JSON.stringify([1000, 500]), `receipt batches ${out.receiptBatches}`);
+  assert(out.disabled === 0, `DISABLE_PUSH=1 made ${out.disabled} calls`);
+  assert(out.e2e && out.e2e.notificationId === out.e2e.rowId && out.e2e.alert_key === key && out.e2e.priority === 'urgent' && out.e2e.channelId === 'urgent', JSON.stringify(out.e2e));
 });
 
 check('routine calls push nothing to staff; urgent calls and customers are pushed (stubbed)', async () => {
@@ -966,6 +1117,79 @@ async function pushChild() {
   process.exit(0);
 }
 
+async function detailChild() {
+  assertLocalTarget();
+  const { r, key } = JSON.parse(process.env.ALERT_TEST);
+  const { sendPush } = require('../utils/push');
+  const N = require('../routes/notifications');
+  const db = await getDb();
+  const out = {};
+  const tok = (t) => `ExponentPushToken[pd-${t}]`;
+  const present = async (t) => (await db.prepare('SELECT 1 AS x FROM push_tokens WHERE token = ?').get(tok(t))) !== undefined;
+  const mark = () => expo.calls.length;
+  const sends = (from) => expo.calls.slice(from).filter((c) => c.url.endsWith('/send'));
+  const receipts = (from) => expo.calls.slice(from).filter((c) => c.url.endsWith('/getReceipts'));
+
+  let from = mark();
+  await sendPush([
+    { to: tok('x1'), title: 'T', body: 'B', data: { screen: 'X' }, priority: 'urgent', notificationId: 7, alertKey: 'late:1' },
+    { to: tok('x2'), title: 'T', body: 'B', priority: 'normal', notificationId: 8 },
+  ]);
+  out.shape = sends(from)[0].body;
+  await wait(250);
+
+  from = mark();
+  await sendPush(Array.from({ length: 250 }, (_, i) => ({ to: `ExponentPushToken[pd-bulk${i}]`, title: 'T', body: 'B', priority: 'urgent' })));
+  out.bulk = sends(from).map((c) => c.body.length);
+  await wait(250);
+  out.bulkReceipts = receipts(from).filter((c) => c.body.ids.length === 250).length;
+
+  from = mark();
+  await sendPush([{ to: 'not-a-token', title: 'T', body: 'B' }, { to: 'ExponentPushToken', title: 'T', body: 'B' }, { to: null }]);
+  out.skipped = expo.calls.length - from;
+
+  await sendPush([{ to: tok('gone'), title: 'T', body: 'B' }, { to: tok('live'), title: 'T', body: 'B' }]);
+  out.gone = await present('gone'); out.live = await present('live');
+
+  await sendPush([{ to: tok('rcptgone'), title: 'T', body: 'B' }]);
+  out.rcptgoneBefore = await present('rcptgone');
+  await wait(250);
+  out.rcptgoneAfter = await present('rcptgone');
+
+  const errs = []; const was = console.error; console.error = (...a) => errs.push(a.join(' '));
+  try {
+    await sendPush([1, 2, 3].map((i) => ({ to: tok(`bad${i}`), title: 'T', body: 'B' })));
+    await wait(150);
+    out.badLogs = errs.filter((e) => /MessageRateExceeded/.test(e)).length;
+    out.badKept = 0;
+    for (const i of [1, 2, 3]) if (await present(`bad${i}`)) out.badKept += 1;
+    expo.mode = 'throw'; await sendPush([{ to: tok('live'), title: 'T', body: 'B' }]); out.throwOk = true;
+    expo.mode = 'html'; await sendPush([{ to: tok('live'), title: 'T', body: 'B' }]); out.htmlOk = true;
+  } finally { console.error = was; expo.mode = 'ok'; }
+
+  from = mark();
+  await sendPush(Array.from({ length: 1500 }, (_, i) => ({ to: `ExponentPushToken[pd-big${i}]`, title: 'T', body: 'B' })));
+  await wait(300);
+  out.receiptBatches = receipts(from).map((c) => c.body.ids.length);
+
+  from = mark();
+  process.env.DISABLE_PUSH = '1';
+  await sendPush([{ to: tok('live'), title: 'T', body: 'B' }]);
+  await N.pushToUsers(db, [r], { title: 'T', body: 'B', priority: 'urgent' });
+  await wait(100);
+  out.disabled = expo.calls.length - from;
+  delete process.env.DISABLE_PUSH;
+
+  from = mark();
+  await N.createNotification({ userIds: [r], title: 'E', body: 'E', priority: 'urgent', alertKey: key, type: 'delivery' });
+  await wait(200);
+  const msg = sends(from).flatMap((c) => c.body).find((m) => m.to === tok('e2e'));
+  const row = await db.prepare('SELECT id FROM notifications WHERE alert_key = ? AND user_id = ?').get(key, r);
+  out.e2e = msg && { notificationId: msg.data.notificationId, rowId: Number(row.id), alert_key: msg.data.alert_key, priority: msg.data.priority, channelId: msg.channelId };
+  console.log(`RESULT ${JSON.stringify(out)}`);
+  process.exit(0);
+}
+
 async function main() {
   assertLocalTarget();
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => { await cleanup(); process.exit(130); });
@@ -980,4 +1204,4 @@ async function main() {
   process.exit(fail > 0 || pass === 0 ? 1 : 0);
 }
 
-(PUSH_CHILD ? pushChild() : main()).catch(async (err) => { console.error(err); if (!PUSH_CHILD) await cleanup(); process.exit(1); });
+(DETAIL_CHILD ? detailChild() : PUSH_CHILD ? pushChild() : main()).catch(async (err) => { console.error(err); if (!PUSH_CHILD) await cleanup(); process.exit(1); });

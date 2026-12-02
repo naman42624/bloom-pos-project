@@ -23,6 +23,7 @@ const JOURNAL = path.join(__dirname, '..', '.verify-live.state.json');
 
 const tokenFor = (id, role) => jwt.sign({ id, role }, process.env.JWT_SECRET);
 const created = { userIds: [], saleIds: [] };
+require('./lib/alert-cleanup').trackSales(created.saleIds);
 const sockets = [];
 const children = [];
 

@@ -399,13 +399,14 @@ router.post(
         const assignStmt = tx.prepare(`
           UPDATE deliveries d
           SET delivery_partner_id = ?, status = 'assigned', assigned_by = ?, assigned_at = ?,
-              batch_id = ?, failure_reason = NULL, late_alerted_at = NULL
+              batch_id = ?, failure_reason = NULL,
+              late_alerted_at = CASE WHEN old.status = 'assigned' AND old.delivery_partner_id = ? THEN d.late_alerted_at ELSE NULL END
           FROM (SELECT id, status, delivery_partner_id FROM deliveries WHERE id = ? FOR UPDATE) old
           WHERE d.id = old.id AND d.status IN ('pending', 'assigned', 'failed')
           RETURNING d.id, d.sale_id, d.delivery_address, old.status AS old_status, old.delivery_partner_id AS old_rider
         `);
         for (const id of delivery_ids.map(Number).sort((x, y) => x - y)) {
-          const row = await assignStmt.get(Number(delivery_partner_id), req.user.id, now, batchId, id);
+          const row = await assignStmt.get(Number(delivery_partner_id), req.user.id, now, batchId, Number(delivery_partner_id), id);
           if (row) { assigned++; changed.push(row); } else skipped++;
         }
       });
@@ -645,11 +646,12 @@ router.put(
       const changed = await (await getAsyncDb()).prepare(`
         UPDATE deliveries d SET
           delivery_partner_id = ?, status = 'assigned', assigned_by = ?, assigned_at = ?,
-          failure_reason = '', late_alerted_at = NULL, updated_at = CURRENT_TIMESTAMP
+          failure_reason = '',
+          late_alerted_at = CASE WHEN old.status = 'assigned' AND old.delivery_partner_id = ? THEN d.late_alerted_at ELSE NULL END, updated_at = CURRENT_TIMESTAMP
         FROM (SELECT id, status, delivery_partner_id FROM deliveries WHERE id = ? FOR UPDATE) old
         WHERE d.id = old.id AND d.status IN ('pending', 'assigned', 'failed', 'cancelled')
         RETURNING d.id, d.sale_id, d.delivery_address, old.status AS old_status, old.delivery_partner_id AS old_rider
-      `).get(partner.id, req.user.id, nowLocal(), delivery.id);
+      `).get(partner.id, req.user.id, nowLocal(), partner.id, delivery.id);
       if (!changed) return res.status(409).json({ success: false, message: 'This delivery just changed. Refresh to see it.' });
 
       const updated = db.prepare(`

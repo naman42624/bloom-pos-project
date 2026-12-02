@@ -3,6 +3,7 @@
 const { getDb } = require('../config/database-async');
 const { todayStr, nowTimeStr } = require('./time');
 const { notifyUrgent, clearAlerts, inBackground } = require('./alerts');
+const { emitChange } = require('./live');
 
 const WINDOW_HOURS = 2;
 const SWEEP_MS = 60 * 1000;
@@ -77,6 +78,7 @@ async function sweepOnce({ locationId, now = shopNow() } = {}) {
   const db = await getDb();
   const rows = await lateDeliveries(db, { locationId, sinceHours: WINDOW_HOURS, now });
   let sent = 0;
+  const places = new Set();
   for (const r of rows) {
     if (r.late_alerted_at) continue;
     const claimed = await db.prepare(`
@@ -89,7 +91,7 @@ async function sweepOnce({ locationId, now = shopNow() } = {}) {
     if (claimed.length === 0) continue;
     // Alerted before (then given to another rider): keep one unread row each.
     await clearAlerts([`late:${r.delivery_id}`]);
-    await notifyUrgent({
+    const saved = await notifyUrgent({
       event: 'late',
       id: r.delivery_id,
       locationId: r.location_id,
@@ -97,7 +99,16 @@ async function sweepOnce({ locationId, now = shopNow() } = {}) {
       body: `${r.sale_number} was due at ${clock(r.scheduled_time)}`,
       data: { deliveryId: r.delivery_id, saleId: r.sale_id, screen: 'DeliveryDetail' },
     });
+    if (!saved) {
+      // Not saved: let the next pass try again.
+      await db.prepare('UPDATE deliveries SET late_alerted_at = NULL WHERE id = ?').run(r.delivery_id).catch((err) => console.error('late sweep: could not release a delivery:', err.message));
+      continue;
+    }
     sent += 1;
+    places.add(r.location_id ?? null);
+  }
+  for (const locationId of places) {
+    try { emitChange({ kinds: ['delivery', 'order'], locationId: locationId ?? undefined }); } catch (err) { console.error('late sweep: live refresh failed:', err.message); }
   }
   return sent;
 }
