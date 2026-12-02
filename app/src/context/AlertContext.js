@@ -4,10 +4,11 @@ import api from '../services/api';
 import { useAuth } from './AuthContext';
 import { useLive } from './LiveContext';
 import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
+import { makeReloadGate, makeSeenQueue, accessEnded, keepFailed } from '../utils/alertGate';
 import { playChime, stopChime } from '../utils/chime';
 
 const RELOAD_MS = 60000;
-const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: async () => {} };
+const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: () => {} };
 const AlertContext = createContext(OUTSIDE);
 
 // Unanswered urgent alerts of the signed-in person, and their chime. Mount it
@@ -18,23 +19,24 @@ export function AlertProvider({ children }) {
   const active = ALERT_ROLES.includes(user?.role);
 
   const [list, setList] = useState([]);
-  const [soundOn, setSoundOn] = useState(true);
+  const [soundOn, setSoundOn] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [failed, setFailed] = useState([]); // keys whose Seen could not be saved
 
   const gone = useRef(false);
   const listRef = useRef([]);
   const chimeRef = useRef(NO_CHIME);
   const timerRef = useRef(null);
-  const soundRef = useRef(true);
+  const soundRef = useRef(null); // null = the owner's choice is not known yet
   const versionRef = useRef(0); // goes up on every change made here
-  const loadRef = useRef({ busy: false, again: false, loaded: false });
+  const loadedRef = useRef(false);
   const tokenRef = useRef(token);
   tokenRef.current = token;
 
   const tick = useCallback(() => {
     if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
-    if (gone.current || listRef.current.length === 0) return;
+    // Until the sound choice is known nothing is used up; setSound calls back.
+    if (gone.current || soundRef.current === null || listRef.current.length === 0) return;
     const now = Date.now();
     const plan = chimePlan(chimeRef.current, now);
     chimeRef.current = plan.state;
@@ -51,10 +53,8 @@ export function AlertProvider({ children }) {
     chimeRef.current = startRings(chime, keys, now);
     listRef.current = next;
     setList(next);
-    if (next.length === 0) {
-      stopChime();
-      setError('');
-    }
+    if (next.length === 0) stopChime();
+    setFailed((f) => keepFailed(f, keys));
     tick();
   }, [tick]);
 
@@ -67,45 +67,60 @@ export function AlertProvider({ children }) {
     if (soundRef.current === on) return;
     soundRef.current = on;
     setSoundOn(on);
-    if (!on) stopChime();
-  }, []);
+    if (on) tick(); else stopChime();
+  }, [tick]);
 
-  const reload = useCallback(async () => {
-    const load = loadRef.current;
-    if (load.busy) { load.again = true; return; }
-    const mine = tokenRef.current;
-    // During a PIN switch the next person's token is set first: not ours to use.
-    if (gone.current || !mine || api.token !== mine) return;
-    load.busy = true;
-    load.again = false;
-    const version = versionRef.current;
-    try {
-      const res = await api.getNotifications({ unread_only: 1, limit: 100 });
-      if (gone.current || tokenRef.current !== mine) return;
-      const data = res.data || {};
-      setSound(data.urgent_alert_sound !== false);
-      if (versionRef.current !== version) {
-        // Something arrived or was answered meanwhile: this answer is old.
-        load.again = true;
-      } else {
-        const now = Date.now();
-        const first = !load.loaded;
-        load.loaded = true;
-        // At sign-in only fresh alerts sound; later, whatever was missed does.
-        apply(fromServer(data.notifications, now), (a) => first && !isFresh(a, now));
-      }
-    } catch (e) {
-      // Keep what is shown; the next reload is at most a minute away.
-    } finally {
-      load.busy = false;
-      if (load.again && !gone.current) reload();
-    }
-  }, [apply, setSound]);
+  const gateRef = useRef(null);
+  if (!gateRef.current) {
+    gateRef.current = makeReloadGate({
+      fetchList: () => api.getNotifications({ unread_only: 1, limit: 100 }),
+      // During a PIN switch the next person's token is set first: not ours to use.
+      session: () => (!gone.current && tokenRef.current && api.token === tokenRef.current ? tokenRef.current : null),
+      version: () => versionRef.current,
+      onAnswer: (res, fresh) => {
+        const data = (res && res.data) || {};
+        // First, so a list that comes with sound off never sounds.
+        setSound(data.urgent_alert_sound !== false);
+        if (fresh) {
+          const now = Date.now();
+          const first = !loadedRef.current;
+          loadedRef.current = true;
+          // At sign-in only fresh alerts sound; later, whatever was missed does.
+          apply(fromServer(data.notifications, now), (a) => first && !isFresh(a, now));
+        }
+      },
+      onFail: (err) => {
+        // Not allowed any more: nothing to show or sound. Any other failure
+        // keeps what is shown; the next reload is at most a minute away.
+        if (accessEnded(err)) changed([]);
+        if (soundRef.current === null) setSound(true);
+      },
+    });
+  }
+  const reload = gateRef.current.reload;
+
+  // Marks these answered for the whole shop. On a failure they stay.
+  const seenRef = useRef(null);
+  if (!seenRef.current) {
+    seenRef.current = makeSeenQueue({
+      mark: (a) => api.markNotificationRead(a.id),
+      onBusy: (busy) => { if (busy) setFailed([]); setSaving(busy); },
+      onDone: (ok, bad) => {
+        let next = listRef.current;
+        ok.forEach((a) => { next = clearKey(next, alertKeyOf(a)); });
+        changed(next);
+        setFailed(keepFailed(bad.map(alertKeyOf), next.map(alertKeyOf)));
+      },
+    });
+  }
+  const markSeen = seenRef.current.add;
 
   useEffect(() => {
     gone.current = false;
     return () => {
       gone.current = true;
+      gateRef.current.stop();
+      seenRef.current.stop();
       if (timerRef.current !== null) clearTimeout(timerRef.current);
       stopChime();
     };
@@ -144,23 +159,7 @@ export function AlertProvider({ children }) {
     return () => { clearInterval(timer); off(); };
   }, [active, reload]);
 
-  // Marks these answered for the whole shop. On a failure they stay.
-  const savingRef = useRef(false);
-  const markSeen = useCallback(async (alerts) => {
-    if (savingRef.current || gone.current || alerts.length === 0) return;
-    savingRef.current = true;
-    setSaving(true);
-    setError('');
-    const ok = await Promise.all(alerts.map((a) => api.markNotificationRead(a.id).then(() => true, (e) => !!e && e.status === 404)));
-    savingRef.current = false;
-    if (gone.current) return;
-    let next = listRef.current;
-    alerts.forEach((a, i) => { if (ok[i]) next = clearKey(next, alertKeyOf(a)); });
-    changed(next);
-    setSaving(false);
-    if (ok.includes(false) && next.length > 0) setError("Couldn't save. Tap Seen again.");
-  }, [changed]);
-
+  const error = failed.length > 0 ? "Couldn't save. Tap Seen again." : '';
   const value = useMemo(() => ({ list, active, soundOn, saving, error, markSeen }), [list, active, soundOn, saving, error, markSeen]);
   return <AlertContext.Provider value={value}>{children}</AlertContext.Provider>;
 }
