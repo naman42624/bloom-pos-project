@@ -216,6 +216,17 @@ router.put(
       const limitErr = normalizeStaffMoneyLimits(settings);
       if (limitErr) return res.status(400).json({ success: false, message: limitErr });
 
+      // Spare bills (bills PR 2): a whole number from 0 to 10. The first
+      // spare day is set once by the server, never from here (no backfill).
+      if (Object.prototype.hasOwnProperty.call(settings, 'bill_spares_per_day')) {
+        const raw = String(settings.bill_spares_per_day).trim();
+        if (!/^\d{1,2}$/.test(raw) || Number(raw) > 10) {
+          return res.status(400).json({ success: false, message: 'Spare bills each day must be from 0 to 10.' });
+        }
+        settings.bill_spares_per_day = String(Number(raw));
+      }
+      delete settings.bill_spares_from;
+
       const update = db.prepare(
         "UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?"
       );

@@ -10,7 +10,7 @@
  */
 const { amountInWords, shareOut, splitInclusive, toPaise } = require('./gst');
 const { billDayFromRows } = require('./bill-day');
-const { todayStr } = require('./time');
+const { todayStr, parseServerDate } = require('./time');
 
 const SHOW_KEYS = ['customer_phone', 'order_number', 'ship_to', 'payments', 'words', 'gst_table'];
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -35,7 +35,49 @@ async function readBillSettings(db) {
   };
 }
 
+// Delivery on a GST sale, in paise: the charge includes GST at the sale's
+// delivery rate; CGST is half the saved tax (rounded), SGST the rest.
+function deliveryTaxSplit(sale) {
+  const amountP = toPaise(sale.delivery_charges);
+  const taxP = toPaise(sale.delivery_tax);
+  const cgstP = Math.round(taxP / 2);
+  return { amountP, taxP, taxableP: amountP - taxP, cgstP, sgstP: taxP - cgstP, rate: Number(sale.delivery_tax_rate) || 0 };
+}
+
+// The saved GST lines of a GST (bill_version 2) sale by rate, in paise,
+// lowest rate first: items as saved plus delivery at its own rate. The one
+// rate table shared by the printed bill, the credit note and accounting.
+// Pure; always worked out (the bill's gst_table setting only hides it).
+function taxByRateRows(sale, items) {
+  const by = new Map();
+  const add = (rate, taxableP, cgstP, sgstP) => {
+    const k = Number(rate) || 0;
+    if (!by.has(k)) by.set(k, { rate: k, taxableP: 0, cgstP: 0, sgstP: 0 });
+    const r = by.get(k);
+    r.taxableP += taxableP; r.cgstP += cgstP; r.sgstP += sgstP;
+  };
+  for (const it of items || []) add(it.tax_rate, toPaise(it.taxable_value), toPaise(it.cgst_amount), toPaise(it.sgst_amount));
+  const d = deliveryTaxSplit(sale);
+  if (d.amountP > 0) add(d.rate, d.taxableP, d.cgstP, d.sgstP);
+  return [...by.values()].sort((a, b) => a.rate - b.rate);
+}
+
+// An amount that includes GST (a refund) shared over rate rows by their
+// value, each share split into taxable value, CGST and SGST (paise).
+function shareByRate(totalP, rows) {
+  const parts = shareOut(totalP, rows.map((r) => r.taxableP + r.cgstP + r.sgstP));
+  return rows.map((r, i) => {
+    const sp = splitInclusive(parts[i], r.rate);
+    return { rate: r.rate, taxableP: sp.taxableP, cgstP: sp.cgstP, sgstP: sp.sgstP, taxP: sp.taxP };
+  });
+}
+
 async function buildInvoiceView(db, saleId) {
+  const loaded = await loadInvoice(db, saleId);
+  return loaded && loaded.view;
+}
+
+async function loadInvoice(db, saleId) {
   const sale = await db.prepare(`
     SELECT s.*, l.name AS loc_name, l.address AS loc_address, l.city AS loc_city, l.state AS loc_state,
            l.pincode AS loc_pincode, l.phone AS loc_phone, l.gst_number AS loc_gstin, l.state_code AS loc_state_code,
@@ -78,35 +120,26 @@ async function buildInvoiceView(db, saleId) {
   const deliveryAmt = r2(sale.delivery_charges);
   let deliveryLine = null;
   if (deliveryAmt > 0) {
-    const dTax = r2(sale.delivery_tax);
-    const dCgst = Math.round(dTax * 100 / 2) / 100;
+    const d = deliveryTaxSplit(sale);
     deliveryLine = {
       name: 'Delivery',
       qty: 1,
       rate: deliveryAmt,
       amount: deliveryAmt,
       hsn: cfg.deliverySac,
-      gst_rate: isGst ? Number(sale.delivery_tax_rate) || 0 : 0,
+      gst_rate: isGst ? d.rate : 0,
       discount: 0,
-      taxable: isGst ? r2(deliveryAmt - dTax) : null,
-      cgst: isGst ? dCgst : null,
-      sgst: isGst ? r2(dTax - dCgst) : null,
+      taxable: isGst ? d.taxableP / 100 : null,
+      cgst: isGst ? d.cgstP / 100 : null,
+      sgst: isGst ? d.sgstP / 100 : null,
     };
   }
 
   // Rate-wise GST summary from the saved lines (and delivery)
-  let taxByRate = [];
-  if (isGst) {
-    const by = {};
-    for (const l of [...lines, ...(deliveryLine ? [deliveryLine] : [])]) {
-      const k = String(l.gst_rate);
-      if (!by[k]) by[k] = { rate: l.gst_rate, taxable: 0, cgst: 0, sgst: 0 };
-      by[k].taxable = r2(by[k].taxable + l.taxable);
-      by[k].cgst = r2(by[k].cgst + l.cgst);
-      by[k].sgst = r2(by[k].sgst + l.sgst);
-    }
-    taxByRate = Object.values(by).sort((a, b) => a.rate - b.rate).map((r) => ({ ...r, total: r2(r.cgst + r.sgst) }));
-  }
+  const rateRows = isGst ? taxByRateRows(sale, items) : [];
+  const taxByRate = rateRows.map((r) => ({
+    rate: r.rate, taxable: r.taxableP / 100, cgst: r.cgstP / 100, sgst: r.sgstP / 100, total: (r.cgstP + r.sgstP) / 100,
+  }));
   const sumOf = (k) => r2(taxByRate.reduce((t, r) => t + r[k], 0));
 
   const itemsTotal = r2(lines.reduce((t, l) => t + l.amount, 0));
@@ -119,7 +152,7 @@ async function buildInvoiceView(db, saleId) {
   // A receipt never carries a GST table
   const showFields = kind === 'receipt' ? { ...cfg.show, gst_table: false } : cfg.show;
 
-  return {
+  const view = {
     kind,
     title: kind === 'tax_invoice' ? 'TAX INVOICE' : (kind === 'receipt' ? 'RECEIPT' : 'BILL'),
     seller: {
@@ -138,8 +171,11 @@ async function buildInvoiceView(db, saleId) {
     bill_date: billDate,
     for_sale_on: forSaleOn,
     order_number: cfg.show.order_number ? sale.sale_number : '',
-    // A billed sale prints the day its bill was made; others the sale day
-    date: sale.billed_at || sale.created_at,
+    // A billed sale prints the day its bill was made; others the sale day.
+    // A bill dated an earlier day (a spare bill) prints that day, date only.
+    date: billDate && sale.billed_at && todayStr(parseServerDate(sale.billed_at)) !== billDate
+      ? billDate
+      : (sale.billed_at || sale.created_at),
     place_of_supply: kind === 'tax_invoice' ? [sale.loc_state, stateCode ? `(${stateCode})` : ''].filter(Boolean).join(' ') : '',
     bill_to: billToName || billToPhone ? { name: billToName, phone: cfg.show.customer_phone ? billToPhone : '' } : null,
     buyer_gstin: sale.buyer_gstin || '',
@@ -171,6 +207,7 @@ async function buildInvoiceView(db, saleId) {
     terms: cfg.terms,
     footer: cfg.footer,
   };
+  return { view, sale, items, rateRows };
 }
 
 // Credit note for the sale's refund. The refunded amount is shared over the
@@ -179,18 +216,18 @@ async function buildInvoiceView(db, saleId) {
 async function buildCreditNoteView(db, saleId) {
   const refund = await db.prepare('SELECT * FROM refunds WHERE sale_id = ? ORDER BY id LIMIT 1').get(saleId);
   if (!refund) return null;
-  const bill = await buildInvoiceView(db, saleId);
-  if (!bill) return null;
+  const loaded = await loadInvoice(db, saleId);
+  if (!loaded) return null;
+  const bill = loaded.view;
   const refundP = toPaise(refund.amount);
   const isTax = bill.kind === 'tax_invoice' && !!refund.credit_note_number;
   let taxByRate = [];
   if (isTax) {
-    const rates = bill.tax_by_rate.length ? bill.tax_by_rate : [];
-    const parts = shareOut(refundP, rates.map((r) => toPaise(r.taxable) + toPaise(r.cgst) + toPaise(r.sgst)));
-    taxByRate = rates.map((r, i) => {
-      const sp = splitInclusive(parts[i], r.rate);
-      return { rate: r.rate, taxable: sp.taxableP / 100, cgst: sp.cgstP / 100, sgst: sp.sgstP / 100, total: sp.taxP / 100 };
-    });
+    // As before: the bill's gst_table setting hides the rate table here too
+    const rates = bill.show.gst_table ? loaded.rateRows : [];
+    taxByRate = shareByRate(refundP, rates).map((r) => ({
+      rate: r.rate, taxable: r.taxableP / 100, cgst: r.cgstP / 100, sgst: r.sgstP / 100, total: r.taxP / 100,
+    }));
   }
   const sum = (k) => Math.round(taxByRate.reduce((t, r) => t + toPaise(r[k]), 0)) / 100;
   return {
@@ -216,4 +253,4 @@ async function buildCreditNoteView(db, saleId) {
   };
 }
 
-module.exports = { buildInvoiceView, buildCreditNoteView, readBillSettings, SHOW_KEYS };
+module.exports = { buildInvoiceView, buildCreditNoteView, readBillSettings, taxByRateRows, shareByRate, deliveryTaxSplit, SHOW_KEYS };

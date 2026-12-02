@@ -15,7 +15,7 @@ import { loadBillSettings } from '../hooks/useBillSettings';
 import { cleanBillPrefix } from '../utils/billRules';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
-const TEXT_KEYS = ['bill_legal_name', 'bill_pan', 'bill_terms', 'receipt_footer', 'gst_delivery_rate', 'gst_delivery_sac', 'gst_default_rate', 'gst_default_hsn', 'invoice_prefix', 'bill_prefix', 'credit_note_prefix'];
+const TEXT_KEYS = ['bill_legal_name', 'bill_pan', 'bill_terms', 'receipt_footer', 'gst_delivery_rate', 'gst_delivery_sac', 'gst_default_rate', 'gst_default_hsn', 'invoice_prefix', 'bill_prefix', 'credit_note_prefix', 'bill_spares_per_day'];
 const SHOW = [
   ['customer_phone', 'Customer phone numbers'],
   ['order_number', 'Order number'],
@@ -138,6 +138,12 @@ export default function BillSettingsScreen({ navigation }) {
         <Input label="Bill number start" value={vals.invoice_prefix} onChangeText={(t) => set('invoice_prefix')(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))} placeholder="INV" maxLength={5} autoCapitalize="characters" />
         <Input label="New bill number start" value={vals.bill_prefix} onChangeText={(t) => set('bill_prefix')(cleanBillPrefix(t))} placeholder="Optional, like B1" maxLength={5} autoCapitalize="characters" />
         <Text style={styles.desc}>Used when all shops share one series. Each shop can have its own in Shops.</Text>
+        <Input
+          label="Spare bills each day" value={String(vals.bill_spares_per_day)}
+          onChangeText={(t) => set('bill_spares_per_day')(t.replace(/[^0-9]/g, '').slice(0, 2))}
+          keyboardType="number-pad" placeholder="3" maxLength={2}
+        />
+        <Text style={styles.desc}>Bill numbers kept free at the end of each shop day, for paper bills and sales billed later. 0 to 10; 0 turns it off. Fill them in Reports → Accounting → Spares.</Text>
         <Input label="Credit note number start" value={vals.credit_note_prefix} onChangeText={(t) => set('credit_note_prefix')(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))} placeholder="CN" maxLength={5} autoCapitalize="characters" />
         {toggle('One series for all shops', seriesAll, setSeriesAll, seriesAll
           ? 'Every shop shares one run of numbers.'

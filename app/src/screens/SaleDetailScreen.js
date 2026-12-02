@@ -12,6 +12,7 @@ import { resolveItemLineTotal } from '../utils/lineTotal';
 import { printSaleBill, printCreditNote } from '../utils/printHelpers';
 import { canGenerateBill, billHint, billLocksItems, showBilledRefund } from '../utils/billRules';
 import GenerateBillSheet from '../components/bill/GenerateBillSheet';
+import { paymentRefText } from '../utils/spareRules';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { writeOffLabel, writeOffProblem } from '../utils/writeOff';
@@ -169,6 +170,9 @@ export default function SaleDetailScreen({ route, navigation }) {
   // and says so in bill_locked); refund it instead. Payment method change
   // stays. Generate bill follows the server's can_bill for this role.
   const billed = billLocksItems(sale);
+  // A paper bill typed into a spare bill number (bills PR 2): the server
+  // refuses Edit Sale on it; the owner changes it from Accounting → Spares
+  const isPaperBill = sale?.entry_mode === 'spare';
   const billRule = canGenerateBill(sale);
   const billLine = billHint({ role: user?.role, sale });
   const [billSheetOpen, setBillSheetOpen] = useState(false);
@@ -1102,7 +1106,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={[styles.typeText, { color: '#9C27B0' }]}>RECURRING</Text>
             </View>
           )}
-          {canEdit && sale.status !== 'cancelled' && (
+          {canEdit && sale.status !== 'cancelled' && !isPaperBill && (
             <TouchableOpacity style={[styles.convertBtn, { marginRight: 6 }]} onPress={openEditModal}>
               <Ionicons name="pencil" size={14} color={Colors.primary} />
               <Text style={styles.convertBtnText}>Edit</Text>
@@ -1431,7 +1435,7 @@ export default function SaleDetailScreen({ route, navigation }) {
               <View style={{ alignItems: 'flex-end' }}>
                 <Text style={styles.itemTotal}>₹{Number(itemTotal || 0).toFixed(2)}</Text>
                 {item.tax_amount > 0 && <Text style={styles.itemTax}>incl. ₹{Number(item.tax_amount).toFixed(2)} tax</Text>}
-                {canEdit && sale.status !== 'cancelled' && !billed && (
+                {canEdit && sale.status !== 'cancelled' && !billed && !isPaperBill && (
                   <TouchableOpacity style={styles.itemEditBtn} onPress={() => openItemEditModal(item)}>
                     <Ionicons name="pencil" size={13} color={Colors.primary} />
                   </TouchableOpacity>
@@ -1516,7 +1520,7 @@ export default function SaleDetailScreen({ route, navigation }) {
             <Ionicons name={p.method === 'write_off' ? 'remove-circle-outline' : p.method === 'cash' ? 'cash' : p.method === 'card' ? 'card' : 'phone-portrait'} size={18} color={p.method === 'write_off' ? Colors.textSecondary : Colors.primary} />
             <View style={{ flex: 1, marginLeft: Spacing.sm }}>
               <Text style={styles.payMethod}>{p.method === 'write_off' ? 'WRITTEN OFF' : p.method?.toUpperCase()}</Text>
-              {p.reference_number ? <Text style={styles.payRef}>Ref: {p.reference_number}</Text> : null}
+              {paymentRefText(p.reference_number) ? <Text style={styles.payRef}>{paymentRefText(p.reference_number)}</Text> : null}
             </View>
             <Text style={styles.payAmount}>₹{Number(p.amount || 0).toFixed(2)}</Text>
           </View>
@@ -1682,6 +1686,19 @@ export default function SaleDetailScreen({ route, navigation }) {
         <Text style={{ textAlign: 'center', color: Colors.text, fontSize: FontSize.md, fontWeight: '700', marginTop: Spacing.sm }}>
           Bill no. {sale.invoice_number}
         </Text>
+      )}
+      {isPaperBill && user?.role === 'owner' && sale.status !== 'cancelled' && (
+        <TouchableOpacity
+          onPress={() => navigation.navigate('More', {
+            screen: 'Accounting', initial: false,
+            params: { tab: 'spares', day: sale.bill_date ? String(sale.bill_date).slice(0, 10) : undefined, locationId: sale.location_id },
+          })}
+          accessibilityRole="button"
+          style={{ minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: Spacing.xs }}
+        >
+          <Ionicons name="create-outline" size={20} color={Colors.primary} />
+          <Text style={{ color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' }}>Paper bill · change it in Accounting</Text>
+        </TouchableOpacity>
       )}
       <GenerateBillSheet
         visible={billSheetOpen}

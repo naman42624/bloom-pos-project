@@ -156,6 +156,17 @@ A filled spare never changes what any register shows, closed or open, now or whe
   - credit notes dated in it. A refund still works: it gets a credit note dated today, which is normal.
 - The owner can unlock, and both lock and unlock are audited.
 
+### 6.8 Changes after PR 1 (owner approved 2026-11-29)
+PR 1 shipped with a final-review fix round (`CLAUDE.md`, bills on request). These six points update §6 to match it:
+1. **Owner bills an earlier day:** the bill takes that day's first open spare, with bill date = that day (no "For sale on" line, since the dates match). If that day has no open spare (a day before PR 2 went live, or all used), the PR 1 behaviour stays: a new number dated today with "For sale on <day>".
+2. **Taking back a hand bill whose money came from the close top-up:** marking it Not used (or editing its money place) puts the amount back onto the top-up sale and its cash payment, so that session still matches to the paisa.
+3. **A filled spare is a real bill** (`billed_at` set), so PR 1's lock applies to it (no Edit Sale item change, cancel or undo until all paid is refunded). The owner's own routes here (edit hand bill, take back a link, Not used) are the only way to change it. Edit Sale refuses a hand-bill sale (`entry_mode = 'spare'`) outright, since its payment method change would credit the open register.
+4. **Where spares live until PR 3:** an owner-only "Spare bills" screen (Reports hub tile, and a dashboard row while any spare older than today is empty). The morning reminder opens it. Lock month lives there too. PR 3 moves it into Accounting; until then the lock copy says "Unlock it in Spare bills".
+5. **Register safety, confirmed list:** the only queries that add up payments into a register are `computeRegisterClose` (close, close preview, `GET /register/status`, `scripts/reconcile-registers.js`) and `computeShutTimePayments`. `GET /register/history` reads the saved totals; helper bags only count `held_by` cash. Each gets a test that a backdated spare payment changes nothing. Sales reports keep counting a spare on its own day (a real sale).
+6. **Branch:** `feature/bill-spares`, built on `feature/bills-on-request` (PR #56). Its PR base is decided when #56 lands.
+
+My calls while planning (correct me if wrong): a hand bill links no customer account (name and phone only, no dues or total spent); a hand bill is never rounded off (it must equal the money on the paper bill); its sale number is made like any sale's; spares reserved for a day before 1 April use the earlier financial year; reservation is tracked per shop and day in `bill_spare_days`, so a day is never reserved twice even with 0 spares that day; the first day with spares is the day the server first runs PR 2 (setting `bill_spares_from`, set once).
+
 ## 7. PR 3: accounting screen and downloads (owner only)
 
 ### 7.1 Screen
@@ -198,6 +209,16 @@ Every sheet has frozen headers, ₹ number format and a totals row. File name: `
 - The app joins the A4 layouts (`buildInvoiceA4Html`) with page breaks.
 - **Native:** `printToFileAsync` → share sheet.
 - **Web:** open in a new tab and print to PDF. Copy: "Pick 'Save as PDF' in the print window."
+
+### 7.4 Changes after PR 2 (owner approved 2026-11-30)
+PR 2 shipped as #57 (`feature/bill-spares`). These seven points update §7 to match it:
+1. **Spare bills moves into Accounting.** The Spare bills screen becomes Accounting's Spares tab; Lock month moves to Accounting's top bar. The Reports tile becomes "Accounting" (owner only, keeps the empty-spare badge). The dashboard row, the morning reminder and Sale Details' paper-bill line open Accounting on the Spares tab (the old `SpareBills` route still works and lands there). Lock copy becomes "<Month> is locked. Unlock it in Accounting to change it." How spares work does not change.
+2. **Paper bills are bills.** A filled spare (linked or typed in) is listed in the Bills tab, the bill register and the PDF like any bill. A spare marked Not used is a cancelled number (register status "Not used", and one line each on the PDF cover page). Open spares are listed as "Empty spare".
+3. **One day rule everywhere.** A billed sale counts on its `bill_date`. An unbilled sale counts on its bill day (`billDayFromRows`: the day it became fully paid, else the day it was made). Day-wise sales, cash/UPI by day and the GST summary all use it, so their totals agree. Cancelled sales are left out. A refund counts on the day it was processed.
+4. **Paper-bill money outside the register.** Day-wise sales gets a column "Kept outside register" (payments with `outside_register = 1`, by method), so the accountant can match cash against register closes.
+5. **Grouped by GSTIN.** The GST summary (and the Summary tab's tax lines) is worked out per GSTIN. With "All shops", each GSTIN gets its own block; sales at a shop with no GSTIN go in a block headed "No GSTIN — not in any return". The bill register lists every shop, with a Shop column.
+6. **Downloads.** Excel: on a phone, the file is saved and the share sheet opens; on web it is saved to Downloads. Bills PDF: built on the phone from `buildInvoiceA4Html` (bills) and `buildCreditNoteHtml` (credit notes), one per page in number order; on web it opens the print window with "Pick 'Save as PDF' in the print window." New server dependency: `exceljs` (approved in §2).
+7. **Branch:** `feature/bill-accounting`, built on `feature/bill-spares` (#57). Its PR base is decided when #57 lands.
 
 ## 8. Constraints
 - **Additive schema only.** New columns `sales.billed_at`, `billed_by`, `bill_date`, `buyer_address`; `locations.bill_prefix`; `payments.outside_register`; tables `bill_spares`, `bill_locks`; settings `bill_prefix`, `bill_spares_per_day`. All are seeded `ON CONFLICT DO NOTHING`, with no apostrophes in SQL comments. Read `db-migration-safety` first.

@@ -736,13 +736,16 @@ check('already-billed sale: a malformed buyer GSTIN is refused, not ignored', as
 });
 
 // Restore what was there before this run (saved at first use below)
-let savedLocPrefix; let savedSetting; let saved = false;
+let savedLocPrefix; let savedSetting; let savedSparesFrom = null; let saved = false;
 async function saveOriginals() {
   if (saved) return;
   const db = await getDb();
   savedLocPrefix = (await db.prepare('SELECT bill_prefix FROM locations WHERE id = ?').get(LOC)).bill_prefix;
   const row = await db.prepare("SELECT value FROM settings WHERE key = 'bill_prefix'").get();
   savedSetting = row ? row.value : '';
+  // A real bill now sets bill_spares_from the first time (bills PR 2)
+  const from = await db.prepare("SELECT value FROM settings WHERE key = 'bill_spares_from'").get();
+  savedSparesFrom = from ? from.value : null;
   saved = true;
 }
 async function cleanup() {
@@ -776,6 +779,7 @@ async function cleanup() {
   }
   await db.prepare('UPDATE locations SET bill_prefix = ? WHERE id = ?').run(savedLocPrefix == null ? null : savedLocPrefix, LOC);
   await db.prepare("UPDATE settings SET value = ? WHERE key = 'bill_prefix'").run(savedSetting == null ? '' : savedSetting);
+  if (savedSparesFrom != null) await db.prepare("UPDATE settings SET value = ? WHERE key = 'bill_spares_from'").run(savedSparesFrom);
 }
 
 h.run({ cleanup });

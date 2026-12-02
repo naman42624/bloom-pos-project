@@ -109,6 +109,9 @@ import TeamAttendanceScreen from '../screens/TeamAttendanceScreen';
 import ReportsHubScreen from '../screens/ReportsHubScreen';
 import StaffSalesScreen from '../screens/StaffSalesScreen';
 import StaffSalesPersonScreen from '../screens/StaffSalesPersonScreen';
+import SpareBillsScreen from '../screens/SpareBillsScreen';
+import AccountingScreen from '../screens/AccountingScreen';
+import HandBillScreen from '../screens/HandBillScreen';
 import SalesReportScreen from '../screens/SalesReportScreen';
 import InventoryReportScreen from '../screens/InventoryReportScreen';
 import CustomerInsightsScreen from '../screens/CustomerInsightsScreen';
@@ -643,6 +646,10 @@ function MoreStack() {
       <Stack.Screen name="EmployeePerformance" component={EmployeePerformanceScreen} options={{ title: 'Employee Performance' }} />
       <Stack.Screen name="StaffSales" component={StaffSalesScreen} options={{ title: 'Staff sales' }} />
       <Stack.Screen name="StaffSalesPerson" component={StaffSalesPersonScreen} options={({ route }) => ({ title: route.params?.name || 'Sales' })} />
+      <Stack.Screen name="Accounting" component={AccountingScreen} options={{ title: 'Accounting' }} />
+      {/* Old route: replaces itself with Accounting on the Spares tab */}
+      <Stack.Screen name="SpareBills" component={SpareBillsScreen} options={{ title: 'Accounting' }} />
+      <Stack.Screen name="HandBill" component={HandBillScreen} options={({ route }) => ({ title: route.params?.saleId ? 'Change paper bill' : 'Paper bill' })} />
       {/* Profile */}
       <Stack.Screen name="Profile" component={ProfileScreen} options={{ title: 'Profile' }} />
       <Stack.Screen name="MyPay" component={MyPayScreen} options={{ title: 'My pay' }} />

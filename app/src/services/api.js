@@ -3,6 +3,7 @@
  */
 import { Platform } from 'react-native';
 import { friendlyMessage, NETWORK_MESSAGE } from '../utils/friendlyError';
+import { accountingQuery } from '../utils/accountingRules';
 
 // const LAN_IP = '159.89.173.40';
 
@@ -586,6 +587,95 @@ class ApiService {
   // Gives a sale its bill number. body: { buyer_name, buyer_legal_name, buyer_gstin, buyer_address }
   generateBill(saleId, body = {}) {
     return this.request(`/sales/${saleId}/bill`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  // ─── Spare bills (owner only, server/routes/bill-spares.js) ──
+  getBillSpares(params = {}) {
+    const q = new URLSearchParams(params).toString();
+    return this.request(`/bill-spares${q ? `?${q}` : ''}`);
+  }
+
+  getBillSpareSummary() {
+    return this.request('/bill-spares/summary');
+  }
+
+  getBillLocks() {
+    return this.request('/bill-spares/locks');
+  }
+
+  // body: { location_id | null, month: 'YYYY-MM', confirm? }
+  lockBillMonth(body) {
+    return this.request('/bill-spares/locks', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  unlockBillMonth(lockId) {
+    return this.request(`/bill-spares/locks/${lockId}`, { method: 'DELETE' });
+  }
+
+  // ─── Accounting (owner only, server/routes/accounting.js) ──
+  // params: { from, to, location_id? } (utils/accountingRules.js accountingQuery)
+  accountingQueryString(params = {}) {
+    const { from, to, location_id: locationId, ...rest } = params || {};
+    const all = { ...accountingQuery({ from, to }, locationId), ...rest };
+    const clean = {};
+    Object.keys(all).forEach((k) => {
+      const v = all[k];
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    });
+    const q = new URLSearchParams(clean).toString();
+    return q ? `?${q}` : '';
+  }
+
+  getAccountingSummary(params = {}) {
+    return this.request(`/accounting/summary${this.accountingQueryString(params)}`);
+  }
+
+  // params also take q and kind
+  getAccountingNumbers(params = {}) {
+    return this.request(`/accounting/numbers${this.accountingQueryString(params)}`);
+  }
+
+  // params also take offset and limit (max 500)
+  getAccountingBills(params = {}) {
+    return this.request(`/accounting/bills${this.accountingQueryString(params)}`);
+  }
+
+  // The workbook's full URL. No token in it: the download adds the header.
+  accountingExportUrl(params = {}) {
+    return `${API_BASE_URL}/accounting/export.xlsx${this.accountingQueryString(params)}`;
+  }
+
+  // The Accounting downloads (utils/accountingFiles.js) send the token as a
+  // header themselves: the file is saved by the browser or the file system,
+  // not read through request().
+  getAuthToken() {
+    return this.token;
+  }
+
+  getSpareCandidates(spareId, q = '') {
+    return this.request(`/bill-spares/${spareId}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+  }
+
+  // body: { sale_id, buyer_name, buyer_legal_name, buyer_gstin, buyer_address }
+  linkSpare(spareId, body) {
+    return this.request(`/bill-spares/${spareId}/link`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  unlinkSpare(spareId) {
+    return this.request(`/bill-spares/${spareId}/unlink`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  markSpareNotUsed(spareId, note = '') {
+    return this.request(`/bill-spares/${spareId}/not-used`, { method: 'POST', body: JSON.stringify({ note }) });
+  }
+
+  getSpareTopups(spareId) {
+    return this.request(`/bill-spares/${spareId}/topups`);
+  }
+
+  // body: see utils/spareRules.js handBillBody. editing = PUT (change it)
+  saveHandBill(spareId, body, editing = false) {
+    return this.request(`/bill-spares/${spareId}/hand-bill`, { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
   }
 
   getCreditNote(id) {

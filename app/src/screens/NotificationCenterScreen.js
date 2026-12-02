@@ -19,6 +19,7 @@ const TYPE_ICONS = {
   production: { name: 'construct', color: '#9C27B0' },
   low_stock: { name: 'warning', color: '#FF9800' },
   attendance: { name: 'time', color: '#00BCD4' },
+  bill_spares: { name: 'documents', color: '#607D8B' },
   general: { name: 'notifications', color: Colors.textSecondary },
 };
 
@@ -69,6 +70,9 @@ export default function NotificationCenterScreen({ navigation }) {
       if (pay) {
         // Pay account lives in the owner's More tab.
         navigation.navigate('More', { screen: 'PayAccount', params: pay, initial: false });
+      } else if (data.screen === 'SpareBills') {
+        // Spare bills reminder (owner only): Accounting's Spares tab, in the More tab
+        navigation.navigate('More', { screen: 'Accounting', initial: false, params: { tab: 'spares' } });
       } else if (data.screen === 'SaleDetail' && data.saleId) {
         navigation.navigate('SaleDetail', { saleId: data.saleId });
       } else if (data.screen === 'CustomerOrderDetail' && data.saleId) {
