@@ -188,6 +188,13 @@ router.put(
         settings.rider_km_required = v;
       }
 
+      // Sound for urgent alerts: only off or on.
+      if (Object.prototype.hasOwnProperty.call(settings, 'urgent_alert_sound')) {
+        const v = String(settings.urgent_alert_sound == null ? '' : settings.urgent_alert_sound).trim();
+        if (v !== '0' && v !== '1') return res.status(400).json({ success: false, message: 'Pick on or off.' });
+        settings.urgent_alert_sound = v;
+      }
+
       const billErr = normalizeBillSettings(settings);
       if (billErr) return res.status(400).json({ success: false, message: billErr });
 

@@ -209,7 +209,9 @@ router.get('/', authenticate, async (req, res) => {
     ).get(req.user.id);
 
     for (const n of notifications) n.data = dataString(n.data);
-    res.json({ success: true, data: { notifications, unread_count: count } });
+    // Staff can't read the settings list, so the sound choice comes with this.
+    const sound = await db.prepare("SELECT value FROM settings WHERE key = 'urgent_alert_sound'").get();
+    res.json({ success: true, data: { notifications, unread_count: count, urgent_alert_sound: !sound || sound.value !== '0' } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
