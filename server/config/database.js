@@ -135,6 +135,14 @@ function ensurePerformanceIndexes() {
     ['user_id', 'is_read', 'created_at'],
     'is_read = 0'
   );
+  ensureIndex('idx_notifications_alert_key', 'notifications', 'alert_key', ['alert_key']);
+  ensureIndex(
+    'idx_notifications_unread_urgent',
+    'notifications',
+    'user_id',
+    ['user_id', 'is_read', 'priority'],
+    "is_read = 0 AND priority = 'urgent'"
+  );
 
   // Attendance
   ensureIndex('idx_attendance_user_date', 'attendance', 'user_id, date', ['user_id', 'date']);
@@ -1687,6 +1695,13 @@ function ensureCompatibilityColumns() {
   ensureColumn('attendance', 'edited_by', 'INTEGER');
   ensureColumn('attendance', 'edited_at', 'TIMESTAMP');
   ensureColumn('attendance', 'edit_note', 'TEXT');
+
+  // Urgent alerts: priority is urgent or normal; rows with the same alert_key
+  // are one alert, cleared for the whole shop by one tap. Old rows keep
+  // normal and NULL.
+  ensureColumn('notifications', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  ensureColumn('notifications', 'alert_key', 'TEXT');
+  ensureColumn('deliveries', 'late_alerted_at', 'TIMESTAMP');
 
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
