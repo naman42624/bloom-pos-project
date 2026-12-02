@@ -208,7 +208,7 @@ function dataString(value) {
 router.get('/', authenticate, async (req, res) => {
   try {
     const db = await getAsyncDb();
-    const { limit = 50, offset = 0, unread_only } = req.query;
+    const { limit = 50, offset = 0, unread_only, priority } = req.query;
 
     let sql = 'SELECT * FROM notifications WHERE user_id = ?';
     const params = [req.user.id];
@@ -216,6 +216,8 @@ router.get('/', authenticate, async (req, res) => {
     if (unread_only === '1' || unread_only === 'true') {
       sql += ' AND is_read = 0';
     }
+    // Only this exact word filters; any other value is ignored.
+    if (priority === 'urgent') sql += " AND priority = 'urgent'";
 
     // Unread urgent first, then newest. Same order on every page.
     sql += " ORDER BY CASE WHEN is_read = 0 AND priority = 'urgent' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ? OFFSET ?";

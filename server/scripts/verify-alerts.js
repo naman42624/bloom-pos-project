@@ -435,6 +435,25 @@ check('data is always an object string, whatever is stored', async () => {
   for (const v of [null, undefined, '', 'x', '[1]', [1], 5]) assert(JSON.stringify(parseData(v)) === '{}', `parseData(${JSON.stringify(v)})`);
 });
 
+check('the list can be asked for urgent rows only; any other value is ignored', async () => {
+  await reset();
+  const db = await getDb();
+  await urgent('late');
+  await notes.createNotification({ userIds: [P.counter.id], title: 'Routine', body: 'x' });
+  await notes.createNotification({ userIds: [P.counter.id], title: 'Read', body: 'x', priority: 'urgent' });
+  await db.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND title = 'Read'").run(P.counter.id);
+  const ask = async (q) => (await api('GET', q, P.counter)).body.data;
+  const all = await ask('?unread_only=1&limit=100');
+  const only = await ask('?unread_only=1&limit=100&priority=urgent');
+  assert(all.notifications.length === 2 && only.notifications.length === 1 && only.notifications[0].priority === 'urgent', `rows ${all.notifications.length} ${only.notifications.length}`);
+  assert((await ask('?priority=urgent')).notifications.length === 2, 'read urgent rows need unread_only to go');
+  assert(Number(only.unread_count) === 2 && only.urgent_alert_sound === all.urgent_alert_sound, 'the rest of the answer changed');
+  assert(Object.keys(only).join() === Object.keys(all).join(), 'answer shape');
+  for (const q of ['normal', 'URGENT', '', 'bogus', 'urgent&priority=urgent', "'"]) {
+    assert((await ask(`?unread_only=1&priority=${encodeURIComponent(q).replace('%26', '&').replace('%3D', '=')}`)).notifications.length === 2, `priority=${q} filtered`);
+  }
+});
+
 check('read-all?priority=normal leaves urgent unread; plain read-all clears only the caller', async () => {
   await reset();
   const key = await urgent('late');

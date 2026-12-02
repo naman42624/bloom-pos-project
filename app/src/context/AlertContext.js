@@ -80,7 +80,8 @@ export function AlertProvider({ children }) {
   const gateRef = useRef(null);
   if (!gateRef.current) {
     gateRef.current = makeReloadGate({
-      fetchList: () => api.getNotifications({ unread_only: 1, limit: 100 }),
+      // An old server ignores priority; fromServer keeps only urgent rows anyway.
+      fetchList: () => api.getNotifications({ unread_only: 1, priority: 'urgent', limit: 100 }),
       // During a PIN switch the next person's token is set first: not ours to use.
       session: () => (!gone.current && tokenRef.current && api.token === tokenRef.current ? tokenRef.current : null),
       version: () => versionRef.current,
