@@ -100,6 +100,12 @@ export function startRings(state, keys, now, quiet = false) {
   return { ...state, rings };
 }
 
+// The phone's own push sound was its first ring.
+export function heardRing(state, key, now) {
+  if (state.rings[key]) return state;
+  return { rings: { ...state.rings, [key]: { start: now, count: 1 } }, lastPlay: now };
+}
+
 // Forgets alerts that are no longer on the list.
 export function keepRings(state, keys) {
   const rings = {};
