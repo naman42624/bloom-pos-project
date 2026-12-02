@@ -26,6 +26,7 @@ import DeliveryChecklist from '../components/DeliveryChecklist';
 import DeliveryActionsPanel from '../components/delivery/DeliveryActionsPanel';
 import { formatMoney, STAFF_ROLE_LABELS, ASSIGNABLE_STAFF_ROLES } from '../constants/orderDisplay';
 import useSubmitGuard from '../hooks/useSubmitGuard';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 
 import { CHANNEL_ICONS, channelLabel } from '../utils/channels';
 
@@ -356,6 +357,13 @@ export default function SaleDetailScreen({ route, navigation }) {
     // calls onChanged, so onChanged={fetchSale} -> this -> refresh cannot loop.
     deliveryPanelRef.current?.refresh();
   };
+
+  // fetchSale never shows the full-screen loader after the first load, so it is
+  // already a quiet reload. Paused while any popup or edit form is open.
+  const anyPopupOpen = convertModalVisible || assignModalVisible || pickupPayModalVisible
+    || editModalVisible || itemEditModalVisible || billSheetOpen || !!viewedImage
+    || savingEdit || savingItemEdit || confirmingPickup || quickActionLoading;
+  useLiveRefresh(['order', 'delivery', 'production'], () => fetchSale(), { enabled: !anyPopupOpen });
 
   const refreshAttachments = async () => {
     try {

@@ -14,6 +14,7 @@ const { generateSaleNumber } = require('../utils/sale-number');
 const { authenticate, authorize } = require('../middleware/auth');
 const { nowLocal, nowTimeStr, localToday } = require('../utils/time');
 const { safeParseJSON } = require('../utils/json');
+const { emitChange } = require('../utils/live');
 
 // ─── GET /api/recurring-orders ───────────────────────────────
 router.get('/', authenticate, authorize('owner', 'manager'), async (req, res, next) => {
@@ -286,7 +287,7 @@ async function createSaleForRecurring(roId, tomorrowStr, today) {
     const nextDate = calculateNextRunDate(ro.frequency, ro.custom_days, ro.next_run_date);
     await db.prepare('UPDATE recurring_orders SET last_generated_date = ?, next_run_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(today, nextDate, ro.id);
-    return { saleId, scheduledDate };
+    return { saleId, scheduledDate, locationId: ro.location_id };
   });
 }
 
@@ -306,13 +307,18 @@ async function processRecurringOrders() {
       'SELECT id FROM recurring_orders WHERE is_active = 1 AND next_run_date <= ?'
     ).all(tomorrowStr);
 
+    const touched = new Set();
     for (const { id } of dueOrders) {
       try {
         const made = await createSaleForRecurring(id, tomorrowStr, today);
+        if (made) touched.add(made.locationId);
         if (made) console.log(`📦 Recurring order #${id} → Sale #${made.saleId} generated (scheduled for ${made.scheduledDate})`);
       } catch (err) {
         console.error(`❌ Recurring order #${id} not generated:`, err.message);
       }
+    }
+    for (const locationId of touched) {
+      emitChange({ kinds: ['order', 'delivery', 'production'], locationId });
     }
   } catch (err) {
     console.error('❌ Recurring order processing error:', err.message);

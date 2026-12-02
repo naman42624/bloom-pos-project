@@ -8,6 +8,7 @@ import MainNavigator from './MainNavigator';
 import LockScreen from '../screens/LockScreen';
 import LoadingScreen from '../components/LoadingScreen';
 import useIdleLock from '../hooks/useIdleLock';
+import { LiveProvider } from '../context/LiveContext';
 
 const LockStack = createNativeStackNavigator();
 
@@ -74,7 +75,7 @@ export default function RootNavigator() {
           <AuthNavigator showSetup={isSetupComplete === false} />
         </NavigationContainer>
       ) : (
-        <>
+        <LiveProvider>
           {/* MainNavigator stays mounted through a lock, instead of being
               swapped out for LockedNavigator — locking used to UNMOUNT
               whatever screen was active, wiping any in-progress local
@@ -102,7 +103,7 @@ export default function RootNavigator() {
               </NavigationContainer>
             </View>
           )}
-        </>
+        </LiveProvider>
       )}
     </View>
   );

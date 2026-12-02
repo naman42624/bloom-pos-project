@@ -13,6 +13,7 @@ import { printOrderSlip, canPrintOrderSlip } from '../utils/printHelpers';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import { waLink, buildMessage, normalizePhone } from '../utils/contact';
 import useOrderListData from '../hooks/useOrderListData';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import OrderListToolbar from '../components/orders/OrderListToolbar';
 import FilterDrawer from '../components/orders/FilterDrawer';
 import ActiveFilterChips from '../components/orders/ActiveFilterChips';
@@ -230,6 +231,11 @@ export default function OrdersInboxScreen({ navigation, route }) {
     setSessionsResetToken((g) => g + 1);
     fetchOrderRequestsCount();
   }, [list.refresh, fetchOrderRequestsCount]));
+
+  useLiveRefresh(['order', 'delivery', 'order_request'], () => {
+    list.refreshQuiet();
+    fetchOrderRequestsCount();
+  });
 
   // Opens the "who is making this?" picker for a Start Preparing order with
   // a genuinely unassigned task — the 'start'-mode half of DashboardScreen.js's

@@ -6,6 +6,8 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactSecrets } = require('./utils/redact');
+const { socketUserFor, socketErrorMessage, emitChange, setIo: setLiveIo } = require('./utils/live');
+const { liveChanges, LIVE_ROUTE_KINDS } = require('./middleware/live-changes');
 const path = require('path');
 
 const authRoutes = require('./routes/auth');
@@ -54,7 +56,6 @@ const { todayStr, parseServerDate, getTimezone } = require('./utils/time');
 const { normalizeSegments, timestampToMinutes, matchSegmentForTime } = require('./utils/shift-work');
 const http = require('http');
 const { Server: SocketServer } = require('socket.io');
-const jwt = require('jsonwebtoken');
 
 const app = express();
 // One Nginx hop in production (VPS_DEPLOYMENT_GUIDE.md §9). If a CDN such as
@@ -97,19 +98,28 @@ app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/purchase-orders', purchaseOrdersRoutes);
 app.use('/api/stock', stockRoutes);
 app.use('/api/products', productsRoutes);
+app.use('/api/sales', liveChanges(LIVE_ROUTE_KINDS['/api/sales']));
 app.use('/api/sales', salesRoutes);
 app.use('/api/sales', saleAttachmentsRoutes);
+app.use('/api/quick-sale', liveChanges(LIVE_ROUTE_KINDS['/api/quick-sale']));
 app.use('/api/quick-sale', quickSaleRoutes);
+app.use('/api/helper-cash', liveChanges(LIVE_ROUTE_KINDS['/api/helper-cash']));
 app.use('/api/helper-cash', helperCashRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/staff-money', staffMoneyRoutes);
+app.use('/api/rider-km', liveChanges(LIVE_ROUTE_KINDS['/api/rider-km']));
 app.use('/api/rider-km', riderKmRoutes);
+app.use('/api/bill-spares', liveChanges(LIVE_ROUTE_KINDS['/api/bill-spares']));
 app.use('/api/bill-spares', billSparesRoutes); // owner only; router applies authenticate
 app.use('/api/accounting', accountingRoutes); // owner only; router applies authenticate
 app.use('/api/pay', payRoutes); // staff pay account; router applies authenticate
+app.use('/api/customers', liveChanges(LIVE_ROUTE_KINDS['/api/customers']));
 app.use('/api/customers', customersRoutes);
+app.use('/api/order-requests', liveChanges(LIVE_ROUTE_KINDS['/api/order-requests']));
 app.use('/api/order-requests', orderRequestsRoutes);
+app.use('/api/production', liveChanges(LIVE_ROUTE_KINDS['/api/production']));
 app.use('/api/production', productionRoutes);
+app.use('/api/deliveries', liveChanges(LIVE_ROUTE_KINDS['/api/deliveries']));
 app.use('/api/deliveries', deliveriesRoutes);
 // No `authenticate` middleware — this is the app's first public route.
 // See server/routes/track.js and server/utils/tracking-token.js.
@@ -122,8 +132,11 @@ app.use('/api/slip', slipPublicRoutes);
 // No `authenticate` middleware — public, like /api/track. Own rate
 // limiter (see server/routes/order-request-public.js), not shared with
 // track's.
+app.use('/api/order-request', liveChanges(LIVE_ROUTE_KINDS['/api/order-request']));
 app.use('/api/order-request', orderRequestPublicRoutes);
+app.use('/api/delivery-routes', liveChanges(LIVE_ROUTE_KINDS['/api/delivery-routes']));
 app.use('/api/delivery-routes', deliveryRoutesRoutes);
+app.use('/api/recurring-orders', liveChanges(LIVE_ROUTE_KINDS['/api/recurring-orders']));
 app.use('/api/recurring-orders', recurringOrdersRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/staff', staffManagementRoutes);
@@ -152,22 +165,33 @@ const io = new SocketServer(httpServer, {
   pingTimeout: 60000,
 });
 
-// Socket.io auth middleware
-io.use((socket, next) => {
-  const token = socket.handshake.auth?.token;
-  if (!token) return next(new Error('Authentication required'));
+// Socket.io auth middleware: same checks as the HTTP login middleware
+// (real user, active, helper access not ended), then the live rooms.
+io.use(async (socket, next) => {
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'bloomcart-secret-key-2026');
-    socket.user = decoded;
+    const { user, rooms } = await socketUserFor(socket.handshake.auth?.token);
+    socket.user = { id: user.id, role: user.role };
+    socket.liveRooms = rooms;
     next();
-  } catch {
-    next(new Error('Invalid token'));
+  } catch (err) {
+    if (!err.refusal) console.error('Socket sign-in check failed:', err.message);
+    next(new Error(socketErrorMessage(err)));
   }
 });
+setLiveIo(io);
 
 io.on('connection', (socket) => {
   const { user } = socket;
   console.log(`📍 Socket connected: ${user.id} (${user.role})`);
+  for (const room of socket.liveRooms || []) socket.join(room);
+
+  // Test-only: lets the live checks make the server send a change message.
+  // Never available in production.
+  if (process.env.NODE_ENV !== 'production' && process.env.LIVE_TEST_HOOK === '1' && user.role === 'owner') {
+    socket.on('live:test-emit', (data) => {
+      emitChange({ kinds: data?.kinds, locationId: data?.locationId });
+    });
+  }
 
   // Delivery partner joins their own room
   if (user.role === 'delivery_partner') {
@@ -211,7 +235,7 @@ io.on('connection', (socket) => {
 // Make io accessible to routes
 app.set('io', io);
 
-const server = httpServer.listen(PORT, () => {
+httpServer.listen(PORT, () => {
   console.log(`\n🌸 BloomCart POS API running on http://localhost:${PORT}`);
   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
   console.log(`🔌 Socket.io: enabled for live delivery tracking`);
@@ -373,21 +397,23 @@ const server = httpServer.listen(PORT, () => {
   }, 60 * 1000);
 });
 
-// Graceful shutdown
-process.on('SIGINT', () => {
+// Graceful shutdown. io.close ends every live socket and closes the HTTP
+// server too; the apps see a transport close and reconnect on their own.
+const SHUTDOWN_FORCE_MS = 5000;
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('\n🔄 Shutting down gracefully...');
-  closeDb();
-  closeAsyncDb().catch(() => {});
-  server.close(() => {
+  setTimeout(() => process.exit(1), SHUTDOWN_FORCE_MS).unref();
+  io.close(async () => {
+    try { closeDb(); } catch { /* shutting down anyway */ }
+    await closeAsyncDb().catch(() => {});
     console.log('✅ Server closed');
     process.exit(0);
   });
-});
-
-process.on('SIGTERM', () => {
-  closeDb();
-  closeAsyncDb().catch(() => {});
-  server.close(() => process.exit(0));
-});
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 module.exports = app;

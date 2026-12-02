@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const { getDb } = require('../config/database');
 const { refuseIfExpired } = require('../utils/helper-access');
+const { ACTIVE_USER_SQL, refuseInactive } = require('../utils/active-user');
 const { isHelperRouteAllowed, HELPER_DENIED_MESSAGE } = require('../utils/helper-routes');
 
 /**
@@ -22,22 +23,11 @@ function authenticate(req, res, next) {
 
     // Fetch full user to ensure they still exist and are active
     const db = getDb();
-    const user = db
-      .prepare('SELECT id, phone, email, name, role, is_active, access_until FROM users WHERE id = ?')
-      .get(decoded.id);
+    const user = db.prepare(ACTIVE_USER_SQL).get(decoded.id);
 
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: 'User no longer exists.',
-      });
-    }
-
-    if (!user.is_active) {
-      return res.status(403).json({
-        success: false,
-        message: 'Account has been deactivated. Contact your manager.',
-      });
+    const refusal = refuseInactive(user);
+    if (refusal) {
+      return res.status(refusal.status).json({ success: false, message: refusal.message });
     }
 
     const expiredMsg = refuseIfExpired(user);
@@ -106,9 +96,7 @@ function optionalAuth(req, res, next) {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
     const db = getDb();
-    const user = db
-      .prepare('SELECT id, phone, email, name, role, is_active, access_until FROM users WHERE id = ?')
-      .get(decoded.id);
+    const user = db.prepare(ACTIVE_USER_SQL).get(decoded.id);
 
     const helperBlocked = user && user.role === 'helper'
       && !isHelperRouteAllowed(req.method, `${req.baseUrl || ''}${req.path || ''}`);

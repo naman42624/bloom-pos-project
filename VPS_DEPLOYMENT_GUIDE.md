@@ -506,6 +506,18 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
    ```
    The `/join/` SPA fallback serves the app's join screen (shipped 2026-11-03); without it every join link 404s in production. `access_log off` is needed from the moment the server can issue links. Keep the `X-Forwarded-For` line, because the join limiter (20 a minute per IP) needs the real client IP.
 
+2c. **Live refresh needs the socket path (added 2026-12-01).** The app keeps one socket.io connection to the API so screens refresh when another device changes an order. This block is needed only when this domain is also the app's API origin (the app connects its socket to the API's own domain). Without it there, the web app still works but only refreshes every 60 s:
+   ```nginx
+   location /socket.io/ {
+       proxy_pass http://127.0.0.1:3001;
+       proxy_http_version 1.1;
+       proxy_set_header Upgrade $http_upgrade;
+       proxy_set_header Connection "upgrade";
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   }
+   ```
+
 3. **Re-verify after wiring this up**, the same way the original tracking-page plan's own testing section (`docs/superpowers/specs/2026-09-11-customer-tracking-page-design.md` §7) verified it locally: open a real `tracking_url` in a private/incognito browser tab against the *production* domain, confirm it renders `TrackingScreen.js` and never touches the login screen, confirm an invalid token shows the friendly not-found state, confirm the Share Tracking Link button's WhatsApp message opens a link that actually resolves to the tracking page rather than a 404.
 
 **Until this is done, treat the tracking-link feature as backend-complete but not customer-reachable in production** — the Share Tracking Link buttons on Orders Inbox/Deliveries and the `tracking_link` WhatsApp message will all produce links that currently 404 for a real customer.

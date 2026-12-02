@@ -29,6 +29,7 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
   const [sort, setSort] = useState(null); // null = server default; e.g. 'urgency' when opted in
 
   const requestIdRef = useRef(0);
+  const userReqRef = useRef(0); // id of the user-started fetch still in flight, 0 if none
   const searchTimerRef = useRef(null);
   const offsetRef = useRef(0);
   // "Latest ref" pattern (fixes a stale-closure bug found in task review):
@@ -46,9 +47,13 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
 
   const runFetch = useCallback((append, opts = {}) => {
     const myRequestId = ++requestIdRef.current;
+    if (!opts.quiet) userReqRef.current = myRequestId;
     if (!append && !opts.silent) setLoading(true);
     const offset = append ? offsetRef.current : 0;
-    const merged = { ...filters, search: searchValueRef.current, limit: pageSize, offset, ...(sort ? { sort } : {}) };
+    // A quiet (live) reload re-reads as many rows as are already on screen so
+    // "Load more" pages are not dropped.
+    const limit = opts.quiet ? Math.max(pageSize, offsetRef.current) : pageSize;
+    const merged = { ...filters, search: searchValueRef.current, limit, offset, ...(sort ? { sort } : {}) };
     // A "removed" filter (ActiveFilterChips's onRemove calls setFilter(key,
     // undefined)) must leave that key entirely absent from the outgoing
     // request, not present with value undefined — URLSearchParams would
@@ -61,6 +66,7 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
     );
 
     return fetchFn(params).then(({ items: newItems, total: newTotal }) => {
+      if (userReqRef.current === myRequestId) userReqRef.current = 0;
       if (myRequestId !== requestIdRef.current) return; // a newer request already landed
       setItems((prev) => (append ? [...prev, ...newItems] : newItems));
       setTotal(newTotal);
@@ -69,8 +75,11 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
       setLoading(false);
       setRefreshing(false);
     }).catch((err) => {
+      if (userReqRef.current === myRequestId) userReqRef.current = 0;
       if (myRequestId !== requestIdRef.current) return; // a superseded request's error must not overwrite a later request's state
-      setError(err?.message || 'Could not load orders. Pull down to try again.');
+      // A background reload that fails leaves the list as it is: no error banner,
+      // but still clear the flags in case it replaced a fetch that set them.
+      if (!opts.quiet) setError(err?.message || 'Could not load orders. Pull down to try again.');
       setLoading(false);
       setRefreshing(false);
     });
@@ -111,6 +120,15 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
     runFetch(false, { silent: true });
   }, [runFetch]);
 
+  // Live reload: no spinner, no pull-down indicator, keeps loaded pages and
+  // filters, and never turns a failed background read into an error banner.
+  // Skipped while a fetch the user started is in flight: that fetch already
+  // brings fresh data and a background one must never cancel it.
+  const refreshQuiet = useCallback(() => {
+    if (userReqRef.current) return;
+    runFetch(false, { silent: true, quiet: true });
+  }, [runFetch]);
+
   const loadMore = useCallback(() => {
     if (loading || items.length >= total) return;
     runFetch(true);
@@ -119,7 +137,7 @@ export default function useOrderListData(fetchFn, { pageSize = 50 } = {}) {
   const hasMore = items.length < total;
 
   return {
-    items, loading, refreshing, error, total, hasMore, loadMore, refresh,
+    items, loading, refreshing, error, total, hasMore, loadMore, refresh, refreshQuiet,
     search, setSearch, filters, setFilter, clearFilters, sort, setSort,
     activeFilterCount: countActiveFilters(filters),
   };

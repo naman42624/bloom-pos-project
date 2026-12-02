@@ -2,6 +2,7 @@ import React, { useState, useCallback } from 'react';
 import { TouchableOpacity, View, Text, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
+import useLiveRefresh from '../hooks/useLiveRefresh';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize } from '../constants/theme';
@@ -10,18 +11,18 @@ export default function NotificationBell({ navigation }) {
   const { user } = useAuth();
   const [count, setCount] = useState(0);
 
-  useFocusEffect(useCallback(() => {
+  const fetchCount = useCallback(async () => {
     if (!user) return;
-    const fetchCount = async () => {
-      try {
-        const res = await api.getUnreadCount();
-        setCount(res.data?.count || 0);
-      } catch {}
-    };
-    fetchCount();
-    const interval = setInterval(fetchCount, 30000); // Poll every 30s
-    return () => clearInterval(interval);
-  }, [user?.id]));
+    try {
+      const res = await api.getUnreadCount();
+      setCount(res.data?.count || 0);
+    } catch {}
+  }, [user?.id]);
+
+  useFocusEffect(useCallback(() => { fetchCount(); }, [fetchCount]));
+
+  // Replaces the old 30 s poll: a write creates a notification, so listen to every kind.
+  useLiveRefresh(['order', 'delivery', 'order_request', 'production'], () => fetchCount());
 
   return (
     <TouchableOpacity
