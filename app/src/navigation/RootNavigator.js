@@ -8,6 +8,8 @@ import MainNavigator from './MainNavigator';
 import LockScreen from '../screens/LockScreen';
 import LoadingScreen from '../components/LoadingScreen';
 import useIdleLock from '../hooks/useIdleLock';
+import usePushNotifications from '../hooks/usePushNotifications';
+import { flushTaps } from '../services/pushDevice';
 import { SafeAreaInsetsContext, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LiveProvider } from '../context/LiveContext';
 import { AlertProvider, useAlerts } from '../context/AlertContext';
@@ -24,6 +26,12 @@ function LockedNavigator() {
       <LockStack.Screen name="Login" component={AuthNavigator} />
     </LockStack.Navigator>
   );
+}
+
+// Phone push, beside the app so alerts coming and going never redraw it.
+function PhonePush() {
+  usePushNotifications();
+  return null;
 }
 
 // The urgent banner, then the app below it: the banner pushes the app down
@@ -104,6 +112,7 @@ export default function RootNavigator() {
         <LiveProvider>
           {/* Keyed by person: a PIN switch starts with no alerts and no sound. */}
           <AlertProvider key={`alerts-${user?.id}`}>
+          <PhonePush />
           <BelowBanner locked={locked}>
           {/* MainNavigator stays mounted through a lock, instead of being
               swapped out for LockedNavigator — locking used to UNMOUNT
@@ -122,7 +131,7 @@ export default function RootNavigator() {
               key changes and React remounts MainNavigator from scratch —
               so the next person never inherits a stranger's half-typed
               order or sees data they shouldn't (2026-09-01). */}
-          <NavigationContainer ref={navigationRef} key={`main-${user?.id}`} onStateChange={bump}>
+          <NavigationContainer ref={navigationRef} key={`main-${user?.id}`} onStateChange={bump} onReady={flushTaps}>
             <MainNavigator />
           </NavigationContainer>
           {locked && (

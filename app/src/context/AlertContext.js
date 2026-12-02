@@ -3,13 +3,13 @@ import { AppState, Platform } from 'react-native';
 import api from '../services/api';
 import { useAuth } from './AuthContext';
 import { useLive } from './LiveContext';
-import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
+import { addAlert, clearKey, fromServer, alertKeyOf, isFresh, startRings, keepRings, heardRing, chimePlan, NO_CHIME, ALERT_ROLES } from '../utils/alertRules';
 import { makeReloadGate, makeSeenQueue, accessEnded, keepFailed } from '../utils/alertGate';
 import { addCleared } from '../utils/notificationList';
 import { playChime, stopChime } from '../utils/chime';
 
 const RELOAD_MS = 60000;
-const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: () => {}, cleared: { seq: 0, keys: [] } };
+const OUTSIDE = { list: [], active: false, soundOn: false, saving: false, error: '', markSeen: () => {}, addPushed: () => {}, cleared: { seq: 0, keys: [] } };
 const AlertContext = createContext(OUTSIDE);
 
 // Unanswered urgent alerts of the signed-in person, and their chime. Mount it
@@ -120,6 +120,20 @@ export function AlertProvider({ children }) {
   }
   const markSeen = seenRef.current.add;
 
+  // A phone push that came while the app is open. heard: the phone sounded it,
+  // so our own sound starts with the first repeat.
+  const addPushed = useCallback((msg, heard) => {
+    if (!active || gone.current) return;
+    if (heard) {
+      const next = addAlert(listRef.current, msg);
+      if (next !== listRef.current) {
+        chimeRef.current = heardRing(chimeRef.current, alertKeyOf(next[0]), Date.now());
+        changed(next);
+      }
+    }
+    reload(); // the server's list decides; live updates may have brought it already
+  }, [active, changed, reload]);
+
   useEffect(() => {
     gone.current = false;
     return () => {
@@ -165,7 +179,7 @@ export function AlertProvider({ children }) {
   }, [active, reload]);
 
   const error = failed.length > 0 ? "Couldn't save. Tap Seen again." : '';
-  const value = useMemo(() => ({ list, active, soundOn, saving, error, markSeen, cleared }), [list, active, soundOn, saving, error, markSeen, cleared]);
+  const value = useMemo(() => ({ list, active, soundOn, saving, error, markSeen, addPushed, cleared }), [list, active, soundOn, saving, error, markSeen, addPushed, cleared]);
   return <AlertContext.Provider value={value}>{children}</AlertContext.Provider>;
 }
 

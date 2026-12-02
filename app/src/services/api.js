@@ -1836,12 +1836,17 @@ class ApiService {
   }
 
   // ─── Notifications ─────────────────────────────────────────
-  registerPushToken(token, platform = 'expo') {
-    return this.request('/notifications/register-token', { method: 'POST', body: JSON.stringify({ token, platform }) });
+  // session: the sign-in it is for, which may not be the current one any more.
+  registerPushToken(token, platform, session) {
+    return this.request('/notifications/register-token', {
+      method: 'POST', body: JSON.stringify({ token, platform }), noAuth: true, headers: { Authorization: `Bearer ${session}` },
+    });
   }
 
-  unregisterPushToken(token) {
-    return this.request('/notifications/unregister-token', { method: 'DELETE', body: JSON.stringify({ token }) });
+  unregisterPushToken(token, session) {
+    return this.request('/notifications/unregister-token', {
+      method: 'DELETE', body: JSON.stringify({ token }), noAuth: true, headers: { Authorization: `Bearer ${session}` },
+    });
   }
 
   getNotifications(params = {}) {
