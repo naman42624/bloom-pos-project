@@ -6,7 +6,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const { redactSecrets } = require('./utils/redact');
-const { socketUserFor, socketErrorMessage, emitChange, setIo: setLiveIo } = require('./utils/live');
+const { socketUserFor, socketErrorMessage, emitChange, recheckSockets, setIo: setLiveIo } = require('./utils/live');
 const { liveChanges, LIVE_ROUTE_KINDS } = require('./middleware/live-changes');
 const path = require('path');
 
@@ -181,7 +181,8 @@ io.use(async (socket, next) => {
 setLiveIo(io);
 
 io.on('connection', (socket) => {
-  const { user } = socket;
+  // socket.user is changed in place by a re-check, so the handlers below see a new role.
+  const user = socket.user;
   console.log(`📍 Socket connected: ${user.id} (${user.role})`);
   for (const room of socket.liveRooms || []) socket.join(room);
 
@@ -191,17 +192,14 @@ io.on('connection', (socket) => {
     socket.on('live:test-emit', (data) => {
       emitChange({ kinds: data?.kinds, locationId: data?.locationId });
     });
+    socket.on('live:test-recheck', async (data, ack) => {
+      const n = await recheckSockets(data?.userId);
+      if (typeof ack === 'function') ack(n);
+    });
   }
 
-  // Delivery partner joins their own room
-  if (user.role === 'delivery_partner') {
-    socket.join(`partner:${user.id}`);
-  }
-
-  // Manager/Owner join tracking room
-  if (user.role === 'owner' || user.role === 'manager') {
-    socket.join('tracking:managers');
-  }
+  // partner:<id> and tracking:managers come with socket.liveRooms, so a
+  // re-check can move people in and out of them.
 
   // Delivery partner sends location update
   socket.on('location:update', (data) => {
@@ -396,6 +394,10 @@ httpServer.listen(PORT, () => {
     }
   }, 60 * 1000);
 });
+
+// Every minute, re-check every open socket in one go. unref: this timer must
+// never be what keeps the process (or a shutdown) waiting.
+setInterval(() => { recheckSockets().catch((err) => console.error('Live re-check failed:', err.message)); }, 60 * 1000).unref();
 
 // Graceful shutdown. io.close ends every live socket and closes the HTTP
 // server too; the apps see a transport close and reconnect on their own.
