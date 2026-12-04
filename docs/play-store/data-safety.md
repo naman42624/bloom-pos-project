@@ -11,7 +11,7 @@ These answers match the public privacy page (`/privacy`, text in `app/src/conten
 | Question | Answer |
 |---|---|
 | Does your app collect or share any of the required user data types? | Yes |
-| Is all of the user data collected by your app encrypted in transit? | Yes. Everything uses HTTPS. Proof: `app/app.json` and `app/src/services/api.js` (the live server address is https). |
+| Is all of the user data collected by your app encrypted in transit? | Yes. Everything uses HTTPS. Proof: `app/config/playConfig.js` (plain http is allowed only in development builds) and `app/src/services/api.js` (the live server address is https). |
 | Do you provide a way for users to request that their data is deleted? | Yes |
 | Where to ask for deletion (URL) | `<PUBLIC_APP_URL>/privacy#delete` |
 
@@ -30,13 +30,14 @@ For every type below, pick: **Collected: yes. Shared: no.** The "required or opt
 | Personal info > Address | Yes | No | Required | App functionality | Customer delivery addresses typed by staff | `server/routes/customers.js`, `server/routes/sales.js` |
 | Personal info > User IDs | Yes | No | Required | App functionality, Account management | Employee code | `server/routes/auth.js` |
 | Personal info > Email address | Yes | No | Optional | App functionality, Account management | Staff can type a customer's email; a website sign-up accepts one; the Profile screen shows it. | `app/src/screens/CustomerFormScreen.js`, `server/routes/auth.js`, `app/src/screens/ProfileScreen.js` |
-| Photos and videos > Photos | Yes | No | Optional | App functionality | Photos on orders, delivery proof, expense receipts, product photos, rider bike-meter photo. Only when the user taps to add one. | `app/src/screens/SaleDetailScreen.js`, `app/src/components/expenses/AddExpenseSheet.js`, `app/src/components/attendance/RiderMeterSheet.js`, `app/src/components/delivery/DeliveryActionsPanel.js`, `app/src/screens/ProductFormScreen.js` |
+| Photos and videos > Photos | Yes | No | Optional | App functionality | Photos on orders, delivery proof, expense receipts, product photos, rider bike-meter photo. Only when the user taps to add one. The camera is also used when staff tap Scan to read a label; that picture is read on the phone and is not saved or sent, so it is not collected. | `app/src/screens/SaleDetailScreen.js`, `app/src/components/expenses/AddExpenseSheet.js`, `app/src/components/attendance/RiderMeterSheet.js`, `app/src/components/delivery/DeliveryActionsPanel.js`, `app/src/screens/ProductFormScreen.js` |
 | Audio files > Voice or sound recordings | Yes | No | Optional | App functionality | Voice notes on orders. Microphone used only when the user taps to record. | `app/src/components/VoiceNoteRecorder.js`, `app/src/components/AttachmentVoiceRow.js` |
 | Financial info > Purchase history | Yes | No | Required | App functionality | Orders and amounts of the shop's customers; amounts owed. OWNER CHECK: declared "yes" so the form is not under-declared. This is the shop's own sales record, not a user's bank or card. If you decide it does not count, untick it. | `server/routes/sales.js`, `server/routes/customers.js` |
 | Financial info > Payment info (card or bank number) | No | | | | The app records "cash" or "UPI" and a reference typed by staff. It never takes a card number. | `server/routes/sales.js` |
 | App info and performance (crash logs, diagnostics) | No | | | | No analytics or crash-report tool is installed. | `app/package.json` |
 | Device or other IDs | Yes | No | Required for notifications | App functionality | The phone's notification address (push token). Sent to Expo and Google's Firebase Cloud Messaging to deliver notifications. Not the advertising ID. | `app/src/services/pushDevice.js`, `app/src/services/api.js` (registerPushToken) |
-| App activity (page views, search history, installed apps, other actions) | No | | | | No analytics. Clock-in and clock-out times (attendance) are kept. OWNER CHECK: Google has no exact type for them; the safe choice, which is recommended, is to declare them under "Other info" (collected, not shared, required, App functionality). | `app/src/` |
+| App activity (page views, search history, installed apps, other actions) | No | | | | No analytics. Clock-in and clock-out times (attendance) are kept. OWNER CHECK: Google has no exact type for them; the safe choice, which is recommended, is to declare them under **Personal info > Other info** (collected, not shared, required, App functionality). | `app/src/` |
+| App activity > Other user-generated content | Yes | No | Required | App functionality | Order notes and card messages typed by staff or customers | `server/routes/sales.js` |
 | Web browsing, Messages, Contacts, Calendar, Files and docs, Health and fitness | No | | | | Not read. | `app/app.json` (no such permissions) |
 
 Notes for the form:

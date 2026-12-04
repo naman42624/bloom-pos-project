@@ -18,7 +18,7 @@ Staff sign in with an **employee code** and a **PIN**. If you do not know them, 
 
 **4. Two questions about location**
 - **Clocking in:** the app may ask "Clock in automatically?" Tap **Continue** if you want it to clock you in when you open the app at the shop. It does not follow you when the app is closed. Tap **Not now** if you prefer to clock in by hand. You can change this later in Attendance.
-- **Riders only:** on My Deliveries tap **Share my location**. The app says the shop can see where you are. Tap **Start sharing**. A notification stays on your phone while sharing is on. Tap **Stop** when you finish, or the app stops by itself when you have no deliveries left.
+- **Riders only:** on the **Deliveries** tab (the screen is called My Deliveries) tap **Share my location**. The app says the shop can see where you are. Tap **Start sharing**. A notification stays on your phone while sharing is on. Tap **Stop** when you finish, or the app stops by itself when you have no deliveries left.
 When your phone asks about location, choose **While using the app**.
 
 **5. If something breaks**

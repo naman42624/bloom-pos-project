@@ -24,12 +24,14 @@ export const PRIVACY_POLICY = {
         'The times you clock in and out.',
         'Your location, only in the two cases described under "Location" below.',
         'The phone\'s notification address (a token), so the shop can send you notifications.',
-        'Photos you take or pick: photos on orders, delivery proof photos, receipt photos on expenses, product photos and the bike meter photo a rider takes. The app asks to use the camera or your photos only when you tap to add one.',
+        'Photos you take or pick: photos on orders, delivery proof photos, receipt photos on expenses, product photos and the bike meter photo a rider takes. The app asks to use the camera or your photos only when you tap to add a photo or to scan.',
+        'The camera, when staff tap Scan to read a flower label. The picture is read on the phone and is not saved or sent.',
         'Voice notes you record on orders. The app asks to use the microphone only when you tap to record.',
       ],
       afterParagraphs: [
-        'About the shop\'s customers: staff type in customer names, phone numbers, delivery addresses, order details, card messages and amounts owed. This is the shop\'s own business record.',
-        'A customer account holds the customer\'s name, phone number, addresses and their orders.',
+        'About the shop\'s customers: staff type in customer names, phone numbers, email addresses (optional), delivery addresses, order details, card messages and amounts owed. This is the shop\'s own business record.',
+        'A customer account holds the customer\'s name, phone number, email address if given, addresses and their orders.',
+        'Customers who send an order through the shop\'s order link (a web page) give their name, phone number, address and any payment reference they choose to add.',
       ],
     },
     {
@@ -63,7 +65,7 @@ export const PRIVACY_POLICY = {
       id: 'kept',
       heading: 'How long we keep it',
       paragraphs: [
-        'We keep it for as long as the shop uses the app. Nothing is deleted automatically today.',
+        'We keep it for as long as the shop uses the app. Nothing is deleted automatically today, except the notification address, which is removed when you sign out.',
       ],
     },
     {
@@ -86,7 +88,7 @@ export const PRIVACY_POLICY = {
       id: 'children',
       heading: 'Children',
       paragraphs: [
-        'The app is for adults who work in the shop. It is not for children, and we do not knowingly collect information from them.',
+        'The app is for adults (the shop\'s staff and its customers). It is not for children, and we do not knowingly collect information from them.',
       ],
     },
     {

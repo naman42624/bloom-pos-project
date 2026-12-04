@@ -18,7 +18,7 @@ Paste: `<PUBLIC_APP_URL>/privacy`. It must open without a login.
 - Email: naman.b956@gmail.com. Category: **Utility, productivity, communication or other** (name may differ slightly), not a game.
 - Violence, sexual content, bad language, drugs, gambling: **No** to all.
 - Does the app let users share content or talk with each other publicly? **No.** Voice notes and photos are saved on an order, seen only by the shop's team.
-- Does the app share the user's location with other users? **No.** A rider's position goes to the shop's owner and managers only, not to the public or to other users of the store. (OWNER CHECK: if the form words this as "shared with other users of the app", read it and answer for owner and managers; they are the shop's own staff.)
+- Does the app share the user's location with other users? **Yes.** A rider who starts sharing is seen by the shop's owner and managers. Nobody outside the shop sees it. (Answering Yes only adds a "Shares location" notice; it does not raise the age rating.)
 - Can users buy digital goods? **No.**
 - Expect a rating like "Everyone" or "3+". Do not change answers to get a different rating.
 
@@ -55,8 +55,8 @@ Google asks this in App content > "Foreground service permissions" (name may dif
 ### Video for Google (about 30 seconds)
 Film on a real Android phone with the screen recorder, using the test shop (Test Loc) and a test rider login. Upload it to YouTube as **Unlisted** and paste the link.
 
-1. (0:00) Open the app and sign in as the test rider.
-2. (0:05) Tap **My Deliveries**.
+1. (0:00) Open the app and sign in as the test rider. If the phone asks to allow notifications, tap **Allow**.
+2. (0:05) Tap the **Deliveries** tab at the bottom (the screen is called My Deliveries).
 3. (0:08) Tap **Share my location**.
 4. (0:12) The notice "Share your location while delivering?" appears. Let it stay on screen for a moment so a viewer can read it. It says the shop can see you on the map and that a notification stays until you tap Stop.
 5. (0:18) Tap **Start sharing**. Accept the system location prompt (choose "While using the app").

@@ -61,7 +61,7 @@ Privacy: the privacy page is linked on this listing. Questions: naman.b956@gmail
 3. The order list.
 4. Quick Checkout with a few items.
 5. An order's details with a photo.
-6. A rider's My Deliveries list.
+6. A rider's Deliveries list (the My Deliveries screen).
 7. The Attendance screen.
 8. The label scan screen.
 
