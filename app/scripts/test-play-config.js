@@ -13,21 +13,24 @@ function test(name, fn) {
   try { fn(); console.log('ok   ' + name); } catch (e) { failed++; console.log('FAIL ' + name + '\n     ' + e.message); }
 }
 const isCleartext = (p) => (Array.isArray(p) ? p[0] : p).startsWith('./plugins/withAndroidCleartext');
-const prod = () => applyPlayConfig(appJson.expo, { hasGoogleServices: false });
+const prod = () => applyPlayConfig(appJson.expo, {});
 
 test('production: no cleartext plugin', () => {
   assert.strictEqual(prod().plugins.filter(isCleartext).length, 0);
-  assert.strictEqual(applyPlayConfig(appJson.expo, { APP_VARIANT: 'preview', hasGoogleServices: false }).plugins.filter(isCleartext).length, 0);
+  assert.strictEqual(applyPlayConfig(appJson.expo, { APP_VARIANT: 'preview' }).plugins.filter(isCleartext).length, 0);
 });
 test('development: cleartext plugin present', () => {
-  const r = applyPlayConfig(appJson.expo, { APP_VARIANT: 'development', hasGoogleServices: false });
+  const r = applyPlayConfig(appJson.expo, { APP_VARIANT: 'development' });
   assert.strictEqual(r.plugins.filter(isCleartext).length, 1);
 });
 test('no firebase file, no googleServicesFile', () => {
   assert.strictEqual(prod().android.googleServicesFile, undefined);
 });
-test('firebase file sets ./google-services.json', () => {
-  assert.strictEqual(applyPlayConfig(appJson.expo, { hasGoogleServices: true }).android.googleServicesFile, './google-services.json');
+test('firebase file path is passed through as given', () => {
+  assert.strictEqual(applyPlayConfig(appJson.expo, { googleServicesFile: './google-services.json' }).android.googleServicesFile, './google-services.json');
+  assert.strictEqual(applyPlayConfig(appJson.expo, { googleServicesFile: '/eas/tmp/abc/google-services.json' }).android.googleServicesFile, '/eas/tmp/abc/google-services.json');
+  assert.strictEqual(applyPlayConfig(appJson.expo, { googleServicesFile: '' }).android.googleServicesFile, undefined);
+  assert.strictEqual(applyPlayConfig({ ...appJson.expo, android: { ...appJson.expo.android, googleServicesFile: './x.json' } }, {}).android.googleServicesFile, undefined);
 });
 test('ids', () => {
   const r = prod();
@@ -42,7 +45,7 @@ test('permissions', () => {
 });
 test('no background location anywhere', () => {
   for (const env of [{}, { APP_VARIANT: 'development' }]) {
-    const r = applyPlayConfig(appJson.expo, { ...env, hasGoogleServices: true });
+    const r = applyPlayConfig(appJson.expo, { ...env, googleServicesFile: './google-services.json' });
     const copy = JSON.parse(JSON.stringify(r));
     copy.android.blockedPermissions = copy.android.blockedPermissions.filter((p) => p !== BG);
     const s = JSON.stringify(copy);
@@ -72,7 +75,7 @@ test('audio: no background playback, media-playback service blocked', () => {
 test('input untouched', () => {
   const input = JSON.parse(JSON.stringify(appJson.expo));
   const before = JSON.parse(JSON.stringify(input));
-  applyPlayConfig(input, { APP_VARIANT: 'development', hasGoogleServices: true });
+  applyPlayConfig(input, { APP_VARIANT: 'development', googleServicesFile: './google-services.json' });
   assert.deepStrictEqual(input, before);
 });
 if (failed) { console.log(failed + ' failed'); process.exit(1); }
