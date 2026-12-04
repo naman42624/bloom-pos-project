@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView, RefreshControl, ActivityIndicator, Linking } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView, RefreshControl, ActivityIndicator, Linking, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../context/AuthContext';
@@ -26,6 +26,7 @@ import TaskCompletionModal from '../components/orderBoard/TaskCompletionModal';
 import { resolveDeadEnd } from '../components/orderBoard/OrderCard';
 import { PREP_ROLES, STAFF_ROLE_LABELS } from '../constants/orderDisplay';
 import { waLink, buildMessage, normalizePhone } from '../utils/contact';
+import RiderSharingCard from '../components/RiderSharingCard';
 
 
 const STATUS_TABS = [
@@ -1094,6 +1095,8 @@ export default function DeliveriesScreen({ navigation }) {
 
   return (
     <View style={styles.container}>
+      {/* Rider's own location sharing switch — phone app only (web has no sharing). */}
+      {user?.role === 'delivery_partner' && Platform.OS !== 'web' && <RiderSharingCard />}
       <OrderListToolbar
         search={list.search}
         onSearchChange={list.setSearch}

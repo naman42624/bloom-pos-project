@@ -18,7 +18,7 @@ function getBaseUrl() {
   return `https://api.gifttojalandhar.com/api`;
 }
 
-const API_BASE_URL = getBaseUrl();
+export const API_BASE_URL = getBaseUrl();
 
 export function getApiOrigin() {
   try {
