@@ -1,3 +1,5 @@
+// Development builds only: config/playConfig.js adds this plugin when APP_VARIANT=development.
+// Release (preview/production) builds must never allow plain http traffic.
 const { withAndroidManifest } = require('expo/config-plugins');
 
 module.exports = function withAndroidCleartext(config) {
