@@ -24,4 +24,10 @@ ok(/\/privacy\b/.test(listing), 'listing has privacy URL');
 ok(/naman\.b956@gmail\.com/.test(listing), 'listing has contact email');
 for (const f of ['data-safety.md', 'declarations.md']) ok(read(f).includes('/privacy#delete'), f + ' has /privacy#delete');
 for (const f of ['README.md', 'release-steps.md', 'tester-guide.md', 'closed-test-plan.md', 'phone-test-checklist.md']) ok(fs.existsSync(path.join(dir, f)), f + ' exists');
+const root = path.join(__dirname, '../..');
+for (const f of ['data-safety.md', 'declarations.md']) {
+  for (const m of read(f).matchAll(/`((?:app|server)\/[^`\s]+)`/g)) {
+    ok(fs.existsSync(path.join(root, m[1])), f + ' path exists: ' + m[1]);
+  }
+}
 console.log(n + '/' + n + ' passed');

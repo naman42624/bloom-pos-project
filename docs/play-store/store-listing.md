@@ -16,7 +16,7 @@ Work app for flower shop staff: orders, deliveries, clock-in and cash.
 
 ## Full description
 ```full
-Flower point POS is the work app for the team of a flower shop. It is for the shop's own staff: counter staff, florists, riders, managers and the owner. It is not a shopping app, and customers cannot place orders in it.
+Flower point POS is the work app for the team of a flower shop. It is mainly for the shop's own team: counter staff, florists, riders, managers and the owner. A customer who has an account from the shop's website can also sign in to browse the shop and see their own orders.
 
 What staff can do:
 - Sign in quickly with an employee code and PIN on the shop's phone or tablet.
@@ -30,7 +30,7 @@ What staff can do:
 
 Your location is used only in two places: automatic clock-in (while the app is open) and rider delivery sharing, which a rider starts and stops by hand. A notification stays on the phone while sharing is on.
 
-You need an account made by your shop. If you do not work in a shop that uses Flower point POS, this app is not for you.
+You need an account from your shop. If your shop does not use Flower point POS, this app is not for you.
 
 Privacy: the privacy page is linked on this listing. Questions: naman.b956@gmail.com.
 ```

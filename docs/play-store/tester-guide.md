@@ -14,7 +14,7 @@ Tap **Become a tester** (or **Accept invite**).
 On the same page tap **Download it on Google Play**. Tap **Install**. Open the app.
 
 **3. Sign in**
-Type your **employee code** and your **PIN**. If you do not know them, ask the owner. Do not share your PIN.
+Staff sign in with an **employee code** and a **PIN**. If you do not know them, ask the owner. Do not share your PIN. (The owner and managers sign in with their phone number and password instead.)
 
 **4. Two questions about location**
 - **Clocking in:** the app may ask "Clock in automatically?" Tap **Continue** if you want it to clock you in when you open the app at the shop. It does not follow you when the app is closed. Tap **Not now** if you prefer to clock in by hand. You can change this later in Attendance.
