@@ -1,6 +1,6 @@
 # Play Store release (Android, staff only) — design
 
-Status: awaiting the user's approval.
+Status: approved by the user 2026-12-04.
 
 ## Why
 The shop uses the web app on an Android device. The user wants a compliant, stable Android app on Google Play, for their own staff only. Phone push and (later) UPI reading need an installed app. Account: personal, created in 2026.
@@ -29,7 +29,7 @@ Why 1: the user wants auto clock-in kept, and it stays exactly as it is on the w
 - Adaptive icon: foreground image added, inside the safe area.
 - Production build = AAB; a `preview` APK for phone testing. versionCode is kept by EAS (`appVersionSource: remote`). Target API 36 asserted.
 - `android.allowBackup` off, so a login is not copied to another device.
-- **User confirms before first upload:** name ("Flower point POS") and id `com.bloomcart.pos` (permanent).
+- Name "Flower point POS". Application id **`com.flowerpoint.pos`** for Android and iOS (user: "can be anything unique"; picked to match the name). Permanent once uploaded; Play rejects it if taken, then pick another before the first upload.
 
 ### B. Login storage
 - The token moves to expo-secure-store on Android/iOS; the web keeps its storage. An older stored token is moved once, then deleted. If secure storage fails, sign in again; never fall back to plain storage.
@@ -40,13 +40,13 @@ Why 1: the user wants auto clock-in kept, and it stays exactly as it is on the w
 - Refused permission: the app works; manual clock-in stays.
 
 ### D. Other native checks
-- Printing, label windows (`window.open` use on native), scanner, photo, voice note, share, maps key, Android back button, keyboard over inputs, edge-to-edge insets, deep links. Each is listed with a pass/fail result; what fails is fixed.
+- Maps on Android (react-native-maps needs a Google Maps key, else map screens fail), printing, label windows (`window.open` use on native), scanner, photo, voice note, share, maps key, Android back button, keyboard over inputs, edge-to-edge insets, deep links. Each is listed with a pass/fail result; what fails is fixed.
 - A screen-level error boundary: "Something went wrong. Tap to try again." No crash service is added (nothing new is sent to third parties).
 
 ### E. Review login and privacy
 - Reviewers use a **separate demo server and database** holding made-up data; never production. A demo build setting is not needed if Google accepts a demo video, so the demo server is set up only when Google asks for login (closed test or later).
 - Public privacy page `/privacy` in the web app: what is collected (name, phone, photo, location while in use, voice notes, customer details, device token), why, who receives it (Expo, Google/Apple push), how long, contact. Same page: how to ask for an account to be deleted. No self sign-up exists in the app, so in-app deletion is expected not to apply; the answer goes in the declaration.
-- Contact email and shop's legal name come from the user.
+- Publisher on the privacy page: **Naman SAS POS Solutions**, contact **naman.b956@gmail.com** (user, 2026-12-04).
 
 ### F. Documents, in `docs/play-store/`
 store listing, data safety answers, declarations (foreground service with video script, permissions), tester guide, release steps, closed-test plan, phone test checklist.
