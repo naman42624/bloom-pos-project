@@ -29,7 +29,8 @@
         "RECORD_AUDIO"
       ],
       "blockedPermissions": [
-        "android.permission.ACCESS_BACKGROUND_LOCATION"
+        "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
       ],
       "allowBackup": false
     },
@@ -63,7 +64,8 @@
       [
         "expo-audio",
         {
-          "microphonePermission": "Flower point uses the microphone to record voice notes on orders."
+          "microphonePermission": "Flower point uses the microphone to record voice notes on orders.",
+          "enableBackgroundPlayback": false
         }
       ],
       "expo-font",

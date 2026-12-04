@@ -62,6 +62,13 @@ test('allowBackup false, adaptive icon foreground is 1024x1024', () => {
   assert.strictEqual(buf.readUInt32BE(16), 1024);
   assert.strictEqual(buf.readUInt32BE(20), 1024);
 });
+test('audio: no background playback, media-playback service blocked', () => {
+  const r = prod();
+  const audio = r.plugins.find((p) => Array.isArray(p) && p[0] === 'expo-audio');
+  assert.ok(audio, 'expo-audio plugin present');
+  assert.strictEqual(audio[1].enableBackgroundPlayback, false);
+  assert.ok(r.android.blockedPermissions.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'));
+});
 test('input untouched', () => {
   const input = JSON.parse(JSON.stringify(appJson.expo));
   const before = JSON.parse(JSON.stringify(input));
