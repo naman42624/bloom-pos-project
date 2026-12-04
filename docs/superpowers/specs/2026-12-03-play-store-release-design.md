@@ -45,7 +45,7 @@ Why 1: the user wants auto clock-in kept, and it stays exactly as it is on the w
 
 ### E. Review login and privacy
 - Reviewers use a **separate demo server and database** holding made-up data; never production. A demo build setting is not needed if Google accepts a demo video, so the demo server is set up only when Google asks for login (closed test or later).
-- Public privacy page `/privacy` in the web app: what is collected (name, phone, photo, location while in use, voice notes, customer details, device token), why, who receives it (Expo, Google/Apple push), how long, contact. Same page: how to ask for an account to be deleted. No self sign-up exists in the app, so in-app deletion is expected not to apply; the answer goes in the declaration.
+- Public privacy page `/privacy` in the web app: what is collected (name, phone, photo, location while in use, voice notes, customer details, device token), why, who receives it (Expo, Google/Apple push), how long, contact. Same page: how to ask for an account to be deleted. Customer Sign Up is hidden in the phone app (user, 2026-12-04); the web keeps it. So the app has no account creation and in-app deletion does not apply; the answer goes in the declaration.
 - Publisher on the privacy page: **Naman SAS POS Solutions**, contact **naman.b956@gmail.com** (user, 2026-12-04).
 
 ### F. Documents, in `docs/play-store/`
@@ -77,5 +77,5 @@ File layout, test shape, notice wording within staff-ux-checklist.
 - `npx expo install --check` lists several outdated expo-* packages (from before this work).
 - Check secure storage on a real phone and in Expo Go.
 - The owner creates the EAS file variable `GOOGLE_SERVICES_JSON` before a build that needs push.
-- Customer Sign Up on the login screen: Play's account-deletion rule applies if it stays in the app (user decision pending).
+- Customer Sign Up: hidden in the phone app (user, 2026-12-04); web keeps it. Data safety: no account creation in the app.
 - Known, outside this project: `POST /auth/register` lets someone with a customer's phone number take over a staff-created customer account without a code.
