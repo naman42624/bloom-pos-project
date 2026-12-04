@@ -68,3 +68,14 @@ Additive server changes only. Web behaviour unchanged except `/privacy`. `/priva
 
 ## Left to the builder
 File layout, test shape, notice wording within staff-ux-checklist.
+
+## Carried to PR 4 (from PR 1 reviews)
+- Audit the merged Android manifest: libraries add MODIFY_AUDIO_SETTINGS, RECEIVE_BOOT_COMPLETED and storage permissions (max SDK 32); confirm SYSTEM_ALERT_WINDOW is absent; block what no feature uses.
+- Assert target API 36 in the built app.
+- Phone-test builds must not use the live server and real data: decide the test server before the first preview build.
+- Google Maps key for Android map screens.
+- `npx expo install --check` lists several outdated expo-* packages (from before this work).
+- Check secure storage on a real phone and in Expo Go.
+- The owner creates the EAS file variable `GOOGLE_SERVICES_JSON` before a build that needs push.
+- Customer Sign Up on the login screen: Play's account-deletion rule applies if it stays in the app (user decision pending).
+- Known, outside this project: `POST /auth/register` lets someone with a customer's phone number take over a staff-created customer account without a code.
