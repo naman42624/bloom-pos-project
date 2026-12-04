@@ -10,6 +10,7 @@ import OrderRequestScreen from './src/screens/OrderRequestScreen';
 import PricePageScreen from './src/screens/PricePageScreen';
 import JoinScreen from './src/screens/JoinScreen';
 import DialogHost from './src/components/DialogHost';
+import AppErrorBoundary from './src/components/AppErrorBoundary';
 
 // Web-only: a customer opens this link from a WhatsApp message in their
 // phone's browser, never inside the staff app itself (which has no
@@ -72,7 +73,9 @@ function getJoinToken() {
 export default function App() {
   return (
     <>
-      <AppContent />
+      <AppErrorBoundary>
+        <AppContent />
+      </AppErrorBoundary>
       <DialogHost />
     </>
   );
