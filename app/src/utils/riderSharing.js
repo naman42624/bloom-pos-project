@@ -40,11 +40,19 @@ function bodyFromLocation(location) {
 // readToken() -> token or null; readSharingUserId() -> id saved when sharing started;
 // readSignedInUser() -> the signed-in user the app keeps on the phone;
 // post(token, body) -> { status, body }; stop() ends sharing.
-// handler.reset() starts a fresh run (call it on every Start); a stop also resets it.
-export function createLocationTaskHandler({ readToken, readSharingUserId, readSignedInUser, post, stop, log = () => {} }) {
+// readSawActive() / writeSawActive(bool) keep "a delivery was out this run" on the phone,
+// so a restarted service (Android may kill and restart it) still stops at 0. Optional.
+// handler.reset() starts a fresh run (await it on every Start); a stop also resets it.
+export function createLocationTaskHandler({
+  readToken, readSharingUserId, readSignedInUser, post, stop, log = () => {},
+  readSawActive = async () => false, writeSawActive = async () => {},
+}) {
   let state = { sawActive: false };
-  const reset = () => { state = { sawActive: false }; };
-  const stopRun = async () => { reset(); await stop(); };
+  const reset = async () => {
+    state = { sawActive: false };
+    try { await writeSawActive(false); } catch (e) { log('Sharing state not cleared', e?.message || e); }
+  };
+  const stopRun = async () => { await reset(); await stop(); };
 
   const handler = async ({ data, error } = {}) => {
     if (error) { log('Location task error', error?.message || error); return; }
@@ -73,9 +81,18 @@ export function createLocationTaskHandler({ readToken, readSharingUserId, readSi
     if (status === 401 || status === 403) { await stopRun(); return; }
     if (!(status >= 200 && status < 300)) { log('Location not saved', status); return; }
 
+    if (!state.sawActive) {
+      let saved = false;
+      try { saved = !!(await readSawActive()); } catch (e) { saved = false; }
+      if (saved) state = { sawActive: true };
+    }
     const decision = shouldStopSharing(state, res.body);
+    const flipped = decision.state.sawActive && !state.sawActive;
     state = decision.state;
-    if (decision.stop) await stopRun();
+    if (decision.stop) { await stopRun(); return; }
+    if (flipped) {
+      try { await writeSawActive(true); } catch (e) { log('Sharing state not saved', e?.message || e); }
+    }
   };
   handler.reset = reset;
   return handler;

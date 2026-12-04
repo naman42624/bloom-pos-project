@@ -4,7 +4,7 @@ import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../services/api';
 import { nextGeofenceEvents, canAutoClockIn, decideClockInWatch } from '../utils/geofenceRule';
-import { readClockInChoice, saveClockInChoice } from '../utils/locationNotice';
+import { readClockInChoice, saveClockInChoice, onClockInChoiceChange } from '../utils/locationNotice';
 import { askClockInLocation } from '../utils/clockInLocation';
 
 // Clocks staff in while the app is open at the shop. Location is used only while the
@@ -17,6 +17,7 @@ export default function useGeofence({ user, locations, enabled = true }) {
   const [choice, setChoice] = useState(null);
   const [permission, setPermission] = useState(null);
   const [loaded, setLoaded] = useState(false);
+  const [changeCount, setChangeCount] = useState(0);
   const locationsRef = useRef(locations);
   locationsRef.current = locations;
 
@@ -25,7 +26,14 @@ export default function useGeofence({ user, locations, enabled = true }) {
     return () => sub?.remove();
   }, []);
 
-  // Read the saved answer and the phone's permission whenever the app comes to the front.
+  // The Attendance switch (or this hook's own notice) saved a new answer: re-read at once,
+  // so turning it off stops the watcher now and turning it on starts it now.
+  useEffect(() => onClockInChoiceChange((changedId) => {
+    if (String(changedId) === String(userId)) setChangeCount((n) => n + 1);
+  }), [userId]);
+
+  // Read the saved answer and the phone's permission whenever the app comes to the
+  // front, and whenever the saved answer changes.
   useEffect(() => {
     if (!allowed || !appActive) return undefined;
     let cancelled = false;
@@ -41,7 +49,7 @@ export default function useGeofence({ user, locations, enabled = true }) {
       setLoaded(true);
     })();
     return () => { cancelled = true; };
-  }, [allowed, appActive, userId]);
+  }, [allowed, appActive, userId, changeCount]);
 
   const action = loaded
     ? decideClockInWatch({ enabled: allowed, appActive, choice, permission })
@@ -55,6 +63,7 @@ export default function useGeofence({ user, locations, enabled = true }) {
     let chain = Promise.resolve(); // keeps events in order across positions
 
     const handlePosition = (position) => {
+      if (cancelled) return;
       const { insideId: nowInside, events } = nextGeofenceEvents(insideId, position?.coords, locationsRef.current);
       insideId = nowInside;
       chain = chain.then(async () => {
@@ -79,6 +88,11 @@ export default function useGeofence({ user, locations, enabled = true }) {
     ).then((sub) => {
       if (cancelled) sub?.remove?.(); else subscription = sub;
     }).catch((e) => console.warn('Location watch not started', e?.message || e));
+
+    // One position straight away, so a short open at the shop still gets a first fix.
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced })
+      .then(handlePosition)
+      .catch((e) => console.warn('First location not read', e?.message || e));
 
     return () => {
       cancelled = true;

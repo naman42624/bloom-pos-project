@@ -20,7 +20,7 @@ const loc = (lat, lng, speed = 0) => ({ coords: { latitude: lat, longitude: lng,
 
 // answers: list of { status, body } or Error, used in order
 const RIDER = { id: 13855, role: 'delivery_partner' };
-function harness({ token = 't', answers = [], sharingId = 13855, signedIn = RIDER } = {}) {
+function harness({ token = 't', answers = [], sharingId = 13855, signedIn = RIDER, store } = {}) {
   const calls = { posts: [], stops: 0, logs: [] };
   const queue = answers.slice();
   const handler = createLocationTaskHandler({
@@ -35,6 +35,10 @@ function harness({ token = 't', answers = [], sharingId = 13855, signedIn = RIDE
     },
     stop: async () => { calls.stops++; },
     log: (...a) => { calls.logs.push(a); },
+    ...(store ? {
+      readSawActive: async () => store.sawActive,
+      writeSawActive: async (on) => { store.sawActive = on; store.writes.push(on); },
+    } : {}),
   });
   return { handler, calls };
 }
@@ -162,6 +166,63 @@ test('no saved sharing person stops without posting', async () => {
   await handler({ data: { locations: [loc(1, 2)] } });
   assert.strictEqual(calls.posts.length, 0);
   assert.strictEqual(calls.stops, 1);
+});
+// Kept on the phone between runs of the JS runtime (Android restarts the service).
+const phoneStore = (sawActive = false) => ({ sawActive, writes: [] });
+test('restart after an active answer, then 0, stops', async () => {
+  const store = phoneStore();
+  const first = harness({ store, answers: [{ status: 200, body: { active_deliveries: 2 } }] });
+  await first.handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(first.calls.stops, 0);
+  assert.strictEqual(store.sawActive, true);
+  // process restart: a brand-new handler with fresh memory, same phone storage
+  const second = harness({ store, answers: [{ status: 200, body: { active_deliveries: 0 } }] });
+  await second.handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(second.calls.stops, 1);
+  assert.strictEqual(store.sawActive, false);
+});
+test('a fresh handler with nothing saved does not stop at 0', async () => {
+  const store = phoneStore(false);
+  const { handler, calls } = harness({ store, answers: [{ status: 200, body: { active_deliveries: 0 } }] });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 0);
+  assert.strictEqual(store.sawActive, false);
+});
+test('Start (reset) clears the saved state', async () => {
+  const store = phoneStore(true); // left from an earlier run
+  const { handler, calls } = harness({ store, answers: [{ status: 200, body: { active_deliveries: 0 } }] });
+  await handler.reset();
+  assert.strictEqual(store.sawActive, false);
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 0);
+});
+test('saved state is written once when it turns on', async () => {
+  const store = phoneStore();
+  const { handler } = harness({ store, answers: [
+    { status: 200, body: { active_deliveries: 1 } },
+    { status: 200, body: { active_deliveries: 3 } },
+  ] });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.deepStrictEqual(store.writes, [true]);
+});
+test('a stop for another reason clears the saved state', async () => {
+  const store = phoneStore(true);
+  const { handler, calls } = harness({ store, answers: [{ status: 401, body: {} }] });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 1);
+  assert.strictEqual(store.sawActive, false);
+});
+test('a failed read of the saved state never stops', async () => {
+  const calls = { stops: 0 };
+  const handler = createLocationTaskHandler({
+    readToken: async () => 't', readSharingUserId: async () => 13855, readSignedInUser: async () => RIDER,
+    post: async () => ({ status: 200, body: { active_deliveries: 0 } }),
+    stop: async () => { calls.stops++; },
+    readSawActive: async () => { throw new Error('disk'); },
+  });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 0);
 });
 test('sharingPersonMatches', () => {
   assert.strictEqual(sharingPersonMatches(13855, RIDER), true);

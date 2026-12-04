@@ -797,17 +797,19 @@ export default function MainNavigator() {
 }
 
 function StaffTabs() {
-  const { user, locations } = useAuth();
+  const { user, locations, locked } = useAuth();
   const role = user?.role;
   const isExpoGo = Constants.appOwnership === 'expo';
   const insets = useSafeAreaInsets();
 
   // Auto clock-in while the app is open (phone app only; the web hook returns nothing).
   // Roles come from canAutoClockIn: never owner, counter staff, customer or helper.
+  // Off while the PIN lock is up: this navigator stays mounted under the lock screen
+  // with the last person, who must not be asked or clocked in for whoever is unlocking.
   const geofence = useGeofence({
     user,
     locations: locations || [],
-    enabled: !isExpoGo && !!user && canAutoClockIn(user.role),
+    enabled: !isExpoGo && !!user && canAutoClockIn(user.role) && !locked,
   });
   const clockInNotice = geofence?.notice;
 
@@ -987,7 +989,7 @@ function StaffTabs() {
     </Tab.Navigator>
     {clockInNotice && (
       <LocationNoticeSheet
-        visible={clockInNotice.visible}
+        visible={clockInNotice.visible && !locked}
         kind="clockIn"
         onContinue={clockInNotice.onContinue}
         onNotNow={clockInNotice.onNotNow}

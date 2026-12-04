@@ -3,6 +3,19 @@
 
 const keyFor = (userId) => `@petal_location_notice:${userId}`;
 
+// Lets the running clock-in hook hear about a change made elsewhere (the Attendance
+// switch) at once, instead of at the next app open. fn(userId) is called after a save.
+const listeners = new Set();
+
+export function onClockInChoiceChange(fn) {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+
+export function notifyClockInChoiceChange(userId) {
+  listeners.forEach((fn) => { try { fn(userId); } catch (e) { /* a listener must not break a save */ } });
+}
+
 export async function readClockInChoice(storage, userId) {
   try {
     const raw = await storage.getItem(keyFor(userId));
@@ -20,4 +33,5 @@ export async function saveClockInChoice(storage, userId, choice) {
   } catch (e) {
     console.warn('Could not save the location answer', e?.message);
   }
+  notifyClockInChoiceChange(userId);
 }

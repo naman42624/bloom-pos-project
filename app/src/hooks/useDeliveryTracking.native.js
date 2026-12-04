@@ -16,11 +16,23 @@ import { createLocationTaskHandler, shouldRunForUser, sharingPersonMatches } fro
 const TASK = 'BLOOMCART_DELIVERY_LOCATION_TASK';
 // Who started sharing on this phone.
 const SHARING_USER_KEY = '@petal_rider_sharing_user';
+// Set once the server said a delivery is out during this run; cleared on Start and Stop.
+// Kept on the phone so a restarted service still stops when deliveries are done.
+const SAW_ACTIVE_KEY = '@petal_rider_sharing_saw_active';
 // Where AuthContext keeps the signed-in user (STORAGE_KEY_USER there).
 const SIGNED_IN_USER_KEY = '@bloomcart_user';
 
 async function readSharingUserId() {
   return AsyncStorage.getItem(SHARING_USER_KEY);
+}
+
+async function readSawActive() {
+  return (await AsyncStorage.getItem(SAW_ACTIVE_KEY)) === '1';
+}
+
+async function writeSawActive(on) {
+  if (on) await AsyncStorage.setItem(SAW_ACTIVE_KEY, '1');
+  else await AsyncStorage.removeItem(SAW_ACTIVE_KEY);
 }
 
 async function readSignedInUser() {
@@ -50,6 +62,7 @@ async function stopSharing() {
       console.warn('Location sharing not stopped', e?.message || e);
     }
     try { await AsyncStorage.removeItem(SHARING_USER_KEY); } catch (e) { /* the task then sees no sharer and stops */ }
+    try { await AsyncStorage.removeItem(SAW_ACTIVE_KEY); } catch (e) { /* Start clears it too */ }
     announce(await isSharing());
   })();
   pendingStop = pendingStop.then(() => run);
@@ -75,6 +88,8 @@ const taskHandler = createLocationTaskHandler({
   readSignedInUser,
   post: postLocation,
   stop: stopSharing,
+  readSawActive,
+  writeSawActive,
   log: (...a) => console.warn(...a),
 });
 
@@ -97,6 +112,7 @@ export default function useDeliveryTracking({ user, enabled = false }) {
   const [sharing, setSharing] = useState(false);
   const [refused, setRefused] = useState(false);
   const [noticeVisible, setNoticeVisible] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
   const busy = useRef(false);
 
   // Keep the card in step with the service (it may stop itself while the app is away).
@@ -151,11 +167,12 @@ export default function useDeliveryTracking({ user, enabled = false }) {
       try {
         status = (await Location.requestForegroundPermissionsAsync())?.status || null;
       } catch (e) { status = null; }
+      setStartFailed(false);
       if (status !== 'granted') { setRefused(true); return; }
       setRefused(false);
       if (!(await isSharing())) {
         await AsyncStorage.setItem(SHARING_USER_KEY, String(userId));
-        taskHandler.reset();
+        await taskHandler.reset();
         await Location.startLocationUpdatesAsync(TASK, {
           accuracy: Location.Accuracy.High,
           timeInterval: 30000,
@@ -171,7 +188,9 @@ export default function useDeliveryTracking({ user, enabled = false }) {
       setSharing(await isSharing());
     } catch (e) {
       console.warn('Location sharing not started', e?.message || e);
-      setSharing(await isSharing());
+      const on = await isSharing();
+      setSharing(on);
+      if (!on) setStartFailed(true); // the card shows a plain "try again" line
     } finally {
       busy.current = false;
     }
@@ -184,6 +203,7 @@ export default function useDeliveryTracking({ user, enabled = false }) {
   }, [allowed, userId, begin]);
 
   const stop = useCallback(async () => {
+    setStartFailed(false);
     await stopSharing();
     setSharing(await isSharing());
   }, []);
@@ -199,6 +219,7 @@ export default function useDeliveryTracking({ user, enabled = false }) {
   return {
     sharing,
     refused,
+    startFailed,
     available: allowed,
     start,
     stop,

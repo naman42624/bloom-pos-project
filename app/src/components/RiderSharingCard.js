@@ -8,7 +8,7 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 // Top of My Deliveries (phone app only): the rider turns location sharing on and off.
 // Hidden where sharing can't run (web, Expo Go).
 export default function RiderSharingCard() {
-  const { sharing, refused, available, start, stop } = useRiderSharing();
+  const { sharing, refused, startFailed, available, start, stop } = useRiderSharing();
   const guard = useSubmitGuard();
   const [working, setWorking] = useState(false);
 
@@ -56,6 +56,11 @@ export default function RiderSharingCard() {
           </>
         )}
       </TouchableOpacity>
+      {startFailed && !refused && (
+        <Text style={[styles.help, styles.failText]} accessibilityLiveRegion="polite">
+          Could not start sharing. Try again.
+        </Text>
+      )}
       {refused && (
         <View style={{ marginTop: Spacing.sm }}>
           <Text style={styles.help}>Location is off for Flower point. Turn it on in your phone's Settings.</Text>
@@ -82,10 +87,12 @@ const styles = StyleSheet.create({
   onText: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text, flexShrink: 1 },
   startBtn: {
     minHeight: 52, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center',
-    backgroundColor: Colors.success, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md,
+    // Darker green than Colors.success so the white text is easy to read (about 5:1).
+    backgroundColor: '#2E7D32', borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md,
   },
   startText: { color: '#fff', fontSize: FontSize.lg, fontWeight: '700' },
   dim: { opacity: 0.6 },
+  failText: { marginTop: Spacing.sm, marginBottom: 0 },
   stopBtn: {
     minHeight: 48, alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.surface,
     borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, paddingHorizontal: Spacing.md,

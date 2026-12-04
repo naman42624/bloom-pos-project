@@ -12,7 +12,7 @@ function loadModule(file) {
   m._compile(code, file);
   return m.exports;
 }
-const { readClockInChoice, saveClockInChoice } = loadModule(path.join(__dirname, '../src/utils/locationNotice.js'));
+const { readClockInChoice, saveClockInChoice, onClockInChoiceChange } = loadModule(path.join(__dirname, '../src/utils/locationNotice.js'));
 const { askClockInLocation } = loadModule(path.join(__dirname, '../src/utils/clockInLocation.js'));
 
 function memStorage(opts = {}) {
@@ -65,6 +65,32 @@ const origWarn = console.warn; console.warn = () => {};
   await t('askClockInLocation reports denied when the prompt throws', async () => {
     const Location = { requestForegroundPermissionsAsync: async () => { throw new Error('boom'); } };
     assert.strictEqual(await askClockInLocation({ Location, storage: memStorage(), userId: 5 }), 'denied');
+  });
+  await t('a save tells listeners which person changed', async () => {
+    const heard = [];
+    const off = onClockInChoiceChange((id) => heard.push(id));
+    await saveClockInChoice(memStorage(), 5, 'no');
+    await saveClockInChoice(memStorage({ setThrows: true }), 6, 'yes');
+    off();
+    await saveClockInChoice(memStorage(), 7, 'yes');
+    assert.deepStrictEqual(heard, [5, 6]);
+  });
+  await t('askClockInLocation tells listeners again once the phone answers', async () => {
+    const heard = [];
+    // clockInLocation.js reaches locationNotice.js through node's own require: listen on that copy.
+    const shared = require(path.join(__dirname, '../src/utils/locationNotice.js'));
+    const off = shared.onClockInChoiceChange((id) => heard.push(id));
+    const Location = { requestForegroundPermissionsAsync: async () => ({ status: 'granted' }) };
+    await askClockInLocation({ Location, storage: memStorage(), userId: 9 });
+    off();
+    assert.deepStrictEqual(heard, [9, 9]);
+  });
+  await t('a listener that throws does not break a save', async () => {
+    const off = onClockInChoiceChange(() => { throw new Error('x'); });
+    const s = memStorage();
+    await saveClockInChoice(s, 5, 'yes');
+    off();
+    assert.strictEqual(await readClockInChoice(s, 5), 'yes');
   });
   console.warn = origWarn;
   if (failed) { console.log(failed + ' failed'); process.exit(1); }
