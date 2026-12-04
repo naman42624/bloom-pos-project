@@ -72,7 +72,10 @@ router.post('/location', authorize('delivery_partner'), (req, res) => {
         .run(daily.id);
     }
 
-    res.json({ success: true, message: 'Location recorded.' });
+    // How many of this rider's deliveries are still out; the phone stops sharing at 0.
+    const active = db.prepare("SELECT COUNT(*) AS c FROM deliveries WHERE delivery_partner_id = ? AND status IN ('picked_up', 'in_transit')").get(req.user.id);
+
+    res.json({ success: true, message: 'Location recorded.', active_deliveries: Number((active && active.c) || 0) });
   } catch (error) {
     console.error('Record location error:', error);
     res.status(500).json({ success: false, message: 'Failed to record location.' });
