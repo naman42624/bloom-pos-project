@@ -5,6 +5,14 @@ export function shouldRunForUser(user) {
   return !!user && user.role === 'delivery_partner';
 }
 
+// The person who started sharing must still be the one signed in, and still a rider.
+// Anything else (someone else, nobody, no saved sharer) means stop.
+export function sharingPersonMatches(sharingUserId, user) {
+  if (sharingUserId === null || sharingUserId === undefined || sharingUserId === '') return false;
+  if (!shouldRunForUser(user)) return false;
+  return String(user.id) === String(sharingUserId);
+}
+
 // Stop only when the server says 0 deliveries are out after an earlier answer said some were.
 // A missing or odd field never stops sharing.
 export function shouldStopSharing(state, answer) {
@@ -29,18 +37,30 @@ function bodyFromLocation(location) {
 }
 
 // The handler the location task runs for each batch of positions.
-// readToken() -> token or null; post(token, body) -> { status, body }; stop() ends sharing.
-export function createLocationTaskHandler({ readToken, post, stop, log = () => {} }) {
+// readToken() -> token or null; readSharingUserId() -> id saved when sharing started;
+// readSignedInUser() -> the signed-in user the app keeps on the phone;
+// post(token, body) -> { status, body }; stop() ends sharing.
+// handler.reset() starts a fresh run (call it on every Start); a stop also resets it.
+export function createLocationTaskHandler({ readToken, readSharingUserId, readSignedInUser, post, stop, log = () => {} }) {
   let state = { sawActive: false };
-  return async ({ data, error } = {}) => {
+  const reset = () => { state = { sawActive: false }; };
+  const stopRun = async () => { reset(); await stop(); };
+
+  const handler = async ({ data, error } = {}) => {
     if (error) { log('Location task error', error?.message || error); return; }
     const locations = data && data.locations;
     if (!locations || !locations.length) return;
     const latest = locations[locations.length - 1];
 
+    let sharingId = null;
+    let signedIn = null;
+    try { sharingId = await readSharingUserId(); } catch (e) { sharingId = null; }
+    try { signedIn = await readSignedInUser(); } catch (e) { signedIn = null; }
+    if (!sharingPersonMatches(sharingId, signedIn)) { await stopRun(); return; }
+
     let token = null;
     try { token = await readToken(); } catch (e) { token = null; }
-    if (!token) { await stop(); return; }
+    if (!token) { await stopRun(); return; }
 
     let res;
     try {
@@ -50,11 +70,13 @@ export function createLocationTaskHandler({ readToken, post, stop, log = () => {
       return;
     }
     const status = res && res.status;
-    if (status === 401 || status === 403) { await stop(); return; }
+    if (status === 401 || status === 403) { await stopRun(); return; }
     if (!(status >= 200 && status < 300)) { log('Location not saved', status); return; }
 
     const decision = shouldStopSharing(state, res.body);
     state = decision.state;
-    if (decision.stop) await stop();
+    if (decision.stop) await stopRun();
   };
+  handler.reset = reset;
+  return handler;
 }

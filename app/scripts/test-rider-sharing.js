@@ -13,17 +13,20 @@ function loadModule(file) {
   return m.exports;
 }
 
-const { createLocationTaskHandler, shouldStopSharing, shouldRunForUser } =
+const { createLocationTaskHandler, shouldStopSharing, shouldRunForUser, sharingPersonMatches } =
   loadModule(path.join(__dirname, '../src/utils/riderSharing.js'));
 
 const loc = (lat, lng, speed = 0) => ({ coords: { latitude: lat, longitude: lng, accuracy: 5, speed, heading: 90 } });
 
 // answers: list of { status, body } or Error, used in order
-function harness({ token = 't', answers = [] } = {}) {
+const RIDER = { id: 13855, role: 'delivery_partner' };
+function harness({ token = 't', answers = [], sharingId = 13855, signedIn = RIDER } = {}) {
   const calls = { posts: [], stops: 0, logs: [] };
   const queue = answers.slice();
   const handler = createLocationTaskHandler({
     readToken: async () => token,
+    readSharingUserId: async () => sharingId,
+    readSignedInUser: async () => signedIn,
     post: async (tok, body) => {
       calls.posts.push({ tok, body });
       const next = queue.shift() || { status: 200, body: { success: true } };
@@ -111,6 +114,62 @@ test('missing field never stops', () => {
   assert.deepStrictEqual(r, { stop: false, state: { sawActive: true } });
   r = shouldStopSharing(r.state, { active_deliveries: 0 });
   assert.strictEqual(r.stop, true);
+});
+test('a new run starting at 0 does not stop after an earlier run stopped', async () => {
+  const { handler, calls } = harness({ answers: [
+    { status: 200, body: { active_deliveries: 1 } },
+    { status: 200, body: { active_deliveries: 0 } },
+    { status: 200, body: { active_deliveries: 0 } },
+  ] });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 1);
+  handler.reset(); // what Start does before the service begins
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 1);
+});
+test('a stop resets the run even without reset()', async () => {
+  const { handler, calls } = harness({ answers: [
+    { status: 200, body: { active_deliveries: 1 } },
+    { status: 200, body: { active_deliveries: 0 } },
+    { status: 200, body: { active_deliveries: 0 } },
+  ] });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.stops, 1);
+});
+test('same person posts', async () => {
+  const { handler, calls } = harness({ sharingId: '13855', signedIn: RIDER });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.posts.length, 1);
+  assert.strictEqual(calls.stops, 0);
+});
+test('a different signed-in person stops without posting', async () => {
+  const { handler, calls } = harness({ signedIn: { id: 999, role: 'delivery_partner' } });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.posts.length, 0);
+  assert.strictEqual(calls.stops, 1);
+});
+test('nobody signed in stops without posting', async () => {
+  const { handler, calls } = harness({ signedIn: null });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.posts.length, 0);
+  assert.strictEqual(calls.stops, 1);
+});
+test('no saved sharing person stops without posting', async () => {
+  const { handler, calls } = harness({ sharingId: null });
+  await handler({ data: { locations: [loc(1, 2)] } });
+  assert.strictEqual(calls.posts.length, 0);
+  assert.strictEqual(calls.stops, 1);
+});
+test('sharingPersonMatches', () => {
+  assert.strictEqual(sharingPersonMatches(13855, RIDER), true);
+  assert.strictEqual(sharingPersonMatches('13855', RIDER), true);
+  assert.strictEqual(sharingPersonMatches(13855, { id: 13855, role: 'counter_staff' }), false);
+  assert.strictEqual(sharingPersonMatches(13855, { id: 1, role: 'delivery_partner' }), false);
+  assert.strictEqual(sharingPersonMatches(null, RIDER), false);
+  assert.strictEqual(sharingPersonMatches(13855, null), false);
 });
 test('stops when the signed-in person is not a rider', () => {
   assert.strictEqual(shouldRunForUser({ id: 1, role: 'delivery_partner' }), true);

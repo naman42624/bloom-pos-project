@@ -6,8 +6,9 @@ import { useRiderSharing } from '../context/RiderSharingContext';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 
 // Top of My Deliveries (phone app only): the rider turns location sharing on and off.
+// Hidden where sharing can't run (web, Expo Go).
 export default function RiderSharingCard() {
-  const { sharing, refused, start, stop } = useRiderSharing();
+  const { sharing, refused, available, start, stop } = useRiderSharing();
   const guard = useSubmitGuard();
   const [working, setWorking] = useState(false);
 
@@ -15,6 +16,8 @@ export default function RiderSharingCard() {
     setWorking(true);
     try { await fn(); } finally { setWorking(false); }
   });
+
+  if (!available) return null;
 
   if (sharing) {
     return (
