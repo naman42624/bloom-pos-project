@@ -72,6 +72,12 @@ test('audio: no background playback, media-playback service blocked', () => {
   assert.strictEqual(audio[1].enableBackgroundPlayback, false);
   assert.ok(r.android.blockedPermissions.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK'));
 });
+test('location prompt text matches the iOS usage description', () => {
+  const r = prod();
+  const loc = r.plugins.find((p) => Array.isArray(p) && p[0] === 'expo-location');
+  assert.ok(loc, 'expo-location plugin present');
+  assert.strictEqual(loc[1].locationWhenInUsePermission, r.ios.infoPlist.NSLocationWhenInUseUsageDescription);
+});
 test('input untouched', () => {
   const input = JSON.parse(JSON.stringify(appJson.expo));
   const before = JSON.parse(JSON.stringify(input));

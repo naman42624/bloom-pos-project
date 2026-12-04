@@ -55,7 +55,7 @@
       [
         "expo-location",
         {
-          "locationWhenInUsePermission": "Flower point needs your location for attendance geofencing and delivery tracking.",
+          "locationWhenInUsePermission": "Flower point uses your location while the app is open, to clock you in at the shop and to share a rider's position during deliveries they start.",
           "isIosBackgroundLocationEnabled": false,
           "isAndroidBackgroundLocationEnabled": false,
           "isAndroidForegroundServiceEnabled": true
