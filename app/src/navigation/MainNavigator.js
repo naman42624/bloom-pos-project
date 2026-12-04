@@ -10,6 +10,7 @@ import useGeofence from '../hooks/useGeofence';
 import LocationNoticeSheet from '../components/LocationNoticeSheet';
 import { canAutoClockIn } from '../utils/geofenceRule';
 import useDeliveryTracking from '../hooks/useDeliveryTracking';
+import { RiderSharingProvider } from '../context/RiderSharingContext';
 
 import DashboardScreen from '../screens/DashboardScreen';
 import DashboardScreenV2 from '../screens/DashboardScreenV2';
@@ -810,14 +811,17 @@ function StaffTabs() {
   });
   const clockInNotice = geofence?.notice;
 
-  // Auto delivery tracking for delivery partners
-  useDeliveryTracking({
+  // Rider location sharing: starts only when the rider taps "Share my location" on
+  // My Deliveries (RiderSharingCard, fed by the provider below). Called once here so
+  // it stops when this navigator unmounts (sign-out or a PIN switch to someone else).
+  const riderSharing = useDeliveryTracking({
     user,
     enabled: !isExpoGo && !!user && user.role === 'delivery_partner',
   });
+  const riderNotice = riderSharing?.notice;
 
   return (
-    <>
+    <RiderSharingProvider value={riderSharing}>
     <Tab.Navigator
       screenOptions={({ route }) => ({
         tabBarIcon: ({ focused, color, size }) => {
@@ -989,6 +993,14 @@ function StaffTabs() {
         onNotNow={clockInNotice.onNotNow}
       />
     )}
-    </>
+    {riderNotice && (
+      <LocationNoticeSheet
+        visible={riderNotice.visible}
+        kind="rider"
+        onContinue={riderNotice.onContinue}
+        onNotNow={riderNotice.onNotNow}
+      />
+    )}
+    </RiderSharingProvider>
   );
 }

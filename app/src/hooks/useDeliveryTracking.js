@@ -1,5 +1,7 @@
-// Web fallback — delivery tracking is not supported on web
+// Web: riders share their location only from the phone app, so this does nothing.
+// Same shape as the phone hook.
+const noop = async () => {};
+
 export default function useDeliveryTracking() {
-  const noop = () => {};
-  return { isTracking: false, startTracking: noop, stopTracking: noop };
+  return { sharing: false, refused: false, start: noop, stop: noop, notice: null };
 }

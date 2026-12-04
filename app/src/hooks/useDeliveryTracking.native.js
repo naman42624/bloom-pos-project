@@ -1,156 +1,170 @@
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
-import { AppState, Platform } from 'react-native';
-import api from '../services/api';
+import { AppState } from 'react-native';
+import { API_BASE_URL } from '../services/api';
+import { readToken } from '../services/tokenStore';
+import { createLocationTaskHandler, shouldRunForUser } from '../utils/riderSharing';
 
-const LOCATION_TASK = 'BLOOMCART_DELIVERY_LOCATION_TASK';
-const LOCATION_INTERVAL = 30000; // 30 seconds
+// A rider chooses when to share their location (the "Share my location" card on
+// My Deliveries). While on, Android runs a foreground service with a notification
+// that stays until Stop. It stops by itself when the server says no delivery is out
+// any more, when the token is gone or refused, or when the person on the phone changes.
+// Only the "while using the app" permission is asked; never background location.
+const TASK = 'BLOOMCART_DELIVERY_LOCATION_TASK';
 
-// Register background location task at module level
+// Tells a mounted hook that sharing stopped (for example, the task stopped itself).
+const listeners = new Set();
+const announce = (on) => listeners.forEach((fn) => { try { fn(on); } catch (e) { /* ignore */ } });
+
+// People who already said "Start sharing" on the notice since the app opened.
+const acceptedThisSession = new Set();
+
+// A stop that is still running (sign-out cleanup); the next mount waits for it.
+let pendingStop = Promise.resolve();
+
+async function isSharing() {
+  try { return !!(await Location.hasStartedLocationUpdatesAsync(TASK)); } catch (e) { return false; }
+}
+
+async function stopSharing() {
+  const run = (async () => {
+    try {
+      if (await isSharing()) await Location.stopLocationUpdatesAsync(TASK);
+    } catch (e) {
+      console.warn('Location sharing not stopped', e?.message || e);
+    }
+    announce(false);
+  })();
+  pendingStop = pendingStop.then(() => run);
+  return run;
+}
+
+// Uses fetch with the saved token, not the api singleton: when Android starts the
+// task without the app on screen, that singleton has no token yet.
+async function postLocation(token, body) {
+  const res = await fetch(`${API_BASE_URL}/delivery-tracking/location`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await res.json(); } catch (e) { json = null; }
+  return { status: res.status, body: json };
+}
+
 try {
-  if (!TaskManager.isTaskDefined || !TaskManager.isTaskDefined(LOCATION_TASK)) {
-    TaskManager.defineTask(LOCATION_TASK, async ({ data, error }) => {
-  if (error) {
-    console.error('Location task error:', error);
-    return;
-  }
-  if (!data?.locations?.length) return;
-
-  const location = data.locations[data.locations.length - 1]; // latest
-  try {
-    await api.recordDeliveryLocation({
-      latitude: location.coords.latitude,
-      longitude: location.coords.longitude,
-      accuracy: location.coords.accuracy,
-      speed: location.coords.speed,
-      heading: location.coords.heading,
-      battery_level: null,
-      is_moving: (location.coords.speed || 0) > 0.5 ? 1 : 0,
-    });
-  } catch (e) {
-    console.error('Failed to record delivery location:', e);
-  }
-    });
+  if (!TaskManager.isTaskDefined || !TaskManager.isTaskDefined(TASK)) {
+    TaskManager.defineTask(TASK, createLocationTaskHandler({
+      readToken,
+      post: postLocation,
+      stop: stopSharing,
+      log: (...a) => console.warn(...a),
+    }));
   }
 } catch (e) {
   console.warn('Delivery location task registration skipped:', e?.message || e);
 }
 
-export default function useDeliveryTracking({ user, enabled = false, socketRef }) {
-  const isTracking = useRef(false);
-  const hasTriedRef = useRef(false);
-  const foregroundSub = useRef(null);
+export default function useDeliveryTracking({ user, enabled = false }) {
+  const userId = user?.id;
+  const allowed = !!enabled && shouldRunForUser(user);
+  const [sharing, setSharing] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const [noticeVisible, setNoticeVisible] = useState(false);
+  const busy = useRef(false);
 
-  const startTracking = useCallback(async () => {
-    if (!enabled || !user || user.role !== 'delivery_partner') return;
-    if (isTracking.current || hasTriedRef.current) return;
+  // Keep the card in step with the service (it may stop itself while the app is away).
+  const refresh = useCallback(async () => {
+    await pendingStop;
+    setSharing(await isSharing());
+    if (allowed) {
+      try {
+        const p = await Location.getForegroundPermissionsAsync();
+        if (p?.status === 'granted') setRefused(false);
+      } catch (e) { /* keep as is */ }
+    }
+  }, [allowed]);
 
+  useEffect(() => {
+    let alive = true;
+    const onChange = (on) => { if (alive) setSharing(on); };
+    listeners.add(onChange);
+    refresh();
+    const sub = AppState.addEventListener('change', (s) => { if (s === 'active') refresh(); });
+    return () => {
+      alive = false;
+      listeners.delete(onChange);
+      sub?.remove();
+    };
+  }, [refresh]);
+
+  // Not a rider (or nobody signed in): never leave sharing on.
+  useEffect(() => {
+    if (!shouldRunForUser(user)) stopSharing();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, user?.role]);
+
+  // Sign-out or PIN switch remounts the navigator: stop. An app kill runs no JS, so
+  // sharing carries on and the card shows it again on reopen.
+  useEffect(() => () => { stopSharing(); }, []);
+
+  const begin = useCallback(async () => {
+    if (busy.current) return;
+    busy.current = true;
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        hasTriedRef.current = true;
-        return;
-      }
-
-      const { status: bgStatus } = await Location.requestBackgroundPermissionsAsync();
-      if (bgStatus !== 'granted') {
-        console.warn('Background location not granted — delivery tracking requires "Always Allow" location permission');
-        // Fall back to foreground-only watcher (no background task)
-        if (socketRef?.current && !foregroundSub.current) {
-          foregroundSub.current = await Location.watchPositionAsync(
-            { accuracy: Location.Accuracy.High, timeInterval: LOCATION_INTERVAL, distanceInterval: 10 },
-            (location) => {
-              socketRef.current?.emit('location:update', {
-                latitude: location.coords.latitude,
-                longitude: location.coords.longitude,
-                accuracy: location.coords.accuracy,
-                speed: location.coords.speed,
-                heading: location.coords.heading,
-                is_moving: (location.coords.speed || 0) > 0.5,
-              });
-              // Also record via API in foreground
-              api.recordDeliveryLocation({
-                latitude: location.coords.latitude,
-                longitude: location.coords.longitude,
-                accuracy: location.coords.accuracy,
-                speed: location.coords.speed,
-                heading: location.coords.heading,
-                battery_level: null,
-                is_moving: (location.coords.speed || 0) > 0.5 ? 1 : 0,
-              }).catch(() => {});
-            }
-          );
-        }
-        isTracking.current = true;
-        hasTriedRef.current = true;
-        return;
-      }
-
-      // Start background location updates (only with background permission)
-      const isRegistered = await TaskManager.isTaskRegisteredAsync(LOCATION_TASK);
-      if (!isRegistered) {
-        await Location.startLocationUpdatesAsync(LOCATION_TASK, {
+      let status = null;
+      try {
+        status = (await Location.requestForegroundPermissionsAsync())?.status || null;
+      } catch (e) { status = null; }
+      if (status !== 'granted') { setRefused(true); return; }
+      setRefused(false);
+      if (!(await isSharing())) {
+        await Location.startLocationUpdatesAsync(TASK, {
           accuracy: Location.Accuracy.High,
-          timeInterval: LOCATION_INTERVAL,
-          distanceInterval: 10,
-          foregroundService: Platform.OS === 'android' ? {
-            notificationTitle: 'Flower point Delivery',
-            notificationBody: 'Tracking your location for delivery',
+          timeInterval: 30000,
+          distanceInterval: 20,
+          foregroundService: {
+            notificationTitle: 'Flower point',
+            notificationBody: 'Sharing your location for deliveries',
             notificationColor: '#E91E63',
-          } : undefined,
-          pausesUpdatesAutomatically: false,
-          showsBackgroundLocationIndicator: true,
+            killServiceOnDestroy: false,
+          },
         });
       }
-
-      // Also start foreground watcher for real-time Socket.io updates
-      if (socketRef?.current && !foregroundSub.current) {
-        foregroundSub.current = await Location.watchPositionAsync(
-          { accuracy: Location.Accuracy.High, timeInterval: LOCATION_INTERVAL, distanceInterval: 10 },
-          (location) => {
-            socketRef.current?.emit('location:update', {
-              latitude: location.coords.latitude,
-              longitude: location.coords.longitude,
-              accuracy: location.coords.accuracy,
-              speed: location.coords.speed,
-              heading: location.coords.heading,
-              is_moving: (location.coords.speed || 0) > 0.5,
-            });
-          }
-        );
-      }
-
-      isTracking.current = true;
-      hasTriedRef.current = true;
+      setSharing(await isSharing());
     } catch (e) {
-      console.error('Failed to start delivery tracking:', e);
-      hasTriedRef.current = true;
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, user?.id, user?.role]);
-
-  const stopTracking = useCallback(async () => {
-    try {
-      const isRegistered = await TaskManager.isTaskRegisteredAsync(LOCATION_TASK);
-      if (isRegistered) {
-        await Location.stopLocationUpdatesAsync(LOCATION_TASK);
-      }
-      if (foregroundSub.current) {
-        foregroundSub.current.remove();
-        foregroundSub.current = null;
-      }
-      isTracking.current = false;
-      hasTriedRef.current = false;
-    } catch (e) {
-      console.error('Failed to stop delivery tracking:', e);
+      console.warn('Location sharing not started', e?.message || e);
+      setSharing(await isSharing());
+    } finally {
+      busy.current = false;
     }
   }, []);
 
-  useEffect(() => {
-    if (enabled && !hasTriedRef.current) startTracking();
-    return () => { stopTracking(); };
-  }, [enabled, startTracking, stopTracking]);
+  const start = useCallback(async () => {
+    if (!allowed) return;
+    if (acceptedThisSession.has(userId)) { await begin(); return; }
+    setNoticeVisible(true);
+  }, [allowed, userId, begin]);
 
-  return { isTracking: isTracking.current, startTracking, stopTracking };
+  const stop = useCallback(async () => {
+    await stopSharing();
+    setSharing(false);
+  }, []);
+
+  const onContinue = useCallback(async () => {
+    setNoticeVisible(false);
+    acceptedThisSession.add(userId);
+    await begin();
+  }, [userId, begin]);
+
+  const onNotNow = useCallback(() => setNoticeVisible(false), []);
+
+  return {
+    sharing,
+    refused,
+    start,
+    stop,
+    notice: allowed ? { visible: noticeVisible, onContinue, onNotNow } : null,
+  };
 }
