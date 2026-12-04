@@ -53,6 +53,9 @@ export default function PrivacyScreen() {
                 <Text style={[styles.para, styles.bulletText]}>{renderText(b, P.contactEmail)}</Text>
               </View>
             ))}
+            {(s.afterParagraphs || []).map((p, i) => (
+              <Text key={`a${i}`} style={styles.para}>{renderText(p, P.contactEmail)}</Text>
+            ))}
           </View>
         ))}
       </View>

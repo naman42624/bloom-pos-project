@@ -11,7 +11,7 @@ export const PRIVACY_POLICY = {
       heading: 'Who we are',
       paragraphs: [
         'Flower point POS is a work app for the staff of a flower shop: counter staff, florists, riders, managers and the owner. It is run by Naman SAS POS Solutions.',
-        'The app is for the shop\'s own team. Customers do not sign in to the phone app.',
+        'The app is mainly for the shop\'s own team. A customer who has an account with the shop (made on the shop\'s website) can also sign in to the phone app to browse the shop and see their own orders.',
       ],
     },
     {
@@ -26,7 +26,10 @@ export const PRIVACY_POLICY = {
         'The phone\'s notification address (a token), so the shop can send you notifications.',
         'Photos you take or pick: photos on orders, delivery proof photos, receipt photos on expenses, product photos and the bike meter photo a rider takes. The app asks to use the camera or your photos only when you tap to add one.',
         'Voice notes you record on orders. The app asks to use the microphone only when you tap to record.',
-        'What staff type in about the shop\'s customers: name, phone number, delivery addresses, order details, card messages and amounts owed. This is the shop\'s own business record.',
+      ],
+      afterParagraphs: [
+        'About the shop\'s customers: staff type in customer names, phone numbers, delivery addresses, order details, card messages and amounts owed. This is the shop\'s own business record.',
+        'A customer account holds the customer\'s name, phone number, addresses and their orders.',
       ],
     },
     {
@@ -41,9 +44,9 @@ export const PRIVACY_POLICY = {
       id: 'location',
       heading: 'Location',
       paragraphs: [
-        'The app uses your location only while the app is open. It never asks for location in the background.',
+        'For automatic clock-in, the app uses your location only while the app is open.',
         'Clock-in: if you choose Continue on the notice, the app checks your position while it is open to see whether you are at the shop. When you arrive at or leave the shop, that event and your position at that moment are sent and saved with your attendance.',
-        'Riders: when a rider taps "Share my location" and then "Start sharing", the app sends the rider\'s position, speed and direction to the shop about every 30 seconds while you move, so the shop can see the delivery on a map. A notification stays on the rider\'s phone while sharing is on. Tap Stop to end it. Sharing also stops when the rider signs out or has no deliveries left.',
+        'Riders: when a rider taps "Share my location" and then "Start sharing", the app sends the rider\'s position, speed and direction to the shop about every 30 seconds while you move, so the shop can see the delivery on a map. While sharing is on, your location keeps being sent even if you switch to another app or close this one, until you tap Stop, sign out, or have no deliveries left. A notification stays on your phone the whole time.',
         'You can turn location off at any time in your phone\'s settings.',
       ],
     },
@@ -74,9 +77,9 @@ export const PRIVACY_POLICY = {
       id: 'delete',
       heading: 'Delete your account or data',
       paragraphs: [
-        'You can ask us to delete your account and the data tied to it. Email naman.b956@gmail.com from the address or phone number the shop has for you, or ask the shop owner to send the request. Say which shop you work for and your name. We will delete it within 30 days.',
-        'What we delete: your sign-in, your PIN, your location records, your notification address, and your name and contact details from the staff list.',
-        'What we may need to keep: sales, bills and payment records the shop must keep by law. These stay without your personal details where we can remove them.',
+        'You can ask us to delete your personal details. Email naman.b956@gmail.com, or ask the shop owner to send the request. Say which shop you work for or buy from, and your name.',
+        'We do this by hand, on request. We will delete or remove your personal details within 30 days.',
+        'Sales and bills the shop must keep by law may be kept, without your name where possible.',
       ],
     },
     {

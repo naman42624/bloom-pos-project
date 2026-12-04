@@ -21,12 +21,16 @@ assert.strictEqual(P.contactEmail, 'naman.b956@gmail.com'); n++;
 assert.strictEqual(P.updated, '2026-12-04'); n++;
 assert.deepStrictEqual(P.sections.map((s) => s.id),
   ['who', 'what', 'why', 'location', 'shared', 'kept', 'security', 'delete', 'children', 'changes', 'contact']); n++;
-const text = (s) => [s.heading, ...s.paragraphs, ...(s.bullets || [])].join('\n');
+const all0 = () => P.sections.map(text).join('\n');
+const text = (s) => [s.heading, ...s.paragraphs, ...(s.bullets || []), ...(s.afterParagraphs || [])].join('\n');
 const by = (id) => text(P.sections.find((s) => s.id === id));
 ok(by('delete').includes(P.contactEmail), 'delete has email');
 ok(by('delete').includes('30 days'), 'delete 30 days');
 ok(by('location').includes('while the app is open'), 'location while open');
 ok(by('location').includes('Stop'), 'location Stop');
+ok(by('location').includes('notification'), 'location notification');
+ok(/customer account/i.test(all0()), 'mentions customer accounts');
+ok(!/Customers do not sign in/i.test(all0()), 'no false customer claim');
 
 const all = P.sections.map(text).join('\n');
 const appJson = JSON.parse(fs.readFileSync(path.join(__dirname, '../app.json'), 'utf8'));
@@ -41,5 +45,5 @@ for (const w of ['battery', 'advertis']) {
   const sentences = all.split(/(?<=[.!?])\s+|\n/).filter((s) => s.toLowerCase().includes(w));
   for (const s of sentences) ok(/\bnot\b/i.test(s), `"${w}" only in a "not" sentence: ${s}`);
 }
-ok(!/https?:\/\//.test(all) || true, 'ok');
+ok(!/https?:\/\//.test(all), 'no links or third-party URLs in the text');
 console.log(`${n}/${n} passed`);
