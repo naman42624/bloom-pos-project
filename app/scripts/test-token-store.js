@@ -26,7 +26,11 @@ function fakes(opts = {}) {
     deleteItemAsync: async (k) => { calls.secure++; if (opts.secDelThrows) throw new Error('x'); sec.delete(k); },
   };
   const legacy = {
-    getItem: async (k) => { calls.legacyGet++; return leg.has(k) ? leg.get(k) : null; },
+    getItem: async (k) => {
+      calls.legacyGet++;
+      if (opts.legGetThrows > 0) { opts.legGetThrows--; throw new Error('storage'); }
+      return leg.has(k) ? leg.get(k) : null;
+    },
     setItem: async (k, v) => { leg.set(k, v); },
     removeItem: async (k) => { if (opts.legDelThrows) throw new Error('x'); leg.delete(k); },
   };
@@ -84,6 +88,26 @@ test('clear clears both', async () => {
   f = fakes({ legDelThrows: true }); f.sec.set(S, 'a'); f.leg.set(L, 'b');
   await createTokenStore({ secure: f.secure, legacy: f.legacy, isPhone: true }).clearToken();
   assert.strictEqual(f.sec.has(S), false);
+});
+test('legacy read throws: null now, move retried on the next read', async () => {
+  const f = fakes({ legGetThrows: 1 }); f.leg.set(L, 't1');
+  const s = createTokenStore({ secure: f.secure, legacy: f.legacy, isPhone: true });
+  assert.strictEqual(await s.readToken(), null);
+  assert.strictEqual(f.leg.get(L), 't1');
+  assert.strictEqual(await s.readToken(), 't1');
+  assert.strictEqual(f.sec.get(S), 't1'); assert.strictEqual(f.leg.has(L), false);
+});
+test('secure read throws: legacy token kept, null returned', async () => {
+  const f = fakes({ getThrows: true }); f.leg.set(L, 't1');
+  const s = createTokenStore({ secure: f.secure, legacy: f.legacy, isPhone: true });
+  assert.strictEqual(await s.readToken(), null);
+  assert.strictEqual(f.leg.get(L), 't1');
+});
+test('saveToken removes a stale legacy key', async () => {
+  const f = fakes(); f.leg.set(L, 'old');
+  const s = createTokenStore({ secure: f.secure, legacy: f.legacy, isPhone: true });
+  await s.saveToken('new');
+  assert.strictEqual(f.sec.get(S), 'new'); assert.strictEqual(f.leg.has(L), false);
 });
 
 (async () => {
