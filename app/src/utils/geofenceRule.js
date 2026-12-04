@@ -53,3 +53,14 @@ export function nextGeofenceEvents(prevLocationId, coords, locations) {
   }
   return { insideId, events };
 }
+
+// What the phone app should do right now about automatic clock-in.
+// choice: 'yes' | 'no' | null (never answered). permission: 'granted' or anything else.
+// Returns 'idle' (do nothing), 'ask' (show the plain-words notice) or 'watch' (follow location).
+// A saved 'yes' without permission is 'idle': the person already answered, Attendance shows the Settings line.
+export function decideClockInWatch({ enabled, appActive, choice, permission }) {
+  if (!enabled || !appActive) return 'idle';
+  if (choice === 'no') return 'idle';
+  if (choice !== 'yes') return 'ask';
+  return permission === 'granted' ? 'watch' : 'idle';
+}

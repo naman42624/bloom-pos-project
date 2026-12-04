@@ -7,6 +7,8 @@ import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
 import { useAuth } from '../context/AuthContext';
 import useGeofence from '../hooks/useGeofence';
+import LocationNoticeSheet from '../components/LocationNoticeSheet';
+import { canAutoClockIn } from '../utils/geofenceRule';
 import useDeliveryTracking from '../hooks/useDeliveryTracking';
 
 import DashboardScreen from '../screens/DashboardScreen';
@@ -799,15 +801,14 @@ function StaffTabs() {
   const isExpoGo = Constants.appOwnership === 'expo';
   const insets = useSafeAreaInsets();
 
-  // Auto geofence for staff (not owner/customer). counter_staff excluded too:
-  // that role is a shared, stationary counter device, not a personal phone
-  // that travels with one person — geofencing it is meaningless and an
-  // "Always Allow" location prompt on a shared device is a trust/privacy risk.
-  useGeofence({
+  // Auto clock-in while the app is open (phone app only; the web hook returns nothing).
+  // Roles come from canAutoClockIn: never owner, counter staff, customer or helper.
+  const geofence = useGeofence({
     user,
     locations: locations || [],
-    enabled: !isExpoGo && !!user && user.role !== 'owner' && user.role !== 'customer' && user.role !== 'counter_staff',
+    enabled: !isExpoGo && !!user && canAutoClockIn(user.role),
   });
+  const clockInNotice = geofence?.notice;
 
   // Auto delivery tracking for delivery partners
   useDeliveryTracking({
@@ -816,6 +817,7 @@ function StaffTabs() {
   });
 
   return (
+    <>
     <Tab.Navigator
       screenOptions={({ route }) => ({
         tabBarIcon: ({ focused, color, size }) => {
@@ -979,5 +981,14 @@ function StaffTabs() {
         />
       )}
     </Tab.Navigator>
+    {clockInNotice && (
+      <LocationNoticeSheet
+        visible={clockInNotice.visible}
+        kind="clockIn"
+        onContinue={clockInNotice.onContinue}
+        onNotNow={clockInNotice.onNotNow}
+      />
+    )}
+    </>
   );
 }
