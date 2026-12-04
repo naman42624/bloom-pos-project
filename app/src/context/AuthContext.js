@@ -34,6 +34,17 @@ async function saveTokenSafe(token) {
     await saveToken(token);
   } catch (e) {
     console.warn('Could not keep the sign-in on this device:', e);
+    await clearStoredTokenQuietly();
+  }
+}
+
+// After a failed save, the store may still hold the previous person's token.
+// Clear it so a restart leaves this device signed out, not signed in as them.
+async function clearStoredTokenQuietly() {
+  try {
+    await clearToken();
+  } catch (e) {
+    console.warn('Could not clear the saved sign-in:', e);
   }
 }
 
@@ -380,6 +391,7 @@ export function AuthProvider({ children }) {
       // Storage blocked (private mode): this visit still works, but a reload
       // will need the join link again.
       console.log('Could not save the helper session on this device:', e);
+      await clearStoredTokenQuietly();
     }
     dispatch({ type: 'LOGIN', user, token, locations, activeLocation, personalDevice });
   };
