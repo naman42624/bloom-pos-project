@@ -1,5 +1,7 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, RefreshControl, Platform, Modal, TextInput, ActivityIndicator, KeyboardAvoidingView } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, RefreshControl, Platform, Modal, TextInput, ActivityIndicator, KeyboardAvoidingView, Switch, Linking } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../context/AuthContext';
@@ -8,6 +10,10 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { formatTime as formatServerTime, parseServerDate, DEFAULT_TZ } from '../utils/datetime';
 import { appAlert, showAlert } from '../utils/alert';
 import RiderMeterSheet from '../components/attendance/RiderMeterSheet';
+import { canAutoClockIn } from '../utils/geofenceRule';
+import { readClockInChoice, saveClockInChoice } from '../utils/locationNotice';
+import { askClockInLocation } from '../utils/clockInLocation';
+import LocationNoticeSheet from '../components/LocationNoticeSheet';
 import { meterStepFor, showKmBanner, suggestKind, shopToday } from '../utils/riderKm';
 
 const confirm = (title, msg, onOk) => {
@@ -29,6 +35,62 @@ function formatHours(h) {
   const hrs = Math.floor(h);
   const mins = Math.round((h - hrs) * 60);
   return `${hrs}h ${mins}m`;
+}
+
+// "Clock me in automatically" switch (phone app only). Uses the same plain-words notice and
+// foreground-only location question as the auto clock-in hook.
+function AutoClockInRow({ userId }) {
+  const [on, setOn] = useState(false);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [refused, setRefused] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const choice = await readClockInChoice(AsyncStorage, userId);
+      let granted = false;
+      try { granted = (await Location.getForegroundPermissionsAsync())?.status === 'granted'; } catch (e) { /* treat as off */ }
+      if (!alive) return;
+      setOn(choice === 'yes' && granted);
+      setRefused(choice === 'yes' && !granted);
+    })();
+    return () => { alive = false; };
+  }, [userId]);
+
+  const onToggle = async (next) => {
+    if (next) { setNoticeOpen(true); return; }
+    setOn(false);
+    setRefused(false);
+    await saveClockInChoice(AsyncStorage, userId, 'no');
+  };
+  const onContinue = async () => {
+    setNoticeOpen(false);
+    const result = await askClockInLocation({ Location, storage: AsyncStorage, userId });
+    setOn(result === 'granted');
+    setRefused(result !== 'granted');
+  };
+  const onNotNow = async () => {
+    setNoticeOpen(false);
+    await saveClockInChoice(AsyncStorage, userId, 'no');
+  };
+
+  return (
+    <View style={styles.autoCard}>
+      <View style={styles.autoRow}>
+        <Text style={styles.autoLabel}>Clock me in automatically</Text>
+        <Switch value={on} onValueChange={onToggle} trackColor={{ true: Colors.primary }} accessibilityLabel="Clock me in automatically" />
+      </View>
+      {refused && (
+        <View style={{ marginTop: Spacing.sm }}>
+          <Text style={styles.autoHelp}>Location is off for Flower point. Turn it on in your phone's Settings.</Text>
+          <TouchableOpacity style={styles.autoBtn} onPress={() => Linking.openSettings()} accessibilityRole="button">
+            <Text style={styles.autoBtnText}>Open Settings</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+      <LocationNoticeSheet visible={noticeOpen} kind="clockIn" onContinue={onContinue} onNotNow={onNotNow} />
+    </View>
+  );
 }
 
 export default function AttendanceScreen({ navigation }) {
@@ -360,6 +422,8 @@ export default function AttendanceScreen({ navigation }) {
       contentContainerStyle={styles.content}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); fetchData(); }} colors={[Colors.primary]} />}
     >
+      {Platform.OS !== 'web' && canAutoClockIn(role) && user?.id ? <AutoClockInRow userId={user.id} /> : null}
+
       {/* ─── Manager Override Banner ──────────────────────── */}
       {managerOverrideOn && role !== 'manager' && role !== 'owner' && (
         <View style={[styles.statusCard, { alignItems: 'center', backgroundColor: '#FFF3E0' }]}>
@@ -779,6 +843,13 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   content: { padding: Spacing.md, paddingBottom: 40 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+
+  autoCard: { backgroundColor: Colors.surface, borderRadius: BorderRadius.lg, padding: Spacing.md, marginBottom: Spacing.md, borderWidth: 1, borderColor: Colors.border },
+  autoRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 48 },
+  autoLabel: { flex: 1, fontSize: FontSize.md, fontWeight: '600', color: Colors.text, marginRight: Spacing.sm },
+  autoHelp: { fontSize: FontSize.sm, color: Colors.text },
+  autoBtn: { minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: Spacing.sm, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary },
+  autoBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
 
   statusCard: {
     backgroundColor: Colors.surface, borderRadius: BorderRadius.lg,

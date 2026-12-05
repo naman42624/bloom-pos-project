@@ -8,8 +8,11 @@ import TrackingScreen from './src/screens/TrackingScreen';
 import SlipScreen from './src/screens/SlipScreen';
 import OrderRequestScreen from './src/screens/OrderRequestScreen';
 import PricePageScreen from './src/screens/PricePageScreen';
+import PrivacyScreen from './src/screens/PrivacyScreen';
+import { isPrivacyPath } from './src/content/privacyPolicy';
 import JoinScreen from './src/screens/JoinScreen';
 import DialogHost from './src/components/DialogHost';
+import AppErrorBoundary from './src/components/AppErrorBoundary';
 
 // Web-only: a customer opens this link from a WhatsApp message in their
 // phone's browser, never inside the staff app itself (which has no
@@ -72,7 +75,9 @@ function getJoinToken() {
 export default function App() {
   return (
     <>
-      <AppContent />
+      <AppErrorBoundary>
+        <AppContent />
+      </AppErrorBoundary>
       <DialogHost />
     </>
   );
@@ -80,6 +85,11 @@ export default function App() {
 
 function AppContent() {
   const [joinToken, setJoinToken] = useState(getJoinToken);
+
+  // Web-only: the public privacy page (Play listing link). Checked first.
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && isPrivacyPath(window.location.pathname)) {
+    return <PrivacyScreen />;
+  }
 
   const priceCode = getPriceCode();
   if (priceCode) {

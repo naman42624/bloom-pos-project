@@ -24,3 +24,9 @@ server/uploads/
 server/scripts/.verify-bill-spares.state.json
 # verify-accounting.js run journal (an interrupted run is cleaned up by the next)
 server/scripts/.verify-accounting.state.json
+
+# Play/Firebase and Apple credentials: never commit
+app/google-services.json
+app/GoogleService-Info.plist
+# verify-delivery-tracking.js run journal
+server/scripts/.verify-delivery-tracking.state.json

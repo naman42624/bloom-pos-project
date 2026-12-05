@@ -476,11 +476,12 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
    ```
    If `PUBLIC_APP_URL` and the API's own public domain (§9) are meant to be the same domain, these two server blocks need reconciling (e.g. one Nginx site handling both `/api/*` → backend and everything else → the static web build) rather than run as truly independent configs — work out the real domain/subdomain split for this shop's setup before wiring TLS (§10) for it.
 
-2a. **Same fallback covers the slip page and open order link (added 2026-10-29).** The printed slip QR opens `<PUBLIC_APP_URL>/slip/<token>`, and customers open `<PUBLIC_APP_URL>/order-request/<token>`, `/order-request/open` and `/order-request/status/<token>`; the product label QR opens `<PUBLIC_APP_URL>/p/<code>` (public price page, API `/api/price/<code>`); a helper's join link opens `<PUBLIC_APP_URL>/join/<token>` (API `/api/auth/join/*`, see 2b for its no-access-log block). All are pages of the same web build, so the `location / { try_files $uri $uri/ /index.html; }` block above already serves them, provided no other block proxies those paths to Express. If you add explicit blocks, use:
+2a. **Same fallback covers the slip page and open order link (added 2026-10-29).** The printed slip QR opens `<PUBLIC_APP_URL>/slip/<token>`, and customers open `<PUBLIC_APP_URL>/order-request/<token>`, `/order-request/open` and `/order-request/status/<token>`; the product label QR opens `<PUBLIC_APP_URL>/p/<code>` (public price page, API `/api/price/<code>`); the public privacy page is `<PUBLIC_APP_URL>/privacy` (and `/privacy#delete`, the Play account-deletion link; no API call); a helper's join link opens `<PUBLIC_APP_URL>/join/<token>` (API `/api/auth/join/*`, see 2b for its no-access-log block). All are pages of the same web build, so the `location / { try_files $uri $uri/ /index.html; }` block above already serves them, provided no other block proxies those paths to Express. If you add explicit blocks, use:
    ```nginx
    location /slip/          { try_files $uri /index.html; }
    location /order-request/ { try_files $uri /index.html; }   # includes open and status/
    location /p/             { try_files $uri /index.html; }   # product label QR price page
+   location = /privacy      { try_files $uri /index.html; }   # public privacy page (Play listing link; /privacy/ is covered by the fallback)
    location /join/          { access_log off; try_files $uri /index.html; }   # helper join page, see 2b
    ```
    Do not proxy these prefixes to port 3001: Express only has `/api/slip/*`, `/api/order-request/*`, `/api/price/*` and `/api/auth/join/*`. Also:
