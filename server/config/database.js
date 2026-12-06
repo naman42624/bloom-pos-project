@@ -1610,6 +1610,7 @@ function ensureCompatibilityColumns() {
   // unchanged), set = this photo/voice note belongs to one specific line item.
   ensureColumn('sale_attachments', 'sale_item_id', 'INTEGER REFERENCES sale_items(id) ON DELETE CASCADE');
   runPsql('CREATE INDEX IF NOT EXISTS idx_sale_attachments_item ON sale_attachments(sale_item_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_sales_customer_id ON sales(customer_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_sales_sender_customer ON sales(sender_customer_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_sales_receiver_customer ON sales(receiver_customer_id)');
   ensureColumn('sale_drafts', 'location_id', 'INTEGER REFERENCES locations(id) ON DELETE SET NULL');

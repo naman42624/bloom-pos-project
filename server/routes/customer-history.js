@@ -161,7 +161,10 @@ router.put('/customer/:id/shared-phone', guard(async (req, res) => {
   if (typeof shared !== 'boolean') return fail(res, 400, 'Say whether this number is shared.');
   const db = await getDb();
   const u = await loadCustomer(db, req.params.id);
-  await db.prepare('UPDATE users SET is_shared_phone = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(shared ? 1 : 0, u.id);
+  await withTransaction(async (tx) => {
+    await tx.prepare('UPDATE users SET is_shared_phone = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(shared ? 1 : 0, u.id);
+    if (shared) await linker.clearClashesFor(tx, u.id);
+  });
   res.json({ success: true, data: { id: u.id, is_shared_phone: shared ? 1 : 0 } });
 }));
 

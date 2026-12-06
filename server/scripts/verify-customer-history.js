@@ -552,14 +552,58 @@ check('review: counter_staff gets 403 on the review routes', async () => {
   assert((await h.api('GET', `${chUrl}/review`, tok)).status === 403, 'review');
 });
 
+check('review: alsoCalled counts one sale once, even as customer, sender and receiver', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Ac Main', '9899920020');
+  const sale = await h.api('POST', '/sales', t, {
+    location_id: h.TEST_LOCATION_ID, order_type: 'pickup', customer_id: cid, skip_assignment: true,
+    sender_name: 'Ac Alt', receiver_name: 'Ac Alt', sender_customer_id: cid, receiver_customer_id: cid,
+    items: [{ product_name: 'Also called roses', quantity: 1, unit_price: 50, tax_rate: 0 }],
+  });
+  assert(sale.status === 201, `sale ${sale.status} ${JSON.stringify(sale.body)}`);
+  T5.acSale = sale.body.data.id;
+  await db.prepare("UPDATE sales SET customer_name = 'Ac Alt', sender_customer_id = ?, receiver_customer_id = ? WHERE id = ?").run(cid, cid, T5.acSale);
+  const also = await require('../utils/slip-linker').alsoCalled(db, cid);
+  assert(also.length === 1 && also[0].name === 'Ac Alt' && also[0].count === 1, `also ${JSON.stringify(also)}`);
+});
+
+check('review: marking a number shared clears every clash on it, by route and by resolve', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Sc Home', '9899920021');
+  const a = await h.api('POST', slipsUrl, t, { sender_name: 'Sc One', sender_phone: '9899920021' });
+  const b = await h.api('POST', slipsUrl, t, { sender_name: 'Sc Two', sender_phone: '9899920021' });
+  assert(a.body.data.review_status === 'name_clash' && b.body.data.review_status === 'name_clash', 'expected two clashes');
+  assert((await h.api('PUT', `${chUrl}/customer/${cid}/shared-phone`, t, { shared: true })).status === 200, 'shared');
+  const rv = await t5Review(t);
+  assert(!rv.clashes.some((c) => c.id === a.body.data.id || c.id === b.body.data.id), 'still in review');
+  const row = await db.prepare('SELECT sender_clash, review_status FROM customer_slips WHERE id = ?').get(a.body.data.id);
+  assert(Number(row.sender_clash) === 0 && row.review_status === 'ok', JSON.stringify(row));
+  const cid2 = await t5Cust(db, 'Sc Home2', '9899920022');
+  const c = await h.api('POST', slipsUrl, t, { sender_name: 'Sc Three', sender_phone: '9899920022' });
+  const d = await h.api('POST', slipsUrl, t, { sender_name: 'Sc Four', sender_phone: '9899920022' });
+  assert((await h.api('POST', `${slipsUrl}/${c.body.data.id}/resolve`, t, { party: 'sender', choice: 'shared' })).status === 200, 'resolve');
+  const dRow = await db.prepare('SELECT sender_clash, review_status FROM customer_slips WHERE id = ?').get(d.body.data.id);
+  assert(Number(dRow.sender_clash) === 0 && dRow.review_status === 'ok', `other slip ${JSON.stringify(dRow)}`);
+});
+
+check('review: sales(customer_id) index exists', async () => {
+  const db = await getDb();
+  const r = await db.prepare("SELECT 1 AS x FROM pg_indexes WHERE indexname = 'idx_sales_customer_id'").get();
+  assert(r, 'missing idx_sales_customer_id');
+});
+
 async function t4Cleanup() {
   const db = await getDb();
+  if (T5.acSale) {
+    await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(T5.acSale);
+    await db.prepare('DELETE FROM sales WHERE id = ?').run(T5.acSale);
+  }
   if (T4.saleId) {
     await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(T4.saleId);
     await db.prepare('DELETE FROM sales WHERE id = ?').run(T4.saleId);
   }
   await db.prepare("DELETE FROM customer_slips WHERE import_batch_id IN (SELECT id FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv'))").run();
-  await db.prepare("DELETE FROM customer_slips WHERE sender_name LIKE 'Rv %' OR sender_name LIKE 'Kp %' OR sender_name LIKE 'Sh %' OR sender_name LIKE 'Ul %' OR sender_name LIKE 'Mn %' OR sender_name LIKE 'Sp %' OR sender_name = 'Someone Different'").run();
+  await db.prepare("DELETE FROM customer_slips WHERE sender_name LIKE 'Rv %' OR sender_name LIKE 'Kp %' OR sender_name LIKE 'Sh %' OR sender_name LIKE 'Ul %' OR sender_name LIKE 'Mn %' OR sender_name LIKE 'Sp %' OR sender_name LIKE 'Sc %' OR sender_name LIKE 'Ac %' OR sender_name = 'Someone Different'").run();
   await db.prepare("DELETE FROM customer_addresses WHERE customer_id IN (SELECT id FROM users WHERE phone LIKE '989992%')").run();
   await db.prepare("DELETE FROM users WHERE phone LIKE '%989992%' AND role = 'customer'").run();
   await db.prepare("DELETE FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv')").run();

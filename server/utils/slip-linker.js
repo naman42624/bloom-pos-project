@@ -237,13 +237,26 @@ async function resolveClash(db, slipId, party, choice, userId) {
         await db.prepare('UPDATE users SET is_shared_phone = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(customerId);
         if (slip.import_batch_id) await appendBatch(db, slip.import_batch_id, 'shared_set_ids', customerId);
       }
+      await clearClashesFor(db, customerId);
     }
   }
-  const senderClash = party === 'sender' ? 0 : slip.sender_clash;
-  const receiverClash = party === 'receiver' ? 0 : slip.receiver_clash;
+  const fresh = await db.prepare('SELECT sender_clash, receiver_clash FROM customer_slips WHERE id = ?').get(slipId);
+  const senderClash = party === 'sender' ? 0 : fresh.sender_clash;
+  const receiverClash = party === 'receiver' ? 0 : fresh.receiver_clash;
   const status = reviewStatus(slip.sender_customer_id, Number(senderClash), Number(receiverClash));
   await db.prepare(`UPDATE customer_slips SET ${party}_clash = 0, review_status = ? WHERE id = ?`).run(status, slipId);
   return { review_status: status };
+}
+
+// A shared number never raises a clash: clear it on every slip where this customer is the
+// clashing party and recompute those slips' review_status.
+async function clearClashesFor(db, customerId) {
+  for (const party of ['sender', 'receiver']) {
+    await db.prepare(`UPDATE customer_slips SET ${party}_clash = 0 WHERE ${party}_customer_id = ? AND ${party}_clash = 1`).run(customerId);
+  }
+  await db.prepare(`UPDATE customer_slips SET review_status = CASE WHEN sender_customer_id IS NULL THEN 'unlinked'
+    WHEN sender_clash = 1 OR receiver_clash = 1 THEN 'name_clash' ELSE 'ok' END
+    WHERE (sender_customer_id = ? OR receiver_customer_id = ?) AND review_status IN ('name_clash', 'ok')`).run(customerId, customerId);
 }
 
 // Links an unlinked slip to a chosen customer as its sender and re-runs the clash rule.
@@ -291,17 +304,22 @@ async function alsoCalled(db, customerId) {
   const cust = await db.prepare('SELECT name FROM users WHERE id = ?').get(customerId);
   const main = cust ? cleanName(cust.name) : '';
   const rows = await db.prepare(`
-    SELECT n AS name, ts, id FROM (
-      SELECT sender_name AS n, created_at AS ts, id FROM customer_slips WHERE sender_customer_id = ?
-      UNION ALL SELECT receiver_name, created_at, id FROM customer_slips WHERE receiver_customer_id = ?
-      UNION ALL SELECT customer_name, created_at, id FROM sales WHERE customer_id = ?
-      UNION ALL SELECT sender_name, created_at, id FROM sales WHERE sender_customer_id = ?
-      UNION ALL SELECT receiver_name, created_at, id FROM sales WHERE receiver_customer_id = ?
+    SELECT n AS name, src, ts, id FROM (
+      SELECT sender_name AS n, 'slip' AS src, created_at AS ts, id FROM customer_slips WHERE sender_customer_id = ?
+      UNION ALL SELECT receiver_name, 'slip', created_at, id FROM customer_slips WHERE receiver_customer_id = ?
+      UNION ALL SELECT customer_name, 'sale', created_at, id FROM sales WHERE customer_id = ?
+      UNION ALL SELECT sender_name, 'sale', created_at, id FROM sales WHERE sender_customer_id = ?
+      UNION ALL SELECT receiver_name, 'sale', created_at, id FROM sales WHERE receiver_customer_id = ?
     ) x WHERE n IS NOT NULL ORDER BY ts, id`).all(customerId, customerId, customerId, customerId, customerId);
   const byKey = new Map();
+  const counted = new Set();
   for (const r of rows) {
     const k = cleanName(r.name);
     if (!k || k === main) continue;
+    // One slip or sale counts once per name, however many roles the customer has on it.
+    const once = `${r.src}:${r.id}:${k}`;
+    if (counted.has(once)) continue;
+    counted.add(once);
     const hit = byKey.get(k);
     if (hit) hit.count += 1;
     else byKey.set(k, { name: String(r.name).trim(), count: 1 });
@@ -309,4 +327,4 @@ async function alsoCalled(db, customerId) {
   return [...byKey.values()].sort((a, b) => b.count - a.count);
 }
 
-module.exports = { linkSlip, suggestLinks, alsoCalled, SLIP_NOT_FOUND, findCustomerByPhone, resolveParty, dupKey, saveSlipAddress, insertSlip, updateSlip, resolveClash, prepareSlipInput, findDuplicate, STAFF_NOTE };
+module.exports = { clearClashesFor, linkSlip, suggestLinks, alsoCalled, SLIP_NOT_FOUND, findCustomerByPhone, resolveParty, dupKey, saveSlipAddress, insertSlip, updateSlip, resolveClash, prepareSlipInput, findDuplicate, STAFF_NOTE };
