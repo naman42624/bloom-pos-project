@@ -134,7 +134,7 @@ async function writeSlip(db, values, ctx, existing) {
   let addrCustomer = null;
   let addrName = '';
   if (receiver.customerId) { addrCustomer = receiver.customerId; addrName = values.receiver_name; }
-  else if (sender.customerId && (!values.receiver_name || sameName(values.sender_name, values.receiver_name))) {
+  else if (sender.customerId && (!values.receiver_name || (values.sender_name && sameName(values.sender_name, values.receiver_name)))) {
     addrCustomer = sender.customerId; addrName = values.sender_name;
   }
   const newAddressId = await saveSlipAddress(db, { customerId: addrCustomer, address: values.address, name: addrName });

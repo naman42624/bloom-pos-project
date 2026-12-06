@@ -174,6 +174,15 @@ check('slips: counter_staff gets 403; no sales created', async () => {
   assert(t.n === 0 && t.sum === 0, `sales ${JSON.stringify(t)}`);
 });
 
+check('slips: sender phone only + named receiver without phone does not save the address to the sender', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const r = await h.api('POST', slipsUrl, t, { sender_phone: '9899900007', receiver_name: 'Kamla', address: '77 Elsewhere Road' });
+  assert(r.status === 201, JSON.stringify(r.body));
+  const u = (await userByPhone(db, '9899900007'))[0];
+  const n = (await db.prepare('SELECT COUNT(*) AS n FROM customer_addresses WHERE customer_id = ?').get(u.id)).n;
+  assert(Number(n) === 0, `sender got ${n} address row(s)`);
+});
+
 async function t3Cleanup() {
   const db = await getDb();
   const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '%98999%'").all()).map((x) => x.id);
