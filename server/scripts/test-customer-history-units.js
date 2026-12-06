@@ -150,6 +150,29 @@ test('sorted by date then sender name', () => {
   eq(r.items.map((i) => i.sender.name), ['Abe', 'Neha', 'Zed']);
 });
 
+test('profile birthday never enters times or last_amount', () => {
+  const r = buildReminders([ev({ date: '1990-12-11', from_profile: 1 }), ev({ date: '2024-12-11', amount: 300 })], opts());
+  eq(r.items.length, 1); eq(r.items[0].times, ['2024-12-11']); eq(r.items[0].last_amount, 300);
+  const only = buildReminders([ev({ date: '1990-12-11', from_profile: 1 })], opts());
+  eq(only.items.length, 1); eq(only.items[0].times, []);
+});
+test('missing festival only when its date could fall in the window', () => {
+  const fd = { 2026: { diwali: '2026-11-08' } };
+  const d = ev({ occasion: 'diwali', occasion_yearly: 0 });
+  eq(buildReminders([d], opts({ today: '2026-12-01', windowDays: 30, festivalDates: fd })).missing_festivals, []);
+  eq(buildReminders([d], opts({ today: '2026-12-20', windowDays: 30, festivalDates: fd })).missing_festivals, ['diwali']);
+  eq(buildReminders([d], opts({ today: '2026-12-01', windowDays: 30, festivalDates: {} })).missing_festivals, ['diwali']);
+});
+test('02-29 and 02-28 slips make one card', () => {
+  const r = buildReminders([ev({ date: '2024-02-29' }), ev({ date: '2023-02-28' })], opts({ today: '2027-02-25' }));
+  eq(r.items.length, 1); eq(r.items[0].date, '2027-02-28');
+  eq(reminderKey(ev({ date: '2024-02-29' })), reminderKey(ev({ date: '2023-02-28' })));
+});
+test('anonymous sale senders never merge', () => {
+  const a = (id) => ev({ sender_customer_id: null, sender_name: '', sender_phone: '', receiver_phone: '9899900002', sale_id: id });
+  eq(buildReminders([a(1), a(2)], opts()).items.length, 2);
+});
+
 (async () => {
   let fail = 0;
   for (const [name, fn] of tests) {

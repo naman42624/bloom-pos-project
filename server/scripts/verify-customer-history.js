@@ -657,6 +657,22 @@ check('settings: reminder values are validated with exact copy', async () => {
   r = await h.api('PUT', '/settings', t, { settings: { festival_dates: 'not json' } });
   assert(r.status === 400, 'festival bad json');
 });
+check('reminders loader: sale date is shop-local, receiver phone falls back to the sale', async () => {
+  const db = await getDb();
+  const reminders = require('../utils/reminders');
+  const { todayStr } = require('../utils/time');
+  const owner = (await db.prepare("SELECT id FROM users WHERE role = 'owner' ORDER BY id DESC LIMIT 1").get()).id;
+  const today = todayStr();
+  const yest = new Date(Date.parse(`${today}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+  const ins = await db.prepare(`INSERT INTO sales (location_id, created_by, status, occasion, receiver_name, receiver_phone, grand_total, created_at)
+    VALUES (4, ?, 'completed', 'birthday', 'Rz Receiver', '+91 98992 00077', 100, ?) RETURNING id`).get(owner, `${yest} 20:00:00`);
+  try {
+    const ev = (await reminders.loadReminderEvents(db)).find((e) => e.sale_id === ins.id);
+    assert(ev, 'sale event loaded');
+    assert(ev.receiver_phone === '9899200077', `receiver phone fallback: ${ev.receiver_phone}`);
+    assert(ev.date === today, `shop-local date ${ev.date} expected ${today}`);
+  } finally { await db.prepare('DELETE FROM sales WHERE id = ?').run(ins.id); }
+});
 async function t6Cleanup() {
   const db = await getDb();
   await db.prepare("DELETE FROM customer_slips WHERE sender_name IN ('Rm Tester','Rq Quiet')").run();
