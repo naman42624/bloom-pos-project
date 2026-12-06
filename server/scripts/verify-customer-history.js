@@ -78,7 +78,7 @@ check('slips: typed slip creates and links two customers, saves address, ok', as
   assert(addrs.length === 1, `receiver addresses ${addrs.length}`);
   const sl = await db.prepare('SELECT * FROM customer_slips WHERE id = ?').get(T3.slipA);
   assert(sl.sender_customer_id === a[0].id && sl.receiver_customer_id === b[0].id, 'links wrong');
-  assert(Number(sl.occasion_yearly) === 1 && sl.slip_date && sl.slip_date.getFullYear() === 2024, 'occasion/date');
+  assert(Number(sl.occasion_yearly) === 1 && String(sl.slip_date).includes('2024'), 'occasion/date');
 });
 check('slips: posting it again warns with duplicate_of but still saves', async () => {
   const t = await t3Owner();
@@ -94,7 +94,7 @@ check('slips: existing customer with other name links to them and flags name_cla
   assert(p.status === 201 || p.status === 200, `customer create ${p.status} ${JSON.stringify(p.body)}`);
   // The API only takes 10 digits; older rows hold other formats, so store it the odd way.
   await db.prepare("UPDATE users SET phone = '+91 98999 00003' WHERE phone = '9899900003' AND role = 'customer'").run();
-  const before = (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE phone LIKE '98999%' OR phone LIKE '+9198999%'").get()).n;
+  const before = (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '%98999%'").get()).n;
   const r = await h.api('POST', slipsUrl, t, { sender_name: 'Neha', sender_phone: '098999 00003', receiver_name: 'Zoya' });
   assert(r.status === 201, `status ${r.status} ${JSON.stringify(r.body)}`);
   assert(r.body.data.review_status === 'name_clash', `review ${r.body.data.review_status}`);
@@ -103,7 +103,7 @@ check('slips: existing customer with other name links to them and flags name_cla
   const sl = await db.prepare('SELECT * FROM customer_slips WHERE id = ?').get(r.body.data.id);
   assert(sl.sender_customer_id === priya[0].id && Number(sl.sender_clash) === 1, 'not linked to Priya');
   assert(priya[0].name === 'Priya', 'name must not change without a choice');
-  const after = (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE phone LIKE '98999%' OR phone LIKE '+9198999%'").get()).n;
+  const after = (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '%98999%'").get()).n;
   assert(Number(after) === Number(before), 'no new user expected for the sender');
 });
 check('slips: resolve rename renames the customer and clears the clash', async () => {
@@ -176,7 +176,7 @@ check('slips: counter_staff gets 403; no sales created', async () => {
 
 async function t3Cleanup() {
   const db = await getDb();
-  const ids = (await db.prepare("SELECT id FROM users WHERE phone LIKE '98999%' OR phone LIKE '+9198999%'").all()).map((x) => x.id);
+  const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '%98999%'").all()).map((x) => x.id);
   await db.prepare("DELETE FROM customer_slips WHERE sender_phone_raw LIKE '%98999%' OR receiver_phone_raw LIKE '%98999%' OR sender_name IN ('Neha','Aunty Family','Totally Else','Yy','Someone') OR receiver_name IN ('Pinky','Zoya','Kamla')").run();
   for (const id of ids) {
     await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id);
