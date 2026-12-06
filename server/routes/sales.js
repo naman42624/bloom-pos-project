@@ -2161,12 +2161,10 @@ router.post(
         }
         soldBy = Number(req.body.sold_by);
       }
-      // Occasion (optional): a known key, else refused before any write. Stored by a separate UPDATE after the INSERT.
+      // Occasion (optional): only a known key is kept, anything else is left NULL and the order saves normally.
+      // Stored by a separate UPDATE after the INSERT.
       let occasionToStore = null, occasionLabelToStore = null, occasionYearlyToStore = 0;
-      if (req.body.occasion != null && req.body.occasion !== '') {
-        if (!occasionByKey(req.body.occasion)) {
-          return res.status(400).json({ success: false, message: 'That occasion is not on the list. Pick one of the occasion chips, or leave it empty.' });
-        }
+      if (occasionByKey(req.body.occasion)) {
         occasionToStore = req.body.occasion;
         if (occasionToStore === 'other') occasionLabelToStore = String(req.body.occasion_label || '').trim().slice(0, 60) || null;
         occasionYearlyToStore = isYearly(occasionToStore, req.body.occasion_yearly) ? 1 : 0;

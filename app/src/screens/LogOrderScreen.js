@@ -490,6 +490,7 @@ export default function LogOrderScreen({ navigation, route }) {
       };
       const res = await api.createSale(payload);
       setSoldBy(null);
+      setOccasion({ occasion: null, occasion_label: '', occasion_yearly: false });
       saleId = res.data?.id;
       savedItems = res.data?.items || [];
     } catch (err) {

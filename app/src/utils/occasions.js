@@ -19,7 +19,7 @@ export const OCCASIONS = [
 export const occasionByKey = (key) => OCCASIONS.find((o) => o.key === key) || null;
 
 // Shorter text for the one-row chips only.
-const CHIP_TEXT = { valentines: "Valentine's" };
+const CHIP_TEXT = { valentines: "Valentine's", sympathy: 'Sympathy' };
 export const chipText = (o) => CHIP_TEXT[o.key] || o.label;
 
 export const OCCASION_LABEL_MAX = 60;

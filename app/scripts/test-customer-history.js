@@ -29,6 +29,12 @@ test('the chip row is the five usual occasions', () => {
   assert.deepStrictEqual(app.OCCASIONS.filter((o) => o.chip).map((o) => o.key), ['birthday', 'anniversary', 'valentines', 'mothers_day', 'sympathy']);
   assert.deepStrictEqual(server.OCCASIONS.filter((o) => o.chip).map((o) => o.key), ['birthday', 'anniversary', 'valentines', 'mothers_day', 'sympathy']);
 });
+test('chip text: Sympathy and Valentine\'s are short, the rest use the label', () => {
+  const t = (k) => app.chipText(app.occasionByKey(k));
+  assert.strictEqual(t('sympathy'), 'Sympathy');
+  assert.strictEqual(t('valentines'), "Valentine's");
+  assert.strictEqual(t('birthday'), 'Birthday');
+});
 test('sameName matches the server on the Task 2 cases and extras', () => {
   const cases = [['Mrs. Sharma', 'sharma'], ['R K Sharma', 'rk sharma'], ['Priya', 'Priya Kapoor'], ['Priya Kapoor', 'Neha'], ['', 'Neha'], ['Rahul Sharma', 'rahul']];
   for (const [a, b] of cases) assert.strictEqual(names.sameName(a, b), serverNames.sameName(a, b), `${a} / ${b}`);

@@ -880,21 +880,41 @@ check('occasion: other keeps a trimmed label and the yearly flag only when set',
   assert(rb.occasion_label === 'Retirement' && Number(rb.occasion_yearly) === 0, JSON.stringify(rb));
   assert(rc.occasion_label == null && Number(rc.occasion_yearly) === 0, JSON.stringify(rc));
 });
-check('occasion: an unknown key is refused with plain words and nothing is saved', async () => {
+check('occasion: an unknown key never blocks the order and is stored as NULL', async () => {
   const t = await t3Owner(); const db = await getDb();
-  const before = Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE sender_name = 'Oc Sender'").get()).n);
-  const r = await t8Sale(t, { occasion: 'bogus' });
-  assert(r.status === 400 && /occasion/i.test(r.body.message), `bogus ${r.status} ${JSON.stringify(r.body)}`);
-  const after = Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE sender_name = 'Oc Sender'").get()).n);
-  assert(before === after, 'a sale was saved');
+  const r = await t8Sale(t, { occasion: 'bogus', occasion_label: 'x', occasion_yearly: 1 });
+  assert(r.status === 201, `bogus ${r.status} ${JSON.stringify(r.body)}`);
+  const row = await db.prepare('SELECT occasion, occasion_label, occasion_yearly FROM sales WHERE id = ?').get(r.body.data.id);
+  assert(row.occasion == null && row.occasion_label == null && Number(row.occasion_yearly || 0) === 0, JSON.stringify(row));
 });
-check('occasion: no occasion stores NULL and the helper rebuild drops the field', async () => {
+check('occasion: no occasion stores NULL', async () => {
   const t = await t3Owner(); const db = await getDb();
   const r = await t8Sale(t, {});
   const row = await db.prepare('SELECT occasion, occasion_yearly FROM sales WHERE id = ?').get(r.body.data.id);
   assert(row.occasion == null && Number(row.occasion_yearly || 0) === 0, JSON.stringify(row));
-  const src = require('fs').readFileSync(require('path').join(__dirname, '../utils/helper-sale.js'), 'utf8');
-  assert(!/occasion/.test(src), 'helper-sale.js must not mention occasion (its rebuilt body is a whitelist)');
+});
+check('occasion: a helper sale with an occasion stores NULL', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const ph = `79894${String(Date.now()).slice(-5)}`;
+  const u = await h.api('POST', '/users', t, { name: 'Oc Helper', phone: ph, role: 'helper', access_until: new Date(Date.now() + 5 * 864e5).toISOString().slice(0, 10), location_ids: [h.TEST_LOCATION_ID] });
+  assert(u.status === 201, `helper ${u.status} ${JSON.stringify(u.body)}`);
+  T8.helperId = u.body.data.user.id;
+  const { hashPin } = require('../utils/pin');
+  await db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(await hashPin('5739'), T8.helperId);
+  const login = await h.api('POST', '/auth/staff-login', null, { employee_code: u.body.data.user.employee_code, pin: '5739' });
+  assert(login.status === 200 && login.body.data.token, `login ${login.status}`);
+  T8.productId = (await db.prepare("INSERT INTO products (name, selling_price, is_active, price_mode, is_one_off) VALUES ('Oc Helper Rose', 100, 1, 'fixed', 0)").run()).lastInsertRowid;
+  await db.prepare('INSERT INTO product_stock (product_id, location_id, quantity) VALUES (?, ?, 5)').run(T8.productId, h.TEST_LOCATION_ID);
+  const reg = await h.openRegister(t, h.TEST_LOCATION_ID, 0);
+  const r = await h.api('POST', '/sales', login.body.data.token, {
+    location_id: h.TEST_LOCATION_ID, client_ref: `ochelper${Date.now()}`, order_type: 'walk_in', occasion: 'birthday',
+    items: [{ product_id: T8.productId, quantity: 1, unit_price: 100 }], payments: [{ method: 'upi', amount: 100 }],
+  });
+  assert(r.status === 201, `helper sale ${r.status} ${JSON.stringify(r.body)}`);
+  T8.saleIds.push(r.body.data.id);
+  const row = await db.prepare('SELECT occasion, occasion_yearly FROM sales WHERE id = ?').get(r.body.data.id);
+  assert(row.occasion == null && Number(row.occasion_yearly || 0) === 0, JSON.stringify(row));
+  await h.ensureClosed(t, h.TEST_LOCATION_ID);
 });
 async function t8Cleanup() {
   const db = await getDb();
@@ -902,6 +922,8 @@ async function t8Cleanup() {
     for (const tb of ['payments', 'production_tasks', 'sale_items']) await db.prepare(`DELETE FROM ${tb} WHERE sale_id = ?`).run(id).catch(() => {});
     await db.prepare('DELETE FROM sales WHERE id = ?').run(id).catch(() => {});
   }
+  if (T8.productId) { await db.prepare('DELETE FROM product_stock WHERE product_id = ?').run(T8.productId).catch(() => {}); await db.prepare('DELETE FROM products WHERE id = ?').run(T8.productId).catch(() => {}); }
+  if (T8.helperId) { await db.prepare('DELETE FROM user_locations WHERE user_id = ?').run(T8.helperId).catch(() => {}); await db.prepare('DELETE FROM users WHERE id = ?').run(T8.helperId).catch(() => {}); }
   const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') = '9899400001'").all()).map((x) => x.id);
   for (const id of ids) { await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id); await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {}); }
 }
