@@ -1,0 +1,211 @@
+// Links old delivery slips to customers (users, role='customer'). A slip never
+// touches sales. db is the async db or a transaction from withTransaction.
+const { phoneKey, splitPhones, PHONE_KEY_SQL } = require('./phone-key');
+const { cleanName, sameName } = require('./customer-names');
+const { occasionByKey, isYearly } = require('./occasions');
+const { parseSlipDate } = require('./slip-dates');
+
+const STAFF_NOTE = 'Number belongs to a staff account.';
+
+// Customer first (lowest id), otherwise any other account with that number.
+async function findCustomerByPhone(db, key) {
+  if (!key) return null;
+  const expr = PHONE_KEY_SQL('phone');
+  const cols = 'id, name, role, is_shared_phone';
+  const cust = await db.prepare(`SELECT ${cols} FROM users WHERE ${expr} = ? AND role = 'customer' ORDER BY id LIMIT 1`).get(key);
+  if (cust) return cust;
+  const other = await db.prepare(`SELECT ${cols} FROM users WHERE ${expr} = ? AND role <> 'customer' ORDER BY id LIMIT 1`).get(key);
+  return other || null;
+}
+
+async function resolveParty(db, { name, phoneRaw }, ctx) {
+  const { key, extra } = splitPhones(phoneRaw);
+  const out = { customerId: null, clash: false, staff: false, created: false, extraPhones: extra };
+  if (!key) return out;
+  const found = await findCustomerByPhone(db, key);
+  if (found && found.role !== 'customer') { out.staff = true; return out; }
+  if (found) {
+    out.customerId = found.id;
+    out.clash = !sameName(name, found.name) && !Number(found.is_shared_phone);
+    return out;
+  }
+  const created = await db.prepare(
+    "INSERT INTO users (name, phone, password, role, created_at, updated_at) VALUES (?, ?, ?, 'customer', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+  ).run(String(name || '').trim() || 'Guest', key, ctx.passwordHash);
+  out.customerId = created.lastInsertRowid;
+  out.created = true;
+  if (ctx.createdIds) ctx.createdIds.push(out.customerId);
+  return out;
+}
+
+function dupKey(slip) {
+  const sender = splitPhones(slip.sender_phone_raw).key || cleanName(slip.sender_name);
+  const date = slip.slip_date ? String(slip.slip_date).slice(0, 10) : '';
+  return [sender, cleanName(slip.receiver_name), date, cleanName(slip.card_message)].join('|');
+}
+
+// Same de-dup as sales.js saveCustomerAddress. Returns the new row id, or null.
+async function saveSlipAddress(db, { customerId, address, name }) {
+  const addr = String(address || '').trim();
+  if (!customerId || !addr) return null;
+  const exists = await db.prepare(
+    'SELECT id FROM customer_addresses WHERE customer_id = ? AND LOWER(BTRIM(address_line_1)) = LOWER(BTRIM(?))'
+  ).get(customerId, addr);
+  if (exists) return null;
+  const cnt = (await db.prepare('SELECT COUNT(*) AS cnt FROM customer_addresses WHERE customer_id = ?').get(customerId)).cnt;
+  const label = String(name || '').trim() ? `${String(name).trim()} Address` : 'Address';
+  const r = await db.prepare(
+    'INSERT INTO customer_addresses (customer_id, label, address_line_1, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)'
+  ).run(customerId, label, addr, Number(cnt) === 0 ? 1 : 0);
+  return r.lastInsertRowid;
+}
+
+const txt = (v) => (v === undefined || v === null ? '' : String(v).trim());
+
+// Turns a request body into the values stored on a slip. { error } on bad input.
+function prepareSlipInput(body, nowYear = new Date().getFullYear()) {
+  const b = body || {};
+  const f = {
+    sender_name: txt(b.sender_name), sender_phone_raw: txt(b.sender_phone),
+    receiver_name: txt(b.receiver_name), receiver_phone_raw: txt(b.receiver_phone),
+    address: txt(b.address), relation: txt(b.relation), card_message: txt(b.card_message),
+    items_text: txt(b.items_text), note: txt(b.note),
+  };
+  if (!f.sender_name && !f.sender_phone_raw && !f.receiver_name && !f.receiver_phone_raw) {
+    return { error: 'Type at least a name or phone number for the sender or the receiver.' };
+  }
+  let amount = null;
+  if (b.amount !== undefined && b.amount !== null && String(b.amount).trim() !== '') {
+    const n = typeof b.amount === 'number' ? b.amount : Number(String(b.amount).trim());
+    if (!Number.isFinite(n) || n < 0) return { error: 'Amount must be a number, like 1800.' };
+    amount = n;
+  }
+  let slipDate = null;
+  let yearUnknown = 0;
+  if (b.date !== undefined && b.date !== null && String(b.date).trim() !== '') {
+    const p = parseSlipDate(String(b.date).trim(), 'dmy', nowYear);
+    if (p.error) return { error: p.error };
+    slipDate = p.date;
+    if (slipDate && (p.yearUnknown || b.year_unknown === true || b.year_unknown === 1)) {
+      slipDate = `2000-${slipDate.slice(5)}`;
+      yearUnknown = 1;
+    }
+  }
+  let occasion = txt(b.occasion) || null;
+  let occasionLabel = null;
+  let occasionYearly = 0;
+  if (occasion) {
+    if (!occasionByKey(occasion)) return { error: 'Pick an occasion from the list.' };
+    if (occasion === 'other') {
+      occasionLabel = txt(b.occasion_label) || null;
+      occasionYearly = isYearly('other', b.occasion_yearly) ? 1 : 0;
+    } else {
+      occasionYearly = isYearly(occasion, 0) ? 1 : 0;
+    }
+  }
+  return {
+    values: { ...f, amount, slip_date: slipDate, year_unknown: yearUnknown, occasion, occasion_label: occasionLabel, occasion_yearly: occasionYearly },
+  };
+}
+
+function reviewStatus(senderId, senderClash, receiverClash) {
+  if (!senderId) return 'unlinked';
+  return senderClash || receiverClash ? 'name_clash' : 'ok';
+}
+
+async function findDuplicate(db, values, excludeId) {
+  const key = dupKey(values);
+  const row = await db.prepare('SELECT id FROM customer_slips WHERE dup_key = ? AND id <> ? ORDER BY id LIMIT 1').get(key, excludeId || 0);
+  return row ? row.id : null;
+}
+
+// Links, saves the address, then inserts (existingId null) or updates the slip.
+async function writeSlip(db, values, ctx, existing) {
+  const sender = await resolveParty(db, { name: values.sender_name, phoneRaw: values.sender_phone_raw }, ctx);
+  const receiver = await resolveParty(db, { name: values.receiver_name, phoneRaw: values.receiver_phone_raw }, ctx);
+
+  const extras = [];
+  if (sender.staff || receiver.staff) extras.push(STAFF_NOTE);
+  const other = [...sender.extraPhones, ...receiver.extraPhones];
+  if (other.length) extras.push(`Other numbers: ${other.join(', ')}`);
+  let note = values.note;
+  for (const e of extras) if (!note.includes(e)) note = note ? `${note}\n${e}` : e;
+
+  let addrCustomer = null;
+  let addrName = '';
+  if (receiver.customerId) { addrCustomer = receiver.customerId; addrName = values.receiver_name; }
+  else if (sender.customerId && (!values.receiver_name || sameName(values.sender_name, values.receiver_name))) {
+    addrCustomer = sender.customerId; addrName = values.sender_name;
+  }
+  const newAddressId = await saveSlipAddress(db, { customerId: addrCustomer, address: values.address, name: addrName });
+
+  const row = { ...values, note, sender_customer_id: sender.customerId, receiver_customer_id: receiver.customerId };
+  const dk = dupKey(row);
+  const status = reviewStatus(sender.customerId, sender.clash, receiver.clash);
+  const cols = [row.sender_customer_id, row.receiver_customer_id, row.sender_name, row.sender_phone_raw, row.receiver_name,
+    row.receiver_phone_raw, row.relation, row.address, row.occasion, row.occasion_label, row.occasion_yearly, row.slip_date,
+    row.year_unknown, row.card_message, row.items_text, row.amount, note, dk, sender.clash ? 1 : 0, receiver.clash ? 1 : 0, status];
+  let id;
+  if (existing) {
+    id = existing.id;
+    await db.prepare(`UPDATE customer_slips SET sender_customer_id=?, receiver_customer_id=?, sender_name=?, sender_phone_raw=?,
+      receiver_name=?, receiver_phone_raw=?, relation=?, address=?, occasion=?, occasion_label=?, occasion_yearly=?, slip_date=?,
+      year_unknown=?, card_message=?, items_text=?, amount=?, note=?, dup_key=?, sender_clash=?, receiver_clash=?, review_status=?,
+      created_address_id=COALESCE(?, created_address_id) WHERE id=?`).run(...cols, newAddressId, id);
+  } else {
+    const r = await db.prepare(`INSERT INTO customer_slips (sender_customer_id, receiver_customer_id, sender_name, sender_phone_raw,
+      receiver_name, receiver_phone_raw, relation, address, occasion, occasion_label, occasion_yearly, slip_date, year_unknown,
+      card_message, items_text, amount, note, dup_key, sender_clash, receiver_clash, review_status, created_address_id, created_by)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...cols, newAddressId, ctx.userId || null);
+    id = r.lastInsertRowid;
+  }
+  const dup = await findDuplicate(db, row, id);
+  return { id, review_status: status, sender_clash: sender.clash, receiver_clash: receiver.clash, duplicate_of: dup };
+}
+
+const insertSlip = (db, values, ctx) => writeSlip(db, values, ctx, null);
+const updateSlip = (db, id, values, ctx) => writeSlip(db, values, ctx, { id });
+
+async function appendBatch(db, batchId, column, item) {
+  await db.prepare(`UPDATE customer_slip_imports SET ${column} = COALESCE(${column}, '[]'::jsonb) || ?::jsonb WHERE id = ?`)
+    .run(JSON.stringify([item]), batchId);
+}
+
+// choice: 'keep' | 'rename' | 'shared'. Clears the party's clash, recomputes review_status.
+async function resolveClash(db, slipId, party, choice, userId) {
+  if (!['sender', 'receiver'].includes(party) || !['keep', 'rename', 'shared'].includes(choice)) {
+    const e = new Error('Pick one of the three choices.'); e.status = 400; throw e;
+  }
+  const slip = await db.prepare('SELECT * FROM customer_slips WHERE id = ?').get(slipId);
+  if (!slip) { const e = new Error('Slip not found.'); e.status = 404; throw e; }
+  const customerId = slip[`${party}_customer_id`];
+  const slipName = slip[`${party}_name`];
+  if (customerId) {
+    if (choice === 'rename' && txt(slipName)) {
+      const u = await db.prepare('SELECT name FROM users WHERE id = ?').get(customerId);
+      if (u && u.name !== slipName) {
+        await db.prepare('UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(slipName, customerId);
+        if (slip.import_batch_id) {
+          const b = await db.prepare('SELECT renamed_json FROM customer_slip_imports WHERE id = ?').get(slip.import_batch_id);
+          const list = Array.isArray(b && b.renamed_json) ? b.renamed_json : [];
+          if (!list.some((r) => Number(r.id) === Number(customerId))) {
+            await appendBatch(db, slip.import_batch_id, 'renamed_json', { id: customerId, old_name: u.name });
+          }
+        }
+      }
+    } else if (choice === 'shared') {
+      const u = await db.prepare('SELECT is_shared_phone FROM users WHERE id = ?').get(customerId);
+      if (u && !Number(u.is_shared_phone)) {
+        await db.prepare('UPDATE users SET is_shared_phone = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(customerId);
+        if (slip.import_batch_id) await appendBatch(db, slip.import_batch_id, 'shared_set_ids', customerId);
+      }
+    }
+  }
+  const senderClash = party === 'sender' ? 0 : slip.sender_clash;
+  const receiverClash = party === 'receiver' ? 0 : slip.receiver_clash;
+  const status = reviewStatus(slip.sender_customer_id, Number(senderClash), Number(receiverClash));
+  await db.prepare(`UPDATE customer_slips SET ${party}_clash = 0, review_status = ? WHERE id = ?`).run(status, slipId);
+  return { review_status: status };
+}
+
+module.exports = { findCustomerByPhone, resolveParty, dupKey, saveSlipAddress, insertSlip, updateSlip, resolveClash, prepareSlipInput, findDuplicate, STAFF_NOTE };
