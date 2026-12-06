@@ -852,6 +852,11 @@ function ensureCoreTables() {
   `);
   runPsql('CREATE INDEX IF NOT EXISTS idx_special_dates_customer ON special_dates(customer_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_special_dates_date ON special_dates(date)');
+  // special_dates.customer_id was created pointing at the unused customers
+  // table, but customers live in users, so every insert on production failed
+  // the foreign key. Dropped (approved 2026-12-06; production had 0 rows).
+  // Dev never had it. Idempotent, like users_role_check below.
+  try { runPsql('ALTER TABLE special_dates DROP CONSTRAINT IF EXISTS special_dates_customer_id_fkey'); } catch (_) {}
 
   runPsql(`
     CREATE TABLE IF NOT EXISTS sale_drafts (

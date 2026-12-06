@@ -182,6 +182,12 @@ test('prepareSlipInput: year_unknown true, 1, "true" and "1" all drop the year; 
   for (const yu of [false, 0, 'false', '0', undefined]) { eq(run(yu).slip_date, '2025-12-11'); eq(run(yu).year_unknown, 0); }
 });
 
+const { toStoredDate, toMonthDay } = require('../utils/special-date');
+test('special date: month-day stored with year 2000', () => eq(toStoredDate('07-22'), '2000-07-22'));
+test('special date: single digits and a full date accepted', () => { eq(toStoredDate('7-2'), '2000-07-02'); eq(toStoredDate('2026-12-31'), '2000-12-31'); });
+test('special date: 02-29 allowed, 02-30 / 13-01 / words refused', () => { eq(toStoredDate('02-29'), '2000-02-29'); eq(toStoredDate('02-30'), null); eq(toStoredDate('13-01'), null); eq(toStoredDate('22 July'), null); eq(toStoredDate(''), null); });
+test('special date: read back as MM-DD from date text, a Date and an old text row', () => { eq(toMonthDay('2000-07-22'), '07-22'); eq(toMonthDay(new Date(2000, 6, 22)), '07-22'); eq(toMonthDay('7-2'), '07-02'); });
+
 (async () => {
   let fail = 0;
   for (const [name, fn] of tests) {

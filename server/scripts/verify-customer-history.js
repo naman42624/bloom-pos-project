@@ -369,7 +369,7 @@ check('import: undo keeps a created customer that has a recurring order, a reque
   assert((await h.api('POST', `${importsUrl}/${id}/commit`, t, {})).status === 200, 'commit');
   const k1 = await t4Cust(db, '9899910041'), k2 = await t4Cust(db, '9899910042'), k3 = await t4Cust(db, '9899910043');
   await db.prepare("INSERT INTO order_requests (customer_id, order_type, items_json, status) VALUES (?, 'pickup', '[]', 'pending')").run(k1.id);
-  await db.prepare("INSERT INTO special_dates (customer_id, label, date) VALUES (?, 'Test', '01-02')").run(k2.id);
+  await db.prepare("INSERT INTO special_dates (customer_id, label, date) VALUES (?, 'Test', '2000-01-02')").run(k2.id);
   await db.prepare("INSERT INTO recurring_orders (customer_id, location_id, next_run_date, created_by) VALUES (?, ?, CURRENT_DATE, 1)").run(k3.id, h.TEST_LOCATION_ID);
   const undo = await h.api('POST', `${importsUrl}/${id}/undo`, t, {});
   assert(undo.status === 200, JSON.stringify(undo.body));
@@ -838,6 +838,20 @@ check('insights: totals, 12 months, mix, best, reminder results', async () => {
   assert(d.best.length <= 10 && d.best[0] && d.best[0].customer_id && 'spent_sales' in d.best[0], 'best');
   assert(d.reminder_results && typeof d.reminder_results.messaged === 'number' && typeof d.reminder_results.ordered_within_14_days === 'number', 'reminder_results');
 });
+check('special dates: month-day saves and reads back as MM-DD; an impossible date is refused', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Sd Customer', '9899920077');
+  const r = await h.api('POST', `/customers/${cid}/special-dates`, t, { label: 'Birthday', date: '07-22' });
+  assert(r.status === 201 && r.body.data.date === '07-22', `${r.status} ${JSON.stringify(r.body)}`);
+  const bad = await h.api('POST', `/customers/${cid}/special-dates`, t, { label: 'Birthday', date: '02-30' });
+  assert(bad.status === 400 && /month-day/.test(bad.body.message), `${bad.status} ${JSON.stringify(bad.body)}`);
+  const prof = await h.api('GET', `/customers/${cid}`, t);
+  const sd = (prof.body.data.special_dates || []).find((d) => d.id === r.body.data.id);
+  assert(sd && sd.date === '07-22', `profile ${JSON.stringify(prof.body.data.special_dates)}`);
+  const del = await h.api('DELETE', `/customers/${cid}/special-dates/${r.body.data.id}`, t);
+  assert(del.status === 200, `delete ${del.status}`);
+});
+
 check('roles: counter staff cannot use the hub but can read a profile; helper cannot', async () => {
   await t7Setup();
   const st = t7Token(T7.staffId);
