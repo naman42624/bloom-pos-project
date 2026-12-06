@@ -7,7 +7,10 @@ import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
 import { useAuth } from '../context/AuthContext';
 import useGeofence from '../hooks/useGeofence';
+import LocationNoticeSheet from '../components/LocationNoticeSheet';
+import { canAutoClockIn } from '../utils/geofenceRule';
 import useDeliveryTracking from '../hooks/useDeliveryTracking';
+import { RiderSharingProvider } from '../context/RiderSharingContext';
 
 import DashboardScreen from '../screens/DashboardScreen';
 import DashboardScreenV2 from '../screens/DashboardScreenV2';
@@ -794,28 +797,33 @@ export default function MainNavigator() {
 }
 
 function StaffTabs() {
-  const { user, locations } = useAuth();
+  const { user, locations, locked } = useAuth();
   const role = user?.role;
   const isExpoGo = Constants.appOwnership === 'expo';
   const insets = useSafeAreaInsets();
 
-  // Auto geofence for staff (not owner/customer). counter_staff excluded too:
-  // that role is a shared, stationary counter device, not a personal phone
-  // that travels with one person — geofencing it is meaningless and an
-  // "Always Allow" location prompt on a shared device is a trust/privacy risk.
-  useGeofence({
+  // Auto clock-in while the app is open (phone app only; the web hook returns nothing).
+  // Roles come from canAutoClockIn: never owner, counter staff, customer or helper.
+  // Off while the PIN lock is up: this navigator stays mounted under the lock screen
+  // with the last person, who must not be asked or clocked in for whoever is unlocking.
+  const geofence = useGeofence({
     user,
     locations: locations || [],
-    enabled: !isExpoGo && !!user && user.role !== 'owner' && user.role !== 'customer' && user.role !== 'counter_staff',
+    enabled: !isExpoGo && !!user && canAutoClockIn(user.role) && !locked,
   });
+  const clockInNotice = geofence?.notice;
 
-  // Auto delivery tracking for delivery partners
-  useDeliveryTracking({
+  // Rider location sharing: starts only when the rider taps "Share my location" on
+  // My Deliveries (RiderSharingCard, fed by the provider below). Called once here so
+  // it stops when this navigator unmounts (sign-out or a PIN switch to someone else).
+  const riderSharing = useDeliveryTracking({
     user,
     enabled: !isExpoGo && !!user && user.role === 'delivery_partner',
   });
+  const riderNotice = riderSharing?.notice;
 
   return (
+    <RiderSharingProvider value={riderSharing}>
     <Tab.Navigator
       screenOptions={({ route }) => ({
         tabBarIcon: ({ focused, color, size }) => {
@@ -979,5 +987,22 @@ function StaffTabs() {
         />
       )}
     </Tab.Navigator>
+    {clockInNotice && (
+      <LocationNoticeSheet
+        visible={clockInNotice.visible && !locked}
+        kind="clockIn"
+        onContinue={clockInNotice.onContinue}
+        onNotNow={clockInNotice.onNotNow}
+      />
+    )}
+    {riderNotice && (
+      <LocationNoticeSheet
+        visible={riderNotice.visible}
+        kind="rider"
+        onContinue={riderNotice.onContinue}
+        onNotNow={riderNotice.onNotNow}
+      />
+    )}
+    </RiderSharingProvider>
   );
 }

@@ -28,3 +28,5 @@ server/scripts/.verify-accounting.state.json
 # Play/Firebase and Apple credentials: never commit
 app/google-services.json
 app/GoogleService-Info.plist
+# verify-delivery-tracking.js run journal
+server/scripts/.verify-delivery-tracking.state.json

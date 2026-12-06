@@ -79,3 +79,15 @@ File layout, test shape, notice wording within staff-ux-checklist.
 - The owner creates the EAS file variable `GOOGLE_SERVICES_JSON` before a build that needs push.
 - Customer Sign Up: hidden in the phone app (user, 2026-12-04); web keeps it. Data safety: no account creation in the app.
 - Known, outside this project: `POST /auth/register` lets someone with a customer's phone number take over a staff-created customer account without a code.
+
+## Carried to PR 4 (from PR 2 reviews)
+
+Phone checks (Android, release build):
+- Rider sharing keeps going after swiping the app from Recents, after Back on the first screen, and with the screen locked; the notification stays; Stop works after reopening.
+- Sharing stops on sign-out, on a PIN switch to another person, and by itself after the last delivery is marked delivered.
+- The clock-in notice never shows over the PIN pad; auto clock-in waits until the PIN is entered.
+- The Attendance switch starts and stops auto clock-in at once; refusing location shows "Open Settings".
+- A short app open inside the shop clocks in (first location reading).
+- Phone makers' battery savers (e.g. Xiaomi, Oppo, Vivo) do not kill sharing; if they do, add a plain "allow in battery settings" line.
+
+Open question for the owner (not built): someone who clocks out and then opens the app inside the shop is clocked in again (the web does the same today). Blocking it would also stop auto clock-in for split shifts.

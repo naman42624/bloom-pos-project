@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../services/api';
 import { leavePush } from '../services/pushDevice';
 import { readToken, saveToken, clearToken } from '../services/tokenStore';
+import { stopRiderSharing } from '../hooks/useDeliveryTracking';
 
 const AuthContext = createContext(null);
 
@@ -455,6 +456,8 @@ export function AuthProvider({ children }) {
     const leaving = api.token;
     await leavePush();
     if (api.token !== leaving) return; // someone else signed in meanwhile
+    // A rider's location sharing ends with their sign-out (never blocks it).
+    try { await stopRiderSharing(); } catch (e) { /* carry on signing out */ }
     api.clearToken();
     try {
       await clearSessionKeys();
