@@ -70,14 +70,16 @@ async function saveSlipAddress(db, { customerId, address, name }) {
   const addr = String(address || '').trim();
   if (!customerId || !addr) return null;
   const exists = await db.prepare(
-    'SELECT id FROM customer_addresses WHERE customer_id = ? AND LOWER(BTRIM(address_line_1)) = LOWER(BTRIM(?))'
+    'SELECT id FROM customer_addresses WHERE customer_id = ? AND LOWER(BTRIM(COALESCE(address_line_1, address))) = LOWER(BTRIM(?))'
   ).get(customerId, addr);
   if (exists) return null;
   const cnt = (await db.prepare('SELECT COUNT(*) AS cnt FROM customer_addresses WHERE customer_id = ?').get(customerId)).cnt;
   const label = String(name || '').trim() ? `${String(name).trim()} Address` : 'Address';
   const r = await db.prepare(
-    'INSERT INTO customer_addresses (customer_id, label, address_line_1, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)'
-  ).run(customerId, label, addr, Number(cnt) === 0 ? 1 : 0);
+    // Production still has an older NOT NULL address column next to
+    // address_line_1, so both are written with the same text.
+    'INSERT INTO customer_addresses (customer_id, label, address_line_1, address, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)'
+  ).run(customerId, label, addr, addr, Number(cnt) === 0 ? 1 : 0);
   return r.lastInsertRowid;
 }
 

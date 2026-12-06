@@ -638,9 +638,9 @@ router.post(
       }
 
       const result = db.prepare(
-        `INSERT INTO customer_addresses (customer_id, label, address_line_1, address_line_2, city, state, pincode, latitude, longitude, is_default)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(customerId, label, address_line_1, address_line_2 || '', city || '', state || '', pincode || '', latitude || null, longitude || null, is_default || 0);
+        `INSERT INTO customer_addresses (customer_id, label, address_line_1, address, address_line_2, city, state, pincode, latitude, longitude, is_default)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(customerId, label, address_line_1, address_line_1, address_line_2 || '', city || '', state || '', pincode || '', latitude || null, longitude || null, is_default || 0);
 
       const address = db.prepare('SELECT * FROM customer_addresses WHERE id = ?').get(result.lastInsertRowid);
       res.status(201).json({ success: true, data: address });
@@ -668,6 +668,11 @@ router.put(
           updates.push(`${field} = ?`);
           values.push(req.body[field]);
         }
+      }
+      // Keep the older address column (NOT NULL on production) in step.
+      if (req.body.address_line_1 !== undefined) {
+        updates.push('address = ?');
+        values.push(req.body.address_line_1);
       }
 
       if (req.body.is_default) {

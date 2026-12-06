@@ -492,7 +492,7 @@ check('review: rename is refused on a shared number', async () => {
 check('review: slip without a phone shows suggestions by address, link sets the sender; staff cannot be linked', async () => {
   const t = await t3Owner(); const db = await getDb();
   const cid = await t5Cust(db, 'Ul Customer', '9899920004');
-  await db.prepare("INSERT INTO customer_addresses (customer_id, label, address_line_1, is_default) VALUES (?, 'Home', '88 Suggest Street', 1)").run(cid);
+  await db.prepare("INSERT INTO customer_addresses (customer_id, label, address_line_1, address, is_default) VALUES (?, 'Home', '88 Suggest Street', '88 Suggest Street', 1)").run(cid);
   const r = await h.api('POST', slipsUrl, t, { sender_name: 'Ul Unknown', receiver_name: 'Ul Rcv', address: ' 88 suggest STREET ' });
   assert(r.body.data.review_status === 'unlinked', 'expected unlinked');
   const id = r.body.data.id;
