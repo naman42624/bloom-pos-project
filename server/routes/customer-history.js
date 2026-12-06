@@ -9,6 +9,8 @@ const importer = require('../utils/slip-import');
 const { PHONE_KEY_SQL } = require('../utils/phone-key');
 const { cleanName } = require('../utils/customer-names');
 const { SLIP_FIELDS, headerKey, guessMapping } = require('../utils/slip-columns');
+const reminders = require('../utils/reminders');
+const { todayStr } = require('../utils/time');
 
 const router = express.Router();
 router.use(authenticate, authorize('owner', 'manager'));
@@ -236,6 +238,56 @@ router.get('/imports', guard(async (req, res) => {
 router.post('/imports/:id/undo', authorize('owner'), guard(async (req, res) => {
   const out = await withTransaction((tx) => importer.undoImport(tx, req.params.id));
   res.json({ success: true, data: out });
+}));
+
+// ---- Reminders and gone quiet ----
+const REMINDER_ACTIONS = ['messaged_sender', 'wished_receiver', 'ordered', 'skip', 'never', 'quiet_messaged', 'quiet_never'];
+
+router.get('/reminders', guard(async (req, res) => {
+  const db = await getDb();
+  const days = req.query.days === '30' ? 30 : 7;
+  const today = todayStr();
+  const st = await reminders.loadSettings(db);
+  const [events, actions, ordersBySender] = await Promise.all([
+    reminders.loadReminderEvents(db), reminders.loadActions(db), reminders.loadOrdersBySender(db, today)]);
+  const out = reminders.buildReminders(events, { today, windowDays: days, leadDays: st.leadDays, festivalDates: st.festivalDates, actions, ordersBySender });
+  res.json({ success: true, data: { items: out.items, missing_festivals: out.missing_festivals, templates: st.templates, shop_name: st.shopName } });
+}));
+
+router.post('/reminders/action', guard(async (req, res) => {
+  const { reminder_key: key, action } = req.body || {};
+  const year = Number(req.body && req.body.year);
+  if (typeof key !== 'string' || !key.trim() || key.length > 300 || !Number.isInteger(year) || year < 2000 || year > 2200
+    || !REMINDER_ACTIONS.includes(action)) {
+    return fail(res, 400, 'That reminder could not be saved. Close the list, open it again and try once more.');
+  }
+  const db = await getDb();
+  const dup = await db.prepare('SELECT id FROM customer_reminder_actions WHERE reminder_key = ? AND year = ? AND action = ?').get(key, year, action);
+  if (!dup) {
+    await db.prepare('INSERT INTO customer_reminder_actions (reminder_key, year, action, user_id) VALUES (?, ?, ?, ?)').run(key, year, action, req.user.id);
+  }
+  res.json({ success: true, data: { reminder_key: key, year, action } });
+}));
+
+router.get('/quiet', guard(async (req, res) => {
+  const db = await getDb();
+  const st = await reminders.loadSettings(db);
+  const items = await reminders.goneQuiet(db, { today: todayStr(), months: st.quietMonths });
+  res.json({ success: true, data: { items, templates: st.templates, shop_name: st.shopName } });
+}));
+
+router.post('/quiet/:customerId/action', guard(async (req, res) => {
+  const id = req.params.customerId;
+  const action = req.body && req.body.action;
+  if (!/^\d{1,9}$/.test(id) || !['quiet_messaged', 'quiet_never'].includes(action)) {
+    return fail(res, 400, 'That could not be saved. Go back to the list and try again.');
+  }
+  const db = await getDb();
+  const c = await db.prepare("SELECT id FROM users WHERE id = ? AND role = 'customer'").get(id);
+  if (!c) return fail(res, 404, 'That customer was not found. Go back to the list and open it again.');
+  const year = Number(todayStr().slice(0, 4));
+  await db.prepare('INSERT INTO customer_reminder_actions (reminder_key, year, action, user_id) VALUES (?, ?, ?, ?)').run(`quiet|c:${id}`, year, action, req.user.id);
+  res.json({ success: true, data: { customer_id: Number(id), action } });
 }));
 
 module.exports = router;

@@ -6,6 +6,7 @@ const { guessOccasion, festivalDate, isYearly } = require('../utils/occasions');
 const { parseSlipDate } = require('../utils/slip-dates');
 const { guessMapping } = require('../utils/slip-columns');
 const { DEFAULT_TEMPLATES, fillTemplate } = require('../utils/reminder-messages');
+const { nextOccurrence, buildReminders, reminderKey } = require('../utils/reminders');
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -86,6 +87,68 @@ test('fillTemplate with relation', () => eq(fillTemplate(DEFAULT_TEMPLATES.sende
 test('fillTemplate without receiver', () => eq(fillTemplate(DEFAULT_TEMPLATES.sender, { ...vars, receiver: '', relation: '' }),
   'Hi Neha, birthday is coming up on 11 Dec. Would you like us to prepare flowers again? – Petal'));
 test('fillTemplate unknown placeholder', () => eq(fillTemplate('a {nope} b', {}), 'a b'));
+
+// ---- Task 6: reminders ----
+const ev = (o) => ({ sender_customer_id: 1, sender_name: 'Neha', sender_phone: '9899900001', receiver_customer_id: null, receiver_name: 'Kamla',
+  receiver_phone: '', relation: 'mother', occasion: 'birthday', occasion_label: null, occasion_yearly: 1, date: '2024-12-11', year_unknown: 0, amount: null, ...o });
+const opts = (o) => ({ today: '2026-12-08', windowDays: 7, leadDays: 5, festivalDates: {}, actions: [], ordersBySender: {}, ...o });
+test('nextOccurrence leap day', () => eq(nextOccurrence('02-29', '2027-02-01'), '2027-02-28'));
+test('nextOccurrence today counts', () => eq(nextOccurrence('12-08', '2026-12-08'), '2026-12-08'));
+test('birthday across new year', () => {
+  const r = buildReminders([ev({ date: '2025-01-02' })], opts({ today: '2026-12-30' }));
+  eq(r.items.length, 1); eq(r.items[0].days_away, 3); eq(r.items[0].date, '2027-01-02');
+});
+test('two years collapse to one item with two times', () => {
+  const r = buildReminders([ev({ date: '2023-12-11', amount: 500 }), ev({ date: '2024-12-11', amount: 700 })], opts());
+  eq(r.items.length, 1); eq(r.items[0].times, ['2024-12-11', '2023-12-11']); eq(r.items[0].last_amount, 700); eq(r.items[0].days_away, 3);
+});
+test('sympathy gives no item', () => eq(buildReminders([ev({ occasion: 'sympathy', occasion_yearly: 0 })], opts()).items.length, 0));
+test('diwali without date is missing', () => {
+  const r = buildReminders([ev({ occasion: 'diwali', occasion_yearly: 0 })], opts());
+  eq(r.items.length, 0); eq(r.missing_festivals, ['diwali']);
+});
+test('festival with a date shows', () => {
+  const r = buildReminders([ev({ occasion: 'diwali', occasion_yearly: 0 })], opts({ festivalDates: { 2026: { diwali: '2026-12-10' } } }));
+  eq(r.items.length, 1); eq(r.items[0].date, '2026-12-10'); eq(r.items[0].days_away, 2);
+});
+test('messaged_sender alone hides only when receiver has no phone', () => {
+  const key = reminderKey(ev({}));
+  const act = [{ reminder_key: key, year: 2026, action: 'messaged_sender' }];
+  eq(buildReminders([ev({})], opts({ actions: act })).items.length, 0);
+  const withPhone = buildReminders([ev({ receiver_phone: '9899900002' })], opts({ actions: act }));
+  eq(withPhone.items.length, 1); eq(withPhone.items[0].done.messaged_sender, true);
+  const both = act.concat([{ reminder_key: key, year: 2026, action: 'wished_receiver' }]);
+  eq(buildReminders([ev({ receiver_phone: '9899900002' })], opts({ actions: both })).items.length, 0);
+});
+test('never from an earlier year hides it', () => {
+  const key = reminderKey(ev({}));
+  eq(buildReminders([ev({})], opts({ actions: [{ reminder_key: key, year: 2024, action: 'never' }] })).items.length, 0);
+  eq(buildReminders([ev({})], opts({ actions: [{ reminder_key: key, year: 2025, action: 'skip' }] })).items.length, 1);
+  eq(buildReminders([ev({})], opts({ actions: [{ reminder_key: key, year: 2026, action: 'ordered' }] })).items.length, 0);
+});
+test('order by the sender 3 days before hides it', () => {
+  eq(buildReminders([ev({})], opts({ ordersBySender: { 1: ['2026-12-08'] } })).items.length, 0);
+  eq(buildReminders([ev({})], opts({ ordersBySender: { 1: ['2026-12-01'] } })).items.length, 1);
+  eq(buildReminders([ev({})], opts({ ordersBySender: { 2: ['2026-12-08'] } })).items.length, 1);
+});
+test('lead and window', () => {
+  const e = ev({ date: '2024-12-14' }); // 6 days from 12-08
+  eq(buildReminders([e], opts({ leadDays: 5, windowDays: 7 })).items.length, 1);
+  eq(buildReminders([e], opts({ leadDays: 5, windowDays: 0 })).items.length, 0);
+});
+test('no phone at all is skipped; receiver-only phone shows', () => {
+  eq(buildReminders([ev({ sender_phone: '' })], opts()).items.length, 0);
+  eq(buildReminders([ev({ sender_phone: '', receiver_phone: '9899900002' })], opts()).items.length, 1);
+});
+test('keys: names normalised, ids used', () => {
+  eq(reminderKey(ev({ sender_customer_id: null, sender_name: 'Mrs. Neha', receiver_name: 'Kamla Ji' })), 'n:neha|n:kamla|birthday|12-11');
+  eq(reminderKey(ev({ occasion: 'diwali' })), 'c:1|n:kamla|diwali|fest');
+  eq(reminderKey(ev({ receiver_name: '' })), 'c:1|-|birthday|12-11');
+});
+test('sorted by date then sender name', () => {
+  const r = buildReminders([ev({ sender_customer_id: 2, sender_name: 'Zed', date: '2024-12-09' }), ev({ date: '2024-12-09' }), ev({ sender_customer_id: 3, sender_name: 'Abe', date: '2024-12-08' })], opts());
+  eq(r.items.map((i) => i.sender.name), ['Abe', 'Neha', 'Zed']);
+});
 
 (async () => {
   let fail = 0;

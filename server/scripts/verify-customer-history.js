@@ -611,6 +611,63 @@ async function t4Cleanup() {
   await db.prepare("DELETE FROM customer_slip_mappings WHERE header_key IN ('cust name|mob|to|deliver at|dt|remarks', 'name|mob')").run();
   if (T4.managerId) await db.prepare('DELETE FROM users WHERE id = ?').run(T4.managerId);
 }
-async function allCleanup() { await t4Cleanup(); await t3Cleanup(); }
+
+// ---- Task 6: reminders, gone quiet, settings ----
+check('reminders: slip dated today last year shows, skip removes it', async () => {
+  const t = await t3Owner();
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  const lastYear = `${Number(today.slice(0, 4)) - 1}${today.slice(4)}`;
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Rm Tester', sender_phone: '9899200001', receiver_name: 'Rm Kamla', occasion: 'birthday', date: lastYear });
+  assert(r.status === 201, `slip create ${r.status} ${JSON.stringify(r.body)}`);
+  const g = await h.api('GET', '/customer-history/reminders?days=7', t);
+  assert(g.status === 200 && g.body.data.shop_name, 'reminders 200 with shop_name');
+  const it = g.body.data.items.find((i) => i.sender.name === 'Rm Tester');
+  assert(it && it.days_away === 0, `item with days_away 0: ${JSON.stringify(it)}`);
+  const bad = await h.api('POST', '/customer-history/reminders/action', t, { reminder_key: it.key, year: it.year, action: 'bogus' });
+  assert(bad.status === 400, 'bad action is 400');
+  const a = await h.api('POST', '/customer-history/reminders/action', t, { reminder_key: it.key, year: it.year, action: 'skip' });
+  assert(a.status === 200, `skip ${a.status}`);
+  const g2 = await h.api('GET', '/customer-history/reminders?days=7', t);
+  assert(!g2.body.data.items.find((i) => i.sender.name === 'Rm Tester'), 'skipped item is gone');
+});
+check('quiet: customer with 2 old slips appears, hidden after quiet_messaged', async () => {
+  const t = await t3Owner();
+  const old = (d) => h.api('POST', slipsUrl, t, { sender_name: 'Rq Quiet', sender_phone: '9899200002', receiver_name: 'Rq Who', date: d });
+  assert((await old('2024-01-10')).status === 201 && (await old('2024-03-10')).status === 201, 'two slips');
+  const g = await h.api('GET', '/customer-history/quiet', t);
+  const c = g.body.data.items.find((i) => i.name === 'Rq Quiet');
+  assert(c && c.orders === 2, `in quiet list: ${JSON.stringify(c)}`);
+  const a = await h.api('POST', `/customer-history/quiet/${c.customer_id}/action`, t, { action: 'quiet_messaged' });
+  assert(a.status === 200, `action ${a.status}`);
+  const g2 = await h.api('GET', '/customer-history/quiet', t);
+  assert(!g2.body.data.items.find((i) => i.name === 'Rq Quiet'), 'hidden after messaged');
+  const nf = await h.api('POST', '/customer-history/quiet/999999999/action', t, { action: 'quiet_never' });
+  assert(nf.status === 404, 'unknown customer 404');
+});
+check('settings: reminder values are validated with exact copy', async () => {
+  const t = await t3Owner();
+  let r = await h.api('PUT', '/settings', t, { settings: { reminder_lead_days: '0' } });
+  assert(r.status === 400 && r.body.message === 'Remind how many days before: type a whole number from 1 to 30.', `lead: ${r.status} ${r.body && r.body.message}`);
+  r = await h.api('PUT', '/settings', t, { settings: { gone_quiet_months: '37' } });
+  assert(r.status === 400 && r.body.message === 'Gone quiet after (months): type a whole number from 1 to 36.', 'months copy');
+  r = await h.api('PUT', '/settings', t, { settings: { reminder_template_quiet: '' } });
+  assert(r.status === 400 && r.body.message === 'Type the message, up to 500 letters.', 'template copy');
+  r = await h.api('PUT', '/settings', t, { settings: { festival_dates: '{"2026":{"nope":"2026-10-29"}}' } });
+  assert(r.status === 400 && r.body.message === 'Pick a date for each festival.', 'festival copy');
+  r = await h.api('PUT', '/settings', t, { settings: { festival_dates: 'not json' } });
+  assert(r.status === 400, 'festival bad json');
+});
+async function t6Cleanup() {
+  const db = await getDb();
+  await db.prepare("DELETE FROM customer_slips WHERE sender_name IN ('Rm Tester','Rq Quiet')").run();
+  await db.prepare("DELETE FROM customer_reminder_actions WHERE reminder_key LIKE 'n:rm tester|%' OR reminder_key LIKE 'c:%|n:rm kamla|%'").run();
+  const ids = (await db.prepare("SELECT id FROM users WHERE role = 'customer' AND phone LIKE '%98992000%'").all()).map((x) => x.id);
+  for (const id of ids) {
+    await db.prepare('DELETE FROM customer_reminder_actions WHERE reminder_key = ? OR reminder_key LIKE ?').run(`quiet|c:${id}`, `c:${id}|%`);
+    await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id);
+    await db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  }
+}
+async function allCleanup() { await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
 
 h.run({ cleanup: allCleanup });
