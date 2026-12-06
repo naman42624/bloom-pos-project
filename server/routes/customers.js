@@ -14,6 +14,7 @@ const { generateOrderRequestToken, buildOrderRequestUrl } = require('../utils/or
 const { writeOffError, recordWriteOff } = require('../utils/write-off');
 const { getTimezone, todayStr } = require('../utils/time');
 const { loadSettings, subtractMonths } = require('../utils/reminders');
+const { toStoredDate, toMonthDay, BAD_DATE_MESSAGE } = require('../utils/special-date');
 
 // What counts as an order: not cancelled, not undone, not a register close top-up.
 const ORDER_RULE_SQL = "status <> 'cancelled' AND undone_at IS NULL AND entry_mode IS DISTINCT FROM 'close_topup'";
@@ -460,7 +461,10 @@ router.get('/:id', authenticate, async (req, res, next) => {
 
     res.json({
       success: true,
-      data: { ...customer, addresses, orders: ordersWithDues, credit_payments: creditPayments, special_dates: specialDates },
+      data: {
+        ...customer, addresses, orders: ordersWithDues, credit_payments: creditPayments,
+        special_dates: specialDates.map((d) => ({ ...d, date: toMonthDay(d.date) })),
+      },
     });
   } catch (err) { next(err); }
 });
@@ -638,9 +642,9 @@ router.post(
       }
 
       const result = db.prepare(
-        `INSERT INTO customer_addresses (customer_id, label, address_line_1, address_line_2, city, state, pincode, latitude, longitude, is_default)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(customerId, label, address_line_1, address_line_2 || '', city || '', state || '', pincode || '', latitude || null, longitude || null, is_default || 0);
+        `INSERT INTO customer_addresses (customer_id, label, address_line_1, address, address_line_2, city, state, pincode, latitude, longitude, is_default)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(customerId, label, address_line_1, address_line_1, address_line_2 || '', city || '', state || '', pincode || '', latitude || null, longitude || null, is_default || 0);
 
       const address = db.prepare('SELECT * FROM customer_addresses WHERE id = ?').get(result.lastInsertRowid);
       res.status(201).json({ success: true, data: address });
@@ -668,6 +672,11 @@ router.put(
           updates.push(`${field} = ?`);
           values.push(req.body[field]);
         }
+      }
+      // Keep the older address column (NOT NULL on production) in step.
+      if (req.body.address_line_1 !== undefined) {
+        updates.push('address = ?');
+        values.push(req.body.address_line_1);
       }
 
       if (req.body.is_default) {
@@ -1320,11 +1329,13 @@ router.post(
       const customer = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'customer'").get(customerId);
       if (!customer) return res.status(404).json({ success: false, message: 'Customer not found' });
 
-      const { label, date } = req.body;
+      const { label } = req.body;
+      const date = toStoredDate(req.body.date);
+      if (!date) return res.status(400).json({ success: false, message: BAD_DATE_MESSAGE });
       const result = db.prepare('INSERT INTO special_dates (customer_id, label, date) VALUES (?, ?, ?)').run(customerId, label, date);
       const sd = db.prepare('SELECT * FROM special_dates WHERE id = ?').get(result.lastInsertRowid);
 
-      res.status(201).json({ success: true, data: sd });
+      res.status(201).json({ success: true, data: { ...sd, date: toMonthDay(sd.date) } });
     } catch (err) { next(err); }
   }
 );

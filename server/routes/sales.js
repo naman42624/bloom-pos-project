@@ -138,8 +138,8 @@ async function saveCustomerAddress(db, { customerId, address, label, customerNam
 
   try {
     await db.prepare(
-      'INSERT INTO customer_addresses (customer_id, label, address_line_1, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)'
-    ).run(customerId, finalLabel, addrClean, addrCount === 0 ? 1 : 0);
+      'INSERT INTO customer_addresses (customer_id, label, address_line_1, address, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)'
+    ).run(customerId, finalLabel, addrClean, addrClean, addrCount === 0 ? 1 : 0);
   } catch (_) {
     try {
       await db.prepare(
