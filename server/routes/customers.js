@@ -12,13 +12,84 @@ const { safeParseJSON } = require('../utils/json');
 const { hasOpenRegister, lockOpenRegister, registerClosedError, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { generateOrderRequestToken, buildOrderRequestUrl } = require('../utils/order-request-token');
 const { writeOffError, recordWriteOff } = require('../utils/write-off');
+const { getTimezone, todayStr } = require('../utils/time');
+const { loadSettings, subtractMonths } = require('../utils/reminders');
+
+// What counts as an order: not cancelled, not undone, not a register close top-up.
+const ORDER_RULE_SQL = "status <> 'cancelled' AND undone_at IS NULL AND entry_mode IS DISTINCT FROM 'close_topup'";
 
 // ─── GET /api/customers ─────────────────────────────────────
 // List all customers (users with role='customer') + any unique phones from sales
+// ids whose slips match a search word (sender, receiver, address or card message); fixed SQL, values bound
+const DEEP_SEARCH_IDS = `SELECT sender_customer_id FROM customer_slips WHERE sender_customer_id IS NOT NULL
+  AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)
+  UNION SELECT receiver_customer_id FROM customer_slips WHERE receiver_customer_id IS NOT NULL
+  AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)`;
+
+// Orders by a customer as sender: slips plus qualifying sales (registered rows only; others sort as 0).
+const ORDERS_SORT_SQL = `(CASE WHEN id IS NULL THEN 0 ELSE
+  (SELECT COUNT(*) FROM customer_slips cs WHERE cs.sender_customer_id = combined.id)
+  + (SELECT COUNT(*) FROM sales o WHERE COALESCE(o.sender_customer_id, o.customer_id) = combined.id AND ${ORDER_RULE_SQL}) END)`;
+
+const SHOP_DAY = `COALESCE(scheduled_date, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date)`;
+
+// Builds ` AND id IN (...)` clauses for the registered CTE from occasion, month, last_order and needs_review.
+async function buildHistoryFilters(db, q) {
+  const out = { sql: '', params: [], registeredOnly: false };
+  const tz = getTimezone();
+  const month = parseInt(q.month, 10);
+  const hasMonth = month >= 1 && month <= 12;
+  const occ = typeof q.occasion === 'string' && q.occasion.trim() ? q.occasion.trim().slice(0, 40) : '';
+
+  if (occ || hasMonth) {
+    const slipConds = ['sender_customer_id IS NOT NULL', 'occasion IS NOT NULL', 'slip_date IS NOT NULL'];
+    const saleConds = [ORDER_RULE_SQL, 'COALESCE(sender_customer_id, customer_id) IS NOT NULL', 'occasion IS NOT NULL'];
+    const slipP = []; const saleP = [];
+    if (occ) { slipConds.push('occasion = ?'); saleConds.push('occasion = ?'); slipP.push(occ); saleP.push(occ); }
+    if (hasMonth) {
+      slipConds.push('EXTRACT(MONTH FROM slip_date) = ?');
+      saleConds.push(`EXTRACT(MONTH FROM ${SHOP_DAY}) = ?`);
+      slipP.push(month); saleP.push(tz, month);
+    }
+    out.sql += ` AND id IN (SELECT sender_customer_id FROM customer_slips WHERE ${slipConds.join(' AND ')}
+      UNION SELECT COALESCE(sender_customer_id, customer_id) FROM sales WHERE ${saleConds.join(' AND ')})`;
+    out.params.push(...slipP, ...saleP);
+    out.registeredOnly = true;
+  }
+
+  if (['active', 'quiet', 'app_never'].includes(q.last_order)) {
+    if (q.last_order === 'app_never') {
+      out.sql += ` AND id NOT IN (SELECT COALESCE(sender_customer_id, customer_id) FROM sales WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL)`;
+    } else {
+      const st = await loadSettings(db);
+      const cutoff = subtractMonths(todayStr(), st.quietMonths);
+      const lastOrders = `SELECT cid FROM (
+          SELECT sender_customer_id AS cid, slip_date AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL AND slip_date IS NOT NULL
+          UNION ALL
+          SELECT COALESCE(sender_customer_id, customer_id) AS cid, ${SHOP_DAY} AS d FROM sales
+            WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
+        ) x GROUP BY cid HAVING MAX(d) ${q.last_order === 'quiet' ? '<' : '>='} ?::date`;
+      out.sql += ` AND id IN (${lastOrders})`;
+      out.params.push(tz, cutoff);
+    }
+    out.registeredOnly = true;
+  }
+
+  if (String(q.needs_review) === '1') {
+    out.sql += ` AND id IN (SELECT sender_customer_id FROM customer_slips WHERE sender_clash = 1 AND review_status = 'name_clash' AND sender_customer_id IS NOT NULL
+      UNION SELECT receiver_customer_id FROM customer_slips WHERE receiver_clash = 1 AND review_status = 'name_clash' AND receiver_customer_id IS NOT NULL)`;
+    out.registeredOnly = true;
+  }
+  return out;
+}
+
 router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff', 'delivery_partner'), async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { search, limit = 50, offset = 0, sort = 'name_asc', has_due } = req.query;
+
+    // Optional deeper filters. Without any of them the SQL below is exactly what it always was.
+    const extra = await buildHistoryFilters(db, req.query);
 
     let baseSql = `
       WITH registered AS (
@@ -26,7 +97,7 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
                total_spent, credit_balance, notes, is_active, created_at,
                1 as is_registered
         FROM users
-        WHERE role = 'customer'
+        WHERE role = 'customer'${extra.sql}
       ),
       unregistered AS (
         SELECT NULL::integer as id, MAX(customer_name) as name, customer_phone as phone, NULL::varchar as email,
@@ -47,13 +118,22 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
 
     let sql = `${baseSql} SELECT * FROM combined WHERE 1=1`;
     let countSql = `${baseSql} SELECT COUNT(*) as total FROM combined WHERE 1=1`;
-    const params = [];
+    const params = [...extra.params];
+
+    if (extra.registeredOnly) {
+      sql += ' AND is_registered = 1';
+      countSql += ' AND is_registered = 1';
+    }
 
     if (search) {
-      const searchClause = ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)`;
+      const deep = String(req.query.deep) === '1';
+      const searchClause = deep
+        ? ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ? OR id IN (${DEEP_SEARCH_IDS}))`
+        : ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)`;
       sql += searchClause;
       countSql += searchClause;
       params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      if (deep) params.push(...Array(8).fill(`%${search}%`));
     }
 
     if (has_due === 'true') {
@@ -68,8 +148,9 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     else if (sort === 'spent_desc') { sortCol = 'total_spent'; sortDir = 'DESC'; }
     else if (sort === 'due_desc') { sortCol = 'credit_balance'; sortDir = 'DESC'; }
     else if (sort === 'recent_desc') { sortCol = 'created_at'; sortDir = 'DESC'; }
+    else if (sort === 'orders_desc') { sortCol = ORDERS_SORT_SQL; sortDir = 'DESC'; }
 
-    sql += ` ORDER BY ${sortCol} ${sortDir} NULLS LAST LIMIT ? OFFSET ?`;
+    sql += ` ORDER BY ${sortCol} ${sortDir} NULLS LAST${sort === 'orders_desc' ? ', name ASC' : ''} LIMIT ? OFFSET ?`;
     
     const queryParams = [...params, parseInt(limit), parseInt(offset)];
     

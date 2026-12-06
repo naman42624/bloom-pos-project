@@ -684,6 +684,158 @@ async function t6Cleanup() {
     await db.prepare('DELETE FROM users WHERE id = ?').run(id);
   }
 }
-async function allCleanup() { await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
+// ---- Task 7: profile history, deeper search, insights ----
+const T7 = { sender: null, many: null, saleIds: [], staffId: null, helperId: null };
+async function t7Setup() {
+  if (T7.sender) return;
+  const t = await t3Owner(); const db = await getDb();
+  const post = (b) => h.api('POST', slipsUrl, t, b);
+  const r = await post({ sender_name: 'Pf Sender', sender_phone: '9899300001', receiver_name: 'Pf Kamla', receiver_phone: '9899300002', address: '7 Profile Road', occasion: 'birthday', date: '2024-12-11', card_message: 'zebrafinch wishes' });
+  assert(r.status === 201, `setup slip ${r.status} ${JSON.stringify(r.body)}`);
+  for (const d of ['2024-02-01', '2024-03-01', '2024-04-01']) {
+    const m = await post({ sender_name: 'Pf Many', sender_phone: '9899300003', receiver_name: 'Pf Someone', date: d });
+    assert(m.status === 201, `many ${m.status}`);
+  }
+  T7.sender = (await userByPhone(db, '9899300001'))[0].id;
+  T7.many = (await userByPhone(db, '9899300003'))[0].id;
+  const owner = (await db.prepare("SELECT id FROM users WHERE role = 'owner' ORDER BY id DESC LIMIT 1").get()).id;
+  for (const [status, total] of [['completed', 250], ['cancelled', 999]]) {
+    const x = await db.prepare(`INSERT INTO sales (location_id, created_by, status, grand_total, sender_customer_id, customer_id)
+      VALUES (4, ?, ?, ?, ?, ?) RETURNING id`).get(owner, status, total, T7.sender, T7.sender);
+    T7.saleIds.push(x.id);
+  }
+  const st = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Pf Counter', '9899310001', 'x', 'counter_staff')").run();
+  T7.staffId = st.lastInsertRowid;
+  const hp = await db.prepare("INSERT INTO users (name, phone, password, role, access_until) VALUES ('Pf Helper', '9899310002', 'x', 'helper', CURRENT_DATE + 30)").run();
+  T7.helperId = hp.lastInsertRowid;
+}
+const t7Token = (id) => jwt.sign({ id }, process.env.JWT_SECRET);
+
+check('profile: stats, sent_to, occasions and slips for a sender', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const r = await h.api('GET', `/customer-history/customer/${T7.sender}`, t);
+  assert(r.status === 200, `status ${r.status} ${JSON.stringify(r.body)}`);
+  const d = r.body.data;
+  assert(d.stats.slips === 1 && d.stats.sales === 1 && d.stats.orders === 2, `stats ${JSON.stringify(d.stats)}`);
+  assert(d.stats.spent_sales === 250, `spent_sales ${d.stats.spent_sales}`);
+  assert(d.stats.slip_amounts === 0, `slip_amounts ${d.stats.slip_amounts}`);
+  assert(d.stats.last_order, 'last_order missing');
+  const s = d.sent_to.find((x) => x.name === 'Pf Kamla');
+  assert(s && s.address === '7 Profile Road' && s.count === 1 && s.customer_id, `sent_to ${JSON.stringify(d.sent_to)}`);
+  const o = d.occasions.find((x) => x.occasion === 'birthday');
+  assert(o && o.mmdd === '12-11' && o.yearly === true && o.receiver_name === 'Pf Kamla', `occasions ${JSON.stringify(d.occasions)}`);
+  assert(Array.isArray(d.also_called) && d.slips.length === 1 && d.slips[0].card_message === 'zebrafinch wishes', 'slips');
+  assert(d.is_shared_phone === false || d.is_shared_phone === 0, 'is_shared_phone');
+  const rc = await h.api('GET', `/customer-history/customer/${(await userByPhone(await getDb(), '9899300002'))[0].id}`, t);
+  assert(rc.body.data.received_from.find((x) => x.name === 'Pf Sender' && x.count === 1), `received_from ${JSON.stringify(rc.body.data.received_from)}`);
+});
+check('profile: unknown id is a plain 404', async () => {
+  const t = await t3Owner();
+  const r = await h.api('GET', '/customer-history/customer/999999999', t);
+  assert(r.status === 404, `status ${r.status}`);
+});
+check('customers: deep search finds a card-message word, plain search does not', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const a = await h.api('GET', '/customers?search=zebrafinch&deep=1', t);
+  assert(a.status === 200 && a.body.data.some((c) => c.id === T7.sender), `deep ${JSON.stringify(a.body)}`);
+  const b = await h.api('GET', '/customers?search=zebrafinch', t);
+  assert(!b.body.data.some((c) => c.id === T7.sender), 'plain search found it');
+});
+check('customers: no new params keeps the same total as the route SQL', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const row = await db.prepare(`WITH registered AS (SELECT id, phone FROM users WHERE role = 'customer'),
+    unregistered AS (SELECT NULL::integer AS id, customer_phone AS phone FROM sales
+      WHERE customer_id IS NULL AND customer_phone IS NOT NULL AND status != 'cancelled'
+        AND customer_phone NOT IN (SELECT phone FROM registered WHERE phone IS NOT NULL) GROUP BY customer_phone)
+    SELECT COUNT(*) AS total FROM (SELECT * FROM registered UNION ALL SELECT * FROM unregistered) c`).get();
+  const r = await h.api('GET', '/customers?limit=1', t);
+  assert(r.body.total === Number(row.total), `total ${r.body.total} vs ${row.total}`);
+});
+check('customers: filters occasion, month, last_order, needs_review and orders_desc', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const get = async (q) => (await h.api('GET', `/customers?search=Pf%20&limit=100&${q}`, t)).body;
+  let b = await get('occasion=birthday&month=12');
+  assert(b.data.some((c) => c.id === T7.sender) && !b.data.some((c) => c.id === T7.many), 'occasion+month');
+  assert(b.data.every((c) => c.is_registered), 'unregistered rows must be dropped');
+  b = await get('month=3');
+  assert(!b.data.some((c) => c.id === T7.sender), 'month=3 should not match');
+  b = await get('last_order=quiet');
+  assert(b.data.some((c) => c.id === T7.many), 'quiet should include Pf Many');
+  b = await get('last_order=active');
+  assert(!b.data.some((c) => c.id === T7.many), 'active should not include Pf Many');
+  b = await get('last_order=app_never');
+  assert(b.data.some((c) => c.id === T7.many) && !b.data.some((c) => c.id === T7.sender), 'app_never');
+  const clash = await h.api('POST', slipsUrl, t, { sender_name: 'Zed Other', sender_phone: '9899300003', receiver_name: 'Pf Zed', date: '2024-05-05' });
+  assert(clash.status === 201 && clash.body.data.review_status === 'name_clash', `clash ${JSON.stringify(clash.body)}`);
+  b = await get('needs_review=1');
+  assert(b.data.some((c) => c.id === T7.many), 'needs_review');
+  b = await get('sort=orders_desc');
+  const iMany = b.data.findIndex((c) => c.id === T7.many); const iSender = b.data.findIndex((c) => c.id === T7.sender);
+  assert(iMany >= 0 && iSender >= 0 && iMany < iSender, `orders_desc order ${iMany} ${iSender}`);
+});
+check('unlinked: search finds slips without a customer, max 50, owner/manager only', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Pf Nophone', receiver_name: 'Pf Anyone', address: 'quokka lane', date: '2024-06-06' });
+  assert(r.status === 201, `status ${r.status}`);
+  const g = await h.api('GET', '/customer-history/unlinked?search=quokka', t);
+  assert(g.status === 200 && g.body.data.length === 1 && g.body.data[0].sender_name === 'Pf Nophone', `unlinked ${JSON.stringify(g.body)}`);
+  const none = await h.api('GET', '/customer-history/unlinked?search=zebrafinch', t);
+  assert(none.body.data.length === 0, 'linked slip must not appear');
+  const st = await h.api('GET', '/customer-history/unlinked?search=quokka', t7Token(T7.staffId));
+  assert(st.status === 403, `counter staff ${st.status}`);
+});
+check('insights: totals, 12 months, mix, best, reminder results', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const r = await h.api('GET', '/customer-history/insights', t);
+  assert(r.status === 200, `status ${r.status} ${JSON.stringify(r.body)}`);
+  const d = r.body.data;
+  assert(d.totals.people >= 1 && d.totals.came_back >= 1 && typeof d.totals.quiet === 'number', JSON.stringify(d.totals));
+  assert(Array.isArray(d.by_month) && d.by_month.length === 12 && d.by_month[11] >= 1, `by_month ${JSON.stringify(d.by_month)}`);
+  assert(d.occasion_mix.find((x) => x.occasion === 'birthday'), 'mix');
+  assert(d.best.length <= 10 && d.best[0] && d.best[0].customer_id && 'spent_sales' in d.best[0], 'best');
+  assert(d.reminder_results && typeof d.reminder_results.messaged === 'number' && typeof d.reminder_results.ordered_within_14_days === 'number', 'reminder_results');
+});
+check('roles: counter staff cannot use the hub but can read a profile; helper cannot', async () => {
+  await t7Setup();
+  const st = t7Token(T7.staffId);
+  for (const p of ['/customer-history/review', '/customer-history/imports', '/customer-history/reminders', '/customer-history/insights', '/customer-history/quiet']) {
+    const r = await h.api('GET', p, st);
+    assert(r.status === 403, `${p} gave ${r.status}`);
+  }
+  const ok = await h.api('GET', `/customer-history/customer/${T7.sender}`, st);
+  assert(ok.status === 200, `profile for counter staff ${ok.status}`);
+  const no = await h.api('GET', `/customer-history/customer/${T7.sender}`, t7Token(T7.helperId));
+  assert(no.status === 403, `helper profile ${no.status}`);
+  const w = await h.api('PUT', `/customer-history/customer/${T7.sender}/main-name`, st, { name: 'Pf Sender' });
+  assert(w.status === 403, `main-name for counter staff ${w.status}`);
+  const u = await h.api('POST', '/customer-history/imports/1/undo', st);
+  assert(u.status === 403, `undo for counter staff ${u.status}`);
+});
+check('reports: sales summary is unchanged by inserting 3 slips', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const { todayStr } = require('../utils/time');
+  const q = `/reports/sales-summary?from=${todayStr()}&to=${todayStr()}`;
+  // The first request on a socket left idle after login can be reset by the server; this one is not the test subject.
+  try { await h.api('GET', '/health', t); } catch { /* ignore */ }
+  const before = await h.api('GET', q, t);
+  assert(before.status === 200, `status ${before.status}`);
+  for (const n of ['A', 'B', 'C']) {
+    const r = await h.api('POST', slipsUrl, t, { sender_name: `Pf Report ${n}`, sender_phone: `989930010${n === 'A' ? 1 : n === 'B' ? 2 : 3}`, receiver_name: 'Pf R', date: todayStr(), amount: 500 });
+    assert(r.status === 201, `slip ${r.status}`);
+  }
+  const after = await h.api('GET', q, t);
+  assert(JSON.stringify(before.body.data.totals) === JSON.stringify(after.body.data.totals), `totals changed ${JSON.stringify(before.body.data.totals)} -> ${JSON.stringify(after.body.data.totals)}`);
+});
+async function t7Cleanup() {
+  const db = await getDb();
+  await db.prepare("DELETE FROM customer_slips WHERE sender_name LIKE 'Pf %' OR sender_name = 'Zed Other' OR receiver_name LIKE 'Pf %'").run();
+  for (const id of T7.saleIds) await db.prepare('DELETE FROM sales WHERE id = ?').run(id);
+  const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '98993%'").all()).map((x) => x.id);
+  for (const id of ids) {
+    await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id);
+    await db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  }
+}
+async function allCleanup() { await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
 
 h.run({ cleanup: allCleanup });

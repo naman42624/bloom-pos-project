@@ -11,11 +11,25 @@ const { cleanName } = require('../utils/customer-names');
 const { SLIP_FIELDS, headerKey, guessMapping } = require('../utils/slip-columns');
 const reminders = require('../utils/reminders');
 const { todayStr } = require('../utils/time');
+const { loadProfile } = require('../utils/customer-profile');
+const { loadInsights } = require('../utils/customer-insights');
 
 const router = express.Router();
-router.use(authenticate, authorize('owner', 'manager'));
-
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
+router.use(authenticate);
+
+// The profile is read at the counter too, so it takes the same roles as GET /api/customers.
+// It is registered before the owner/manager gate below. Helpers stay default-denied.
+router.get('/customer/:id', authorize('owner', 'manager', 'employee', 'counter_staff', 'delivery_partner'), async (req, res, next) => {
+  try {
+    const data = await loadProfile(await getDb(), Number(req.params.id));
+    res.json({ success: true, data });
+  } catch (e) { if (e.status) return fail(res, e.status, e.message); next(e); }
+});
+
+// Everything else here is owner and manager only (undo and settings are owner only, set on their routes).
+router.use(authorize('owner', 'manager'));
+
 
 // A bad or huge :id is a plain 404 (never a Postgres cast error).
 router.param('id', (req, res, next, id) => {
@@ -288,6 +302,21 @@ router.post('/quiet/:customerId/action', guard(async (req, res) => {
   const year = Number(todayStr().slice(0, 4));
   await db.prepare('INSERT INTO customer_reminder_actions (reminder_key, year, action, user_id) VALUES (?, ?, ?, ?)').run(`quiet|c:${id}`, year, action, req.user.id);
   res.json({ success: true, data: { customer_id: Number(id), action } });
+}));
+
+router.get('/unlinked', guard(async (req, res) => {
+  const q = String(req.query.search || '').trim().slice(0, 100);
+  if (!q) return res.json({ success: true, data: [] });
+  const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+  const db = await getDb();
+  const rows = await db.prepare(`SELECT * FROM customer_slips WHERE sender_customer_id IS NULL
+    AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)
+    ORDER BY slip_date DESC NULLS LAST, id DESC LIMIT 50`).all(like, like, like, like);
+  res.json({ success: true, data: rows });
+}));
+
+router.get('/insights', guard(async (req, res) => {
+  res.json({ success: true, data: await loadInsights(await getDb()) });
 }));
 
 module.exports = router;

@@ -218,5 +218,5 @@ async function goneQuiet(db, { today, months }) {
 }
 
 module.exports = {
-  nextOccurrence, buildReminders, reminderKey, loadReminderEvents, loadActions, loadOrdersBySender, loadSettings, goneQuiet, OCCASIONS,
+  nextOccurrence, buildReminders, reminderKey, subtractMonths, dateStr, ORDER_RULE, loadReminderEvents, loadActions, loadOrdersBySender, loadSettings, goneQuiet, OCCASIONS,
 };
