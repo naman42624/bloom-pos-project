@@ -7,9 +7,9 @@ import Button from '../Button';
 import OccasionPicker from '../OccasionPicker';
 import SavedAsNote from '../SavedAsNote';
 import useSubmitGuard from '../../hooks/useSubmitGuard';
-import { appAlert } from '../../utils/alert';
+import { appAlert, showConfirm } from '../../utils/alert';
 import { savedAsText } from '../../utils/customerNames';
-import { slipFormProblem, slipPayload, carryOver, emptySlip, lookupKey, slipDayText, RELATIONS } from '../../utils/slipForm';
+import { slipFormProblem, slipPayload, carryOver, emptySlip, slipToForm, lookupKey, slipDayText, RELATIONS } from '../../utils/slipForm';
 import { makeLatest } from '../../utils/reminderLoad';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
@@ -59,9 +59,11 @@ function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, 
   );
 }
 
-export default function SlipForm({ active = true }) {
+// slip: edit that saved slip instead of typing a new one. onDone runs after a save or delete; onCancel closes without saving.
+export default function SlipForm({ active = true, slip = null, onDone, onCancel }) {
   const guard = useSubmitGuard();
-  const [f, setF] = useState(emptySlip());
+  const editing = !!slip;
+  const [f, setF] = useState(() => (slip ? slipToForm(slip) : emptySlip()));
   const [match, setMatch] = useState({ sender: null, receiver: null });
   const [choice, setChoice] = useState({ sender: 'keep', receiver: 'keep' });
   const [error, setError] = useState('');
@@ -109,6 +111,11 @@ export default function SlipForm({ active = true }) {
     saving.current = true;
     setBusy(true);
     try {
+      if (editing) {
+        await api.updateSlip(slip.id, { ...body, note: slip.note || '' });
+        if (onDone) onDone();
+        return;
+      }
       const res = await api.createSlip(body);
       const st = res && res.data && res.data.review_status;
       setDone(st === 'name_clash' ? `Saved ${summary}. The name differs from the saved one, so it is waiting in Needs review.`
@@ -124,7 +131,7 @@ export default function SlipForm({ active = true }) {
       setTimeout(() => { if (firstRef.current && firstRef.current.focus) firstRef.current.focus(); }, 120);
     } catch (e) {
       setDone('');
-      setError(e.message || 'This slip was not saved. Check your connection and tap Save & next slip again.');
+      setError(e.message || `This slip was not saved. Check your connection and tap ${editing ? 'Save changes' : 'Save & next slip'} again.`);
     } finally {
       saving.current = false;
       setBusy(false);
@@ -140,7 +147,7 @@ export default function SlipForm({ active = true }) {
     const body = slipPayload(f, buildResolve());
     const summary = `${f.sender_name.trim() || f.sender_phone.trim() || 'sender'} → ${f.receiver_name.trim() || f.receiver_phone.trim() || 'receiver'}`;
     let dupId = null;
-    try { dupId = ((await api.checkSlipDuplicate(slipPayload(f))).data || {}).duplicate_of; } catch (e) { dupId = null; }
+    if (!editing) try { dupId = ((await api.checkSlipDuplicate(slipPayload(f))).data || {}).duplicate_of; } catch (e) { dupId = null; }
     if (dupId) {
       let line = '';
       try {
@@ -157,6 +164,10 @@ export default function SlipForm({ active = true }) {
     await doSave(body, summary);
   });
 
+  const handleDelete = () => showConfirm('Delete this slip?', 'It will be removed from this customer. This cannot be undone.', async () => {
+    try { await api.deleteSlip(slip.id); if (onDone) onDone(); } catch (e) { setError(e.message || 'This slip was not deleted. Check your connection and try again.'); }
+  }, { confirmLabel: 'Delete', destructive: true });
+
   const toggleNoDate = () => setF((p) => ({ ...p, no_date: !p.no_date, year_unknown: p.no_date ? p.year_unknown : false }));
 
   return (
@@ -164,8 +175,8 @@ export default function SlipForm({ active = true }) {
       <ScrollView contentContainerStyle={styles.wrap} keyboardShouldPersistTaps="handled">
         <View style={styles.col}>
           <View style={styles.topRow}>
-            <Text style={styles.title}>Type an old slip</Text>
-            <View style={styles.counter} accessibilityLabel={`Added today: ${today}`}><Text style={styles.counterText}>Added today: {today}</Text></View>
+            <Text style={styles.title}>{editing ? 'Edit this old slip' : 'Type an old slip'}</Text>
+            {editing ? null : <View style={styles.counter} accessibilityLabel={`Added today: ${today}`}><Text style={styles.counterText}>Added today: {today}</Text></View>}
           </View>
 
           <PartyBlock title="Sender" phoneLabel="Sender phone" nameLabel="Sender name" phone={f.sender_phone} name={f.sender_name}
@@ -216,8 +227,14 @@ export default function SlipForm({ active = true }) {
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
           {done ? <Text style={styles.done} accessibilityLiveRegion="polite">{done}</Text> : null}
 
-          <Button title="Save & next slip" size="lg" onPress={handleSave} loading={busy} />
-          <Text style={styles.hint}>The date and occasion stay for the next slip.</Text>
+          <Button title={editing ? 'Save changes' : 'Save & next slip'} size="lg" onPress={handleSave} loading={busy} />
+          {editing ? (
+            <View style={{ marginTop: Spacing.md }}>
+              <Button title="Cancel" variant="outline" onPress={onCancel} disabled={busy} />
+              <View style={{ height: Spacing.lg }} />
+              <Button title="Delete this slip" variant="danger" onPress={handleDelete} disabled={busy} />
+            </View>
+          ) : <Text style={styles.hint}>The date and occasion stay for the next slip.</Text>}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>

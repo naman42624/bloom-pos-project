@@ -805,6 +805,15 @@ check('customers: filters occasion, month, last_order, needs_review and orders_d
   b = await get('sort=orders_desc');
   const iMany = b.data.findIndex((c) => c.id === T7.many); const iSender = b.data.findIndex((c) => c.id === T7.sender);
   assert(iMany >= 0 && iSender >= 0 && iMany < iSender, `orders_desc order ${iMany} ${iSender}`);
+  assert(b.data[iMany].order_count >= b.data[iSender].order_count, 'orders_desc row counts follow the sort');
+  b = await get('sort=last_order_desc');
+  const dated = b.data.filter((c) => c.last_order_date);
+  assert(dated.length >= 1, 'last_order_desc has dates');
+  for (let i = 1; i < dated.length; i += 1) assert(dated[i - 1].last_order_date >= dated[i].last_order_date, 'last_order_desc newest first');
+  const firstNull = b.data.findIndex((c) => !c.last_order_date);
+  assert(firstNull < 0 || b.data.slice(firstNull).every((c) => !c.last_order_date), 'last_order_desc nulls last');
+  const bs = await h.api('GET', '/customers?search=Pf%20&limit=100&sort=last_order_desc', t);
+  assert(bs.body.total === (await get('')).total, 'total unaffected by last_order_desc');
 });
 check('unlinked: search finds slips without a customer, max 50, owner/manager only', async () => {
   const t = await t3Owner(); await t7Setup();

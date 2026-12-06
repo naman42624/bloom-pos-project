@@ -1114,7 +1114,8 @@ class ApiService {
   getUnlinkedSlips(search) {
     return this.request(`/customer-history/unlinked?search=${encodeURIComponent(search || '')}`);
   }
-  getCustomerInsights() {
+  // Not getCustomerInsights: that name is taken by the older Reports screen.
+  getHistoryInsights() {
     return this.request('/customer-history/insights');
   }
 

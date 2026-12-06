@@ -20,6 +20,7 @@ const serverNames = require('../../server/utils/customer-names.js');
 const msgs = loadModule(path.join(__dirname, '../src/utils/reminderMessages.js'));
 const load = loadModule(path.join(__dirname, '../src/utils/reminderLoad.js'));
 const sf = loadModule(path.join(__dirname, '../src/utils/slipForm.js'));
+const tl = loadModule(path.join(__dirname, '../src/utils/customerTimeline.js'));
 const serverMsgs = require('../../server/utils/reminder-messages.js');
 
 const tests = [];
@@ -146,6 +147,36 @@ test('slipDayText never prints year 2000 and says nothing for no date', () => {
   assert.strictEqual(sf.slipDayText('2000-12-11'), '11 Dec');
   assert.strictEqual(sf.slipDayText(null, 'No date'), 'No date');
   assert.strictEqual(sf.slipDayText('2025-12-11T00:00:00.000Z'), '11 Dec 2025');
+});
+
+test('mergeTimeline: dated rows newest first, orders before slips on the same day', () => {
+  const r = tl.mergeTimeline(
+    [{ id: 1, created_at: '2025-03-10T09:00:00', }, { id: 2, scheduled_date: '2025-06-01', created_at: '2025-05-01T09:00:00' }],
+    [{ id: 7, slip_date: '2025-06-01', year_unknown: 0 }, { id: 8, slip_date: '2024-01-05T00:00:00.000Z', year_unknown: 0 }]);
+  assert.deepStrictEqual(r.map((x) => `${x.kind}${x.id}`), ['order2', 'slip7', 'order1', 'slip8']);
+  assert.strictEqual(r[0].date, '2025-06-01');
+});
+test('mergeTimeline: year unknown goes after every dated row, by day and month; no date last', () => {
+  const r = tl.mergeTimeline(
+    [{ id: 1, created_at: '2019-03-10T09:00:00' }],
+    [{ id: 3, slip_date: '2000-12-11', year_unknown: 1 }, { id: 4, slip_date: '2000-02-03', year_unknown: 1 }, { id: 5, slip_date: null }, { id: 6, slip_date: '2018-01-01', year_unknown: 0 }]);
+  assert.deepStrictEqual(r.map((x) => `${x.kind}${x.id}`), ['order1', 'slip6', 'slip3', 'slip4', 'slip5']);
+  assert.strictEqual(tl.timelineDateNote(r[2]), 'Year unknown');
+  assert.strictEqual(tl.timelineDateNote(r[4]), 'No date');
+  assert.strictEqual(tl.timelineDateNote(r[0]), '');
+});
+test('mergeTimeline: empty and null input', () => {
+  assert.deepStrictEqual(tl.mergeTimeline(null, undefined), []);
+});
+test('slipToForm round-trips through slipPayload', () => {
+  const f = sf.slipToForm({ sender_phone_raw: '9899930001', sender_name: 'A', receiver_name: 'B', slip_date: '2025-12-11T00:00:00.000Z', year_unknown: 0, amount: '1800.00', occasion: 'birthday' });
+  assert.strictEqual(f.slip_date, '11 Dec 2025');
+  assert.strictEqual(f.amount, '1800');
+  const p = sf.slipPayload(f);
+  assert.strictEqual(p.date, '11 Dec 2025'); assert.strictEqual(p.occasion, 'birthday');
+  const u = sf.slipToForm({ sender_name: 'A', slip_date: '2000-12-11', year_unknown: 1 });
+  assert.strictEqual(sf.slipPayload(u).year_unknown, true);
+  assert.strictEqual(sf.slipToForm({ sender_name: 'A', slip_date: null }).no_date, true);
 });
 
 let failed = 0;

@@ -52,6 +52,21 @@ export function slipPayload(f, resolve) {
   return body;
 }
 
+// A saved slip (as the profile returns it) back into the form fields, for editing.
+export function slipToForm(s) {
+  const x = s || {};
+  const iso = String(x.slip_date || '').slice(0, 10);
+  const yearUnknown = Number(x.year_unknown) === 1 || x.year_unknown === true;
+  return {
+    sender_phone: x.sender_phone_raw || '', sender_name: x.sender_name || '',
+    receiver_phone: x.receiver_phone_raw || '', receiver_name: x.receiver_name || '',
+    address: x.address || '', relation: x.relation || '', card_message: x.card_message || '', items_text: x.items_text || '',
+    amount: x.amount == null ? '' : String(Number(x.amount)),
+    occasion: x.occasion || null, occasion_label: x.occasion_label || '', occasion_yearly: Number(x.occasion_yearly) === 1 || x.occasion_yearly === true,
+    slip_date: iso ? (yearUnknown ? iso : slipDayText(iso)) : '', year_unknown: !!iso && yearUnknown, no_date: !iso,
+  };
+}
+
 export const FIELD_LABELS = {
   sender_name: 'Sender name', sender_phone: 'Sender phone', receiver_name: 'Receiver name', receiver_phone: 'Receiver phone',
   address: 'Address', relation: 'Relation', occasion: 'Occasion', date: 'Date', card_message: 'Card message',
