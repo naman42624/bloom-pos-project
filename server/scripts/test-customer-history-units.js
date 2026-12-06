@@ -172,6 +172,12 @@ test('anonymous sale senders never merge', () => {
   const a = (id) => ev({ sender_customer_id: null, sender_name: '', sender_phone: '', receiver_phone: '9899900002', sale_id: id });
   eq(buildReminders([a(1), a(2)], opts()).items.length, 2);
 });
+test('prepareSlipInput: year_unknown true, 1, "true" and "1" all drop the year; "0"/"false" do not', () => {
+  const { prepareSlipInput } = require('../utils/slip-linker');
+  const run = (yu) => prepareSlipInput({ sender_name: 'A', date: '11 Dec 2025', year_unknown: yu }).values;
+  for (const yu of [true, 1, 'true', '1']) { eq(run(yu).slip_date, '2000-12-11'); eq(run(yu).year_unknown, 1); }
+  for (const yu of [false, 0, 'false', '0', undefined]) { eq(run(yu).slip_date, '2025-12-11'); eq(run(yu).year_unknown, 0); }
+});
 
 (async () => {
   let fail = 0;

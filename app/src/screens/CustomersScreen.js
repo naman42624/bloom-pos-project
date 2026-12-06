@@ -43,6 +43,8 @@ export default function CustomersScreen({ navigation, route }) {
   // Needs review (owner and manager only): the chip number and the screen it opens.
   const [reviewCount, setReviewCount] = useState(0);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [addVisited, setAddVisited] = useState(tab === 'add');
+  useEffect(() => { if (tab === 'add') setAddVisited(true); }, [tab]);
   const loadReviewCount = useCallback(async () => {
     if (!hasHub) return;
     try { setReviewCount(Number(((await api.getSlipReviewCount()).data || {}).total) || 0); } catch (e) { /* the chip keeps its last number */ }
@@ -360,8 +362,11 @@ export default function CustomersScreen({ navigation, route }) {
         <NeedsReview navigation={navigation} onChanged={loadReviewCount} onBack={() => { setReviewOpen(false); loadReviewCount(); }} />
       ) : null}
       {tab === 'customers' && !reviewOpen ? customersView : null}
-      {tab === 'add' ? (
-        <AddSlipsTab isOwner={isOwner} onChanged={loadReviewCount} onOpenReview={() => { setTab('customers'); setReviewOpen(true); }} />
+      {/* Kept mounted once opened, so a half-typed slip or import survives a tab switch. */}
+      {addVisited ? (
+        <View style={tab === 'add' ? { flex: 1 } : { display: 'none' }}>
+          <AddSlipsTab active={tab === 'add'} isOwner={isOwner} onChanged={loadReviewCount} onOpenReview={() => { setTab('customers'); setReviewOpen(true); }} />
+        </View>
       ) : null}
       {tab === 'insights' ? (
         <View style={styles.centered}>
@@ -373,7 +378,7 @@ export default function CustomersScreen({ navigation, route }) {
 }
 
 const styles = StyleSheet.create({
-  reviewChip: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 6, minHeight: 44, marginLeft: Spacing.md, marginTop: Spacing.sm, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.background },
+  reviewChip: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 6, minHeight: 48, marginLeft: Spacing.md, marginTop: Spacing.sm, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.background },
   reviewChipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   reviewChipText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary },
   collectBtn: { minHeight: 44, minWidth: 84, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, backgroundColor: Colors.success, alignItems: 'center', justifyContent: 'center', marginLeft: Spacing.sm },

@@ -109,7 +109,7 @@ function prepareSlipInput(body, nowYear = new Date().getFullYear(), dateOrder = 
     const p = parseSlipDate(raw, dateOrder, nowYear);
     if (p.error) return { error: p.error };
     slipDate = p.date;
-    if (slipDate && (p.yearUnknown || b.year_unknown === true || b.year_unknown === 1)) {
+    if (slipDate && (p.yearUnknown || [true, 1, 'true', '1'].includes(b.year_unknown))) {
       slipDate = `2000-${slipDate.slice(5)}`;
       yearUnknown = 1;
     }

@@ -6,7 +6,7 @@ const { authenticate, authorize } = require('../middleware/auth');
 const multer = require('multer');
 const linker = require('../utils/slip-linker');
 const importer = require('../utils/slip-import');
-const { PHONE_KEY_SQL } = require('../utils/phone-key');
+const { PHONE_KEY_SQL, phoneKey } = require('../utils/phone-key');
 const { cleanName } = require('../utils/customer-names');
 const { SLIP_FIELDS, headerKey, guessMapping } = require('../utils/slip-columns');
 const reminders = require('../utils/reminders');
@@ -142,6 +142,19 @@ router.get('/review', guard(async (req, res) => {
 }));
 
 // The number on the Needs review chip: counts only, so the chip is cheap to refresh (the lists are capped, these are not).
+// Live match while typing a phone: same key rules as saving a slip, so a number saved as +91... still matches.
+router.get('/phone-match', guard(async (req, res) => {
+  const key = phoneKey(req.query.phone);
+  if (key.length < 10) return res.json({ success: true, data: null });
+  const db = await getDb();
+  const u = await linker.findCustomerByPhone(db, key);
+  if (!u || u.role !== 'customer') return res.json({ success: true, data: null });
+  const slips = await db.prepare('SELECT COUNT(*) AS n FROM customer_slips WHERE sender_customer_id = ?').get(u.id);
+  const sales = await db.prepare(`SELECT COUNT(*) AS n FROM sales WHERE COALESCE(sender_customer_id, customer_id) = ?
+    AND status <> 'cancelled' AND undone_at IS NULL AND entry_mode IS DISTINCT FROM 'close_topup'`).get(u.id);
+  res.json({ success: true, data: { id: u.id, name: u.name, order_count: Number(slips.n || 0) + Number(sales.n || 0) } });
+}));
+
 router.get('/review/count', guard(async (req, res) => {
   const db = await getDb();
   const status = await db.prepare(`SELECT COUNT(*) FILTER (WHERE review_status = 'name_clash') AS clashes,

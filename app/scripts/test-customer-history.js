@@ -134,6 +134,19 @@ test('reviewCount adds the three lists', () => {
   assert.strictEqual(sf.reviewCount({ clashes: [1, 2], unlinked: [1], possible_same: [1] }), 4);
   assert.strictEqual(sf.reviewCount(null), 0);
 });
+test('app phoneKey gives the same key as the server for every shape', () => {
+  const serverKey = require('../../server/utils/phone-key.js').phoneKey;
+  for (const raw of ['9899930001', '+91 98999 30001', '098999 30001', '91 9899930001', '0091 9899930001', '98999', '', null, undefined, '1234567890123', '911234567890', '0123456789', '12345678901', 'abc 98999-30001'])
+    assert.strictEqual(sf.phoneKey(raw), serverKey(raw), String(raw));
+  assert.strictEqual(sf.lookupKey('+91 98999 30001'), '9899930001');
+  assert.strictEqual(sf.lookupKey('98999300'), '');
+});
+test('slipDayText never prints year 2000 and says nothing for no date', () => {
+  assert.strictEqual(sf.slipDayText('2025-12-11'), '11 Dec 2025');
+  assert.strictEqual(sf.slipDayText('2000-12-11'), '11 Dec');
+  assert.strictEqual(sf.slipDayText(null, 'No date'), 'No date');
+  assert.strictEqual(sf.slipDayText('2025-12-11T00:00:00.000Z'), '11 Dec 2025');
+});
 
 let failed = 0;
 for (const { n, f } of tests) {

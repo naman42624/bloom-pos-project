@@ -6,9 +6,10 @@ import ImportSlips from './ImportSlips';
 import PastImports from './PastImports';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
+const hidden = { display: 'none' };
 const PARTS = [['type', 'Type a slip'], ['import', 'Import Excel'], ['past', 'Past imports']];
 
-export default function AddSlipsTab({ isOwner, onOpenReview, onChanged }) {
+export default function AddSlipsTab({ active = true, isOwner, onOpenReview, onChanged }) {
   const [part, setPart] = useState('type');
   const [stamp, setStamp] = useState(0);
   return (
@@ -21,16 +22,19 @@ export default function AddSlipsTab({ isOwner, onOpenReview, onChanged }) {
           </TouchableOpacity>
         ))}
       </View>
-      {part === 'type' ? <SlipForm /> : null}
-      {part === 'import' ? <ImportSlips onOpenReview={onOpenReview} onImported={() => { setStamp((s) => s + 1); if (onChanged) onChanged(); }} /> : null}
-      {part === 'past' ? <PastImports isOwner={isOwner} refreshKey={stamp} /> : null}
+      {/* All three stay mounted (hidden, not removed) so typed text and a half-done import are kept. */}
+      <View style={part === 'type' ? { flex: 1 } : hidden}><SlipForm active={active && part === 'type'} /></View>
+      <View style={part === 'import' ? { flex: 1 } : hidden}>
+        <ImportSlips onOpenReview={onOpenReview} onImported={() => { setStamp((s) => s + 1); if (onChanged) onChanged(); }} />
+      </View>
+      <View style={part === 'past' ? { flex: 1 } : hidden}><PastImports active={active && part === 'past'} isOwner={isOwner} refreshKey={stamp} /></View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   seg: { flexDirection: 'row', margin: Spacing.md, marginBottom: Spacing.xs, backgroundColor: Colors.surfaceAlt, borderRadius: BorderRadius.md, padding: 3, borderWidth: 1, borderColor: Colors.border },
-  segBtn: { flex: 1, minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md - 2, paddingHorizontal: 4 },
+  segBtn: { flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md - 2, paddingHorizontal: 4 },
   segOn: { backgroundColor: Colors.primary },
   segText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary },
   segTextOn: { color: Colors.white },

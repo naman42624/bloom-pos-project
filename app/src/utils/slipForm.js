@@ -77,11 +77,24 @@ export function importSummary(counts) {
   return { import_now: n, review_later: review };
 }
 
-// Only the digits, last 10 when longer (for the live customer match).
-export function phoneDigits(raw) { return String(raw == null ? '' : raw).replace(/\D/g, ''); }
+// Mirrors server/utils/phone-key.js phoneKey: digits only; more than 10 digits starting with 91 or 0 -> last 10.
+export function phoneKey(raw) {
+  const d = String(raw == null ? '' : raw).replace(/\D/g, '');
+  if (d.length > 10 && (d.startsWith('91') || d.startsWith('0'))) return d.slice(-10);
+  return d;
+}
+// The number to look up, or '' until there are 10 digits.
 export function lookupKey(raw) {
-  const d = phoneDigits(raw);
-  return d.length >= 10 ? d.slice(-10) : '';
+  const k = phoneKey(raw);
+  return k.length === 10 ? k : '';
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// '2025-12-11' -> '11 Dec 2025'. A year-unknown slip (year 2000) shows '11 Dec' only. Missing date -> emptyText.
+export function slipDayText(iso, emptyText = '') {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  if (!m) return emptyText;
+  return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}${m[1] === '2000' ? '' : ` ${m[1]}`}`;
 }
 
 // How many things wait in Needs review (the chip number): clashes + slips without a phone + possible same-person groups.

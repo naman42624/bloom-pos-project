@@ -1076,6 +1076,9 @@ class ApiService {
   getSlipReview() {
     return this.request('/customer-history/review');
   }
+  phoneMatch(phone) {
+    return this.request(`/customer-history/phone-match?phone=${encodeURIComponent(phone)}`);
+  }
   getSlipReviewCount() {
     return this.request('/customer-history/review/count');
   }

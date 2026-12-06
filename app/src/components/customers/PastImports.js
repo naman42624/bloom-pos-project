@@ -1,5 +1,5 @@
 // Past imports with counts and (owner only, within 30 days) Undo behind a confirm dialog.
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../../services/api';
@@ -13,7 +13,7 @@ function when(ts) {
   return Number.isNaN(d.getTime()) ? '' : `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-export default function PastImports({ isOwner, refreshKey }) {
+export default function PastImports({ isOwner, refreshKey, active = true }) {
   const guard = useSubmitGuard();
   const [rows, setRows] = useState(null);
   const [error, setError] = useState('');
@@ -25,7 +25,9 @@ export default function PastImports({ isOwner, refreshKey }) {
     try { setRows((await api.listSlipImports()).data || []); }
     catch (e) { setRows([]); setError(e.message || 'The list did not load. Check your connection and open this tab again.'); }
   }, []);
-  useFocusEffect(useCallback(() => { load(); }, [load, refreshKey]));
+  // Reload whenever this part is shown again (it stays mounted while hidden).
+  useEffect(() => { if (active) load(); }, [active, load, refreshKey]);
+  useFocusEffect(useCallback(() => { if (active) load(); }, [load, active]));
 
   const undo = guard(async (imp) => {
     setBusyId(imp.id); setError('');

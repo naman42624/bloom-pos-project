@@ -9,15 +9,10 @@ import SavedAsNote from '../SavedAsNote';
 import useSubmitGuard from '../../hooks/useSubmitGuard';
 import { appAlert } from '../../utils/alert';
 import { savedAsText } from '../../utils/customerNames';
-import { slipFormProblem, slipPayload, carryOver, emptySlip, lookupKey, RELATIONS } from '../../utils/slipForm';
+import { slipFormProblem, slipPayload, carryOver, emptySlip, lookupKey, slipDayText, RELATIONS } from '../../utils/slipForm';
 import { makeLatest } from '../../utils/reminderLoad';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const dayText = (iso) => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
-  return m ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : '';
-};
 const COUNT_KEY = '@slips_added_today';
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
 
@@ -33,12 +28,12 @@ function Chip({ label, on, onPress, hint }) {
 }
 
 // One phone box with the live "already a customer" match and the three name choices.
-function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, onPhone, onName, onChoice, nameRef }) {
+function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, onPhone, onName, onChoice, phoneRef, disabled }) {
   const differs = !!(match && savedAsText(match.name, name));
   return (
     <View>
       <Text style={styles.label}>{phoneLabel}</Text>
-      <TextInput style={styles.input} value={phone} onChangeText={onPhone} placeholder="10-digit mobile number"
+      <TextInput ref={phoneRef} editable={!disabled} style={styles.input} value={phone} onChangeText={onPhone} placeholder="10-digit mobile number"
         placeholderTextColor={Colors.textLight} keyboardType="phone-pad" accessibilityLabel={phoneLabel} />
       {match ? (
         <TouchableOpacity style={styles.match} onPress={() => onName(match.name)} accessibilityRole="button"
@@ -47,7 +42,7 @@ function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, 
         </TouchableOpacity>
       ) : null}
       <Text style={styles.label}>{nameLabel}</Text>
-      <TextInput ref={nameRef} style={styles.input} value={name} onChangeText={onName} placeholder="Name as written on the slip"
+      <TextInput editable={!disabled} style={styles.input} value={name} onChangeText={onName} placeholder="Name as written on the slip"
         placeholderTextColor={Colors.textLight} accessibilityLabel={nameLabel} />
       {match ? <SavedAsNote savedName={match.name} typedName={name} /> : null}
       {differs ? (
@@ -64,14 +59,16 @@ function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, 
   );
 }
 
-export default function SlipForm() {
+export default function SlipForm({ active = true }) {
   const guard = useSubmitGuard();
   const [f, setF] = useState(emptySlip());
   const [match, setMatch] = useState({ sender: null, receiver: null });
   const [choice, setChoice] = useState({ sender: 'keep', receiver: 'keep' });
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
-  const [today, setToday] = useState(0);
+  const [added, setAdded] = useState({ day: '', n: 0 });
+  // Recomputed on every render, so the number drops to 0 when the date changes.
+  const today = added.day === localToday() ? added.n : 0;
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const firstRef = useRef(null);
@@ -80,7 +77,7 @@ export default function SlipForm() {
 
   useEffect(() => {
     AsyncStorage.getItem(COUNT_KEY).then((raw) => {
-      try { const o = JSON.parse(raw); if (o && o.day === localToday()) setToday(Number(o.n) || 0); } catch (e) { /* none yet */ }
+      try { const o = JSON.parse(raw); if (o && o.day) setAdded({ day: o.day, n: Number(o.n) || 0 }); } catch (e) { /* none yet */ }
     }).catch(() => {});
   }, []);
 
@@ -89,7 +86,7 @@ export default function SlipForm() {
     const key = lookupKey(phone);
     const id = latest[party].next();
     if (!key) { setMatch((m) => ({ ...m, [party]: null })); return; }
-    api.customerLookupEnhanced(key).then((res) => {
+    api.phoneMatch(key).then((res) => {
       if (!latest[party].isCurrent(id)) return;
       const d = res && res.data;
       setMatch((m) => ({ ...m, [party]: d && d.name ? { name: d.name, order_count: Number(d.order_count || 0) } : null }));
@@ -118,13 +115,13 @@ export default function SlipForm() {
         : st === 'unlinked' ? `Saved ${summary}. It has no phone number, so you can link it later in Needs review.`
           : `Saved ${summary}.`);
       const n = today + 1;
-      setToday(n);
+      setAdded({ day: localToday(), n });
       AsyncStorage.setItem(COUNT_KEY, JSON.stringify({ day: localToday(), n })).catch(() => {});
-      setF({ ...emptySlip(), ...carryOver(f) });
+      setF((cur) => ({ ...emptySlip(), ...carryOver(cur) }));
       setMatch({ sender: null, receiver: null });
       setChoice({ sender: 'keep', receiver: 'keep' });
       setError('');
-      setTimeout(() => { if (firstRef.current && firstRef.current.focus) firstRef.current.focus(); }, 50);
+      setTimeout(() => { if (firstRef.current && firstRef.current.focus) firstRef.current.focus(); }, 120);
     } catch (e) {
       setDone('');
       setError(e.message || 'This slip was not saved. Check your connection and tap Save & next slip again.');
@@ -138,6 +135,7 @@ export default function SlipForm() {
     setDone('');
     const problem = slipFormProblem(f);
     if (problem) { setError(problem); return; }
+    setBusy(true);
     setError('');
     const body = slipPayload(f, buildResolve());
     const summary = `${f.sender_name.trim() || f.sender_phone.trim() || 'sender'} → ${f.receiver_name.trim() || f.receiver_phone.trim() || 'receiver'}`;
@@ -147,8 +145,9 @@ export default function SlipForm() {
       let line = '';
       try {
         const s = (await api.getSlip(dupId)).data || {};
-        line = ` (${[dayText(s.slip_date), `${s.sender_name || 'Sender'} → ${s.receiver_name || 'Receiver'}`].filter(Boolean).join(', ')})`;
+        line = ` (${[slipDayText(s.slip_date), `${s.sender_name || 'Sender'} → ${s.receiver_name || 'Receiver'}`].filter(Boolean).join(', ')})`;
       } catch (e) { line = ''; }
+      setBusy(false);
       appAlert('Possible duplicate', `This looks like a slip you already added${line}. Save anyway?`, [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Save anyway', onPress: () => doSave(body, summary) },
@@ -170,22 +169,22 @@ export default function SlipForm() {
           </View>
 
           <PartyBlock title="Sender" phoneLabel="Sender phone" nameLabel="Sender name" phone={f.sender_phone} name={f.sender_name}
-            match={match.sender} choice={choice.sender} nameRef={firstRef}
+            match={match.sender} choice={choice.sender} phoneRef={firstRef} disabled={busy}
             onPhone={onPhone('sender')} onName={set('sender_name')} onChoice={(k) => setChoice((c) => ({ ...c, sender: k }))} />
 
           <PartyBlock title="Receiver" phoneLabel="Receiver phone" nameLabel="Receiver name" phone={f.receiver_phone} name={f.receiver_name}
-            match={match.receiver} choice={choice.receiver}
+            match={match.receiver} choice={choice.receiver} disabled={busy}
             onPhone={onPhone('receiver')} onName={set('receiver_name')} onChoice={(k) => setChoice((c) => ({ ...c, receiver: k }))} />
 
           <Text style={styles.label}>Address</Text>
-          <TextInput style={[styles.input, styles.multi]} value={f.address} onChangeText={set('address')} multiline
+          <TextInput editable={!busy} style={[styles.input, styles.multi]} value={f.address} onChangeText={set('address')} multiline
             placeholder="Where it was delivered" placeholderTextColor={Colors.textLight} accessibilityLabel="Address" />
 
           <Text style={styles.label}>Receiver is the sender's</Text>
           <View style={styles.row}>
             {RELATIONS.map((r) => <Chip key={r} label={r} on={f.relation === r} onPress={() => set('relation')(f.relation === r ? '' : r)} />)}
           </View>
-          <TextInput style={styles.input} value={RELATIONS.includes(f.relation) ? '' : f.relation} onChangeText={set('relation')}
+          <TextInput editable={!busy} style={styles.input} value={RELATIONS.includes(f.relation) ? '' : f.relation} onChangeText={set('relation')}
             placeholder="Someone else? Type here (for example, Boss)" placeholderTextColor={Colors.textLight} accessibilityLabel="Other relation" />
 
           <Text style={styles.label}>What was it for?</Text>
@@ -193,7 +192,7 @@ export default function SlipForm() {
             onChange={(o) => setF((p) => ({ ...p, ...o }))} />
 
           <Text style={styles.label}>Date on the slip</Text>
-          <TextInput style={[styles.input, f.no_date && styles.inputOff]} value={f.no_date ? '' : f.slip_date} editable={!f.no_date}
+          <TextInput style={[styles.input, f.no_date && styles.inputOff]} value={f.no_date ? '' : f.slip_date} editable={!f.no_date && !busy}
             onChangeText={set('slip_date')} placeholder="For example 11 Dec 2025 or 11/12/2025" placeholderTextColor={Colors.textLight}
             accessibilityLabel="Date on the slip" />
           <View style={styles.row}>
@@ -203,15 +202,15 @@ export default function SlipForm() {
           </View>
 
           <Text style={styles.label}>Card message</Text>
-          <TextInput style={[styles.input, styles.multi]} value={f.card_message} onChangeText={set('card_message')} multiline
+          <TextInput editable={!busy} style={[styles.input, styles.multi]} value={f.card_message} onChangeText={set('card_message')} multiline
             placeholder="What the card said" placeholderTextColor={Colors.textLight} accessibilityLabel="Card message" />
 
           <Text style={styles.label}>Items</Text>
-          <TextInput style={styles.input} value={f.items_text} onChangeText={set('items_text')} placeholder="For example, Red roses bouquet"
+          <TextInput editable={!busy} style={styles.input} value={f.items_text} onChangeText={set('items_text')} placeholder="For example, Red roses bouquet"
             placeholderTextColor={Colors.textLight} accessibilityLabel="Items" />
 
           <Text style={styles.label}>Amount (₹)</Text>
-          <TextInput style={styles.input} value={f.amount} onChangeText={set('amount')} keyboardType="numeric" placeholder="Optional"
+          <TextInput editable={!busy} style={styles.input} value={f.amount} onChangeText={set('amount')} keyboardType="numeric" placeholder="Optional"
             placeholderTextColor={Colors.textLight} accessibilityLabel="Amount in rupees" />
 
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}

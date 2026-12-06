@@ -4,14 +4,10 @@ import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, Activi
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../../services/api';
 import { makeLatest } from '../../utils/reminderLoad';
+import { slipDayText } from '../../utils/slipForm';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const dayText = (iso) => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
-  if (!m) return 'No date';
-  return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}${m[1] === '2000' ? '' : ` ${m[1]}`}`;
-};
+const dayText = (iso) => slipDayText(iso, 'No date');
 
 function Btn({ title, onPress, disabled, tone }) {
   return (
@@ -47,7 +43,7 @@ function UnlinkedCard({ slip, busy, onLink }) {
   const search = (t) => {
     setQ(t);
     const id = latest.next();
-    if (t.trim().length < 2) { setFound([]); setMsg(''); return; }
+    if (t.trim().length < 3) { setFound([]); setMsg(t.trim() ? 'Type at least 3 letters or numbers to search.' : ''); return; }
     api.customerSearch(t.trim()).then((res) => {
       if (!latest.isCurrent(id)) return;
       const list = ((res && res.data) || []).filter((c) => c.id);
@@ -170,7 +166,7 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   meta: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: 2, marginBottom: 4 },
   ask: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary, marginTop: 6, marginBottom: 6 },
-  btn: { minHeight: TouchTarget.minHeight, justifyContent: 'center', paddingHorizontal: Spacing.md, paddingVertical: 8, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.white, marginBottom: Spacing.sm },
+  btn: { minHeight: 48, justifyContent: 'center', paddingHorizontal: Spacing.md, paddingVertical: 8, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.white, marginBottom: Spacing.sm },
   btnMain: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   btnText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
   input: { minHeight: TouchTarget.minHeight, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md, fontSize: FontSize.md, color: Colors.text, backgroundColor: Colors.white, marginBottom: Spacing.sm },

@@ -552,6 +552,25 @@ check('review: counter_staff gets 403 on the review routes', async () => {
   assert((await h.api('GET', `${chUrl}/review`, tok)).status === 403, 'review');
 });
 
+check('phone-match: +91 stored number matches a typed 10-digit one, staff number does not, counter_staff gets 403', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Pm Cust', '+91 98999 30001');
+  const staff = (await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Pm Staff', '9899930002', 'x', 'counter_staff')").run()).lastInsertRowid;
+  try {
+    const a = await h.api('GET', `${chUrl}/phone-match?phone=9899930001`, t);
+    assert(a.status === 200 && a.body.data && a.body.data.id === cid && a.body.data.name === 'Pm Cust' && a.body.data.order_count === 0, JSON.stringify(a.body));
+    const b = await h.api('GET', `${chUrl}/phone-match?phone=${encodeURIComponent('098999 30001')}`, t);
+    assert(b.body.data && b.body.data.id === cid, 'zero-prefixed');
+    const c = await h.api('GET', `${chUrl}/phone-match?phone=9899930002`, t);
+    assert(c.status === 200 && c.body.data === null, `staff ${JSON.stringify(c.body)}`);
+    assert((await h.api('GET', `${chUrl}/phone-match?phone=98999`, t)).body.data === null, 'short');
+    const tok = jwt.sign({ id: 7778 }, process.env.JWT_SECRET);
+    assert((await h.api('GET', `${chUrl}/phone-match?phone=9899930001`, tok)).status === 403, 'counter_staff');
+  } finally {
+    await db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(cid, staff);
+  }
+});
+
 check('review: /review/count matches the three lists, and counter_staff gets 403', async () => {
   const t = await t3Owner();
   const c = await h.api('GET', `${chUrl}/review/count`, t);
