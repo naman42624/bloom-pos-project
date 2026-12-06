@@ -191,6 +191,21 @@ test('orderCapNote only when the 20-order cap may have cut the list', () => {
   assert.strictEqual(tl.orderCapNote(null), '');
 });
 
+test('occasionPayload: none, plain, other, and clearing', () => {
+  assert.deepStrictEqual(app.occasionPayload(null), {});
+  assert.deepStrictEqual(app.occasionPayload({ occasion: null, occasion_label: 'x', occasion_yearly: true }), {});
+  assert.deepStrictEqual(app.occasionPayload({ occasion: 'birthday', occasion_label: 'junk', occasion_yearly: true }), { occasion: 'birthday' });
+  assert.deepStrictEqual(app.occasionPayload({ occasion: 'other', occasion_label: '  Retirement ', occasion_yearly: true }), { occasion: 'other', occasion_label: 'Retirement', occasion_yearly: 1 });
+  assert.deepStrictEqual(app.occasionPayload({ occasion: 'other', occasion_label: 'Pooja', occasion_yearly: false }), { occasion: 'other', occasion_label: 'Pooja', occasion_yearly: 0 });
+});
+test('occasionProblem only for Other + yearly + empty label', () => {
+  assert.strictEqual(app.occasionProblem(null), null);
+  assert.strictEqual(app.occasionProblem({ occasion: 'birthday', occasion_yearly: true }), null);
+  assert.strictEqual(app.occasionProblem({ occasion: 'other', occasion_label: '  ', occasion_yearly: false }), null);
+  assert.strictEqual(app.occasionProblem({ occasion: 'other', occasion_label: 'x', occasion_yearly: true }), null);
+  assert.strictEqual(app.occasionProblem({ occasion: 'other', occasion_label: ' ', occasion_yearly: true }), 'Type what the occasion is, or switch off Every year.');
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log(`PASS ${n}`); } catch (e) { failed++; console.log(`FAIL ${n}\n   ${e.message}`); }

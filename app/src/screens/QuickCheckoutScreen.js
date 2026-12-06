@@ -24,6 +24,8 @@ import { bumpActivity } from '../hooks/useIdleLock';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import SoldByPicker from '../components/SoldByPicker';
+import OccasionPicker from '../components/OccasionPicker';
+import { occasionPayload, occasionProblem } from '../utils/occasions';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import SizeOrPriceSheet from '../components/scan/SizeOrPriceSheet';
@@ -91,6 +93,8 @@ function historyLine(kind, who, h) {
   if (n !== null && Number.isFinite(n)) parts.push(n === 0 ? 'no orders yet' : `${n} order${n === 1 ? '' : 's'}`);
   return parts.join(' • ');
 }
+
+const NO_OCCASION = { occasion: null, occasion_label: '', occasion_yearly: false };
 
 export default function QuickCheckoutScreen({ navigation, route }) {
   const { user, settings, activeLocation } = useAuth();
@@ -302,6 +306,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   const [submitting, setSubmitting] = useState(false);
   const guardSubmit = useSubmitGuard();
   const [soldBy, setSoldBy] = useState(null);
+  const [occasion, setOccasion] = useState(NO_OCCASION);
   const [duesCollect, setDuesCollect] = useState(EMPTY_DUES);
   // A different customer means a different dues balance, so added dues are
   // dropped. Dues carry the customer they were added for, so resuming a draft
@@ -966,6 +971,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     duesCollect,
     channelDetail,
     sourceOrderRequestId,
+    occasion,
   }), [
     routeId,
     uploadedVoiceNotes,
@@ -1004,6 +1010,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     duesCollect,
     channelDetail,
     sourceOrderRequestId,
+    occasion,
   ]);
 
   const applyDraftPayload = useCallback((payload, draftId = null) => {
@@ -1019,6 +1026,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setChannel(draftChannel);
     setChannelDetail(p.channelDetail || '');
     setSourceOrderRequestId(p.sourceOrderRequestId || null);
+    setOccasion(p.occasion && p.occasion.occasion ? { ...NO_OCCASION, ...p.occasion } : NO_OCCASION);
     // A phone / online order comes back in Phone & online
     if (draftChannel !== 'walk_in' || p.paymentMode === 'later') setCheckoutMode('online');
     setPreOrderType(p.preOrderType || 'pickup');
@@ -1177,6 +1185,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setUploadedVoiceNotes([]);
     setChannelDetail('');
     setSourceOrderRequestId(null);
+    setOccasion(NO_OCCASION);
     channelFromRequestRef.current = false;
     // A new order in Phone & online starts on that mode's defaults again
     applyModeDefaults(checkoutModeRef.current);
@@ -1471,6 +1480,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     if (paymentMode === 'credit' && !effectiveSenderPhone) {
       validationErrors.push('Credit payments require sender phone details.');
     }
+    const occasionIssue = occasionProblem(occasion);
+    if (occasionIssue) validationErrors.push(occasionIssue);
 
     const partialAdvance = parseFloat(advanceAmount) || 0;
     if (paymentMode === 'partial' && partialAdvance <= 0) {
@@ -1660,6 +1671,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         assigned_to: !skipAssignment ? assignedTo : null,
         route_id: needsDelivery ? (routeId || null) : null,
         ...(soldBy != null ? { sold_by: soldBy } : {}),
+        ...occasionPayload(occasion),
       };
 
       if (orderType === 'pre_order') {
@@ -1682,6 +1694,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       if (res.success) {
         setDiscountOk(null);
         setSoldBy(null);
+        setOccasion(NO_OCCASION);
         // Next phone or online order starts on the same channel (and app name)
         if (checkoutModeRef.current === 'online' && ONLINE_CHANNELS.some((c) => c.key === channel) && !channelFromRequestRef.current) {
           lastOnlineRef.current = { channel, app: channel === 'other_app' ? channelDetail.trim() : lastOnlineRef.current.app };
@@ -2337,6 +2350,9 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             placeholderTextColor={Colors.textLight}
             multiline
           />
+
+          <Text style={styles.label}>Occasion (optional)</Text>
+          <OccasionPicker value={occasion} onChange={setOccasion} />
 
           {showBuyerGstin ? (
             <>

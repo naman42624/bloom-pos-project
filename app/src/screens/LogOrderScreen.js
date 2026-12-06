@@ -20,7 +20,7 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 import OldDuesCard, { EMPTY_DUES, duesAmountError, takeNowSummary } from '../components/OldDuesCard';
 import CollectDuesSheet from '../components/CollectDuesSheet';
 import OpenRegisterSheet from '../components/OpenRegisterSheet';
-import { OTHER_LABEL_COPY } from '../utils/slipForm';
+import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { appAlert } from '../utils/alert';
 
 const CHANNELS = [
@@ -418,8 +418,9 @@ export default function LogOrderScreen({ navigation, route }) {
   const handleSave = async () => {
     if (!canSave) return;
 
-    if (occasion.occasion === 'other' && occasion.occasion_yearly && !String(occasion.occasion_label || '').trim()) {
-      showAlert('One more thing', OTHER_LABEL_COPY);
+    const occasionIssue = occasionProblem(occasion);
+    if (occasionIssue) {
+      showAlert('One more thing', occasionIssue);
       return;
     }
 
@@ -489,10 +490,7 @@ export default function LogOrderScreen({ navigation, route }) {
         ...(user?.role === 'owner' || user?.role === 'manager' ? { vendor_name: vendorName || null } : {}),
         ...(sourceOrderRequestId ? { source_order_request_id: sourceOrderRequestId } : {}),
         ...(soldBy != null ? { sold_by: soldBy } : {}),
-        ...(occasion.occasion ? {
-          occasion: occasion.occasion,
-          ...(occasion.occasion === 'other' ? { occasion_label: occasion.occasion_label.trim(), occasion_yearly: occasion.occasion_yearly ? 1 : 0 } : {}),
-        } : {}),
+        ...occasionPayload(occasion),
       };
       const res = await api.createSale(payload);
       setSoldBy(null);

@@ -23,3 +23,23 @@ const CHIP_TEXT = { valentines: "Valentine's", sympathy: 'Sympathy' };
 export const chipText = (o) => CHIP_TEXT[o.key] || o.label;
 
 export const OCCASION_LABEL_MAX = 60;
+
+// Same words as OTHER_LABEL_COPY in slipForm.js (kept as its own constant so this file stays import-free).
+const OTHER_LABEL_PROBLEM = 'Type what the occasion is, or switch off Every year.';
+
+// Fields to spread into a POST /sales body. Empty object when no occasion is picked.
+export function occasionPayload(o) {
+  if (!o || !o.occasion) return {};
+  if (o.occasion !== 'other') return { occasion: o.occasion };
+  return {
+    occasion: 'other',
+    occasion_label: String(o.occasion_label || '').trim(),
+    occasion_yearly: o.occasion_yearly ? 1 : 0,
+  };
+}
+
+// Plain-language copy when the picked occasion cannot be saved, else null.
+export function occasionProblem(o) {
+  if (o && o.occasion === 'other' && o.occasion_yearly && !String(o.occasion_label || '').trim()) return OTHER_LABEL_PROBLEM;
+  return null;
+}
