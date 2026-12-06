@@ -9,10 +9,11 @@ import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../constan
 
 const EMPTY = { occasion: null, occasion_label: '', occasion_yearly: false };
 
-export default function OccasionPicker({ value, onChange }) {
+export default function OccasionPicker({ value, onChange, fullList }) {
   const v = value || EMPTY;
   const [moreOpen, setMoreOpen] = useState(false);
-  const chips = OCCASIONS.filter((o) => o.chip);
+  // fullList (Add slips): every occasion is a chip, no More button.
+  const chips = fullList ? OCCASIONS : OCCASIONS.filter((o) => o.chip);
   const picked = OCCASIONS.find((o) => o.key === v.occasion) || null;
   const onChip = picked && picked.chip;
 
@@ -40,7 +41,7 @@ export default function OccasionPicker({ value, onChange }) {
             </TouchableOpacity>
           );
         })}
-        <TouchableOpacity
+        {!fullList && (<TouchableOpacity
           style={[styles.chip, picked && !onChip && styles.chipOn]}
           onPress={() => setMoreOpen(true)}
           accessibilityRole="button"
@@ -49,7 +50,7 @@ export default function OccasionPicker({ value, onChange }) {
           <Text style={[styles.chipText, picked && !onChip && styles.chipTextOn]}>
             {picked && !onChip ? (picked.key === 'other' && v.occasion_label ? v.occasion_label : picked.label) : 'More…'}
           </Text>
-        </TouchableOpacity>
+        </TouchableOpacity>)}
       </View>
 
       {v.occasion === 'other' && (

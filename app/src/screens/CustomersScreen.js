@@ -10,6 +10,8 @@ import { useAuth } from '../context/AuthContext';
 import CollectDuesSheet from '../components/CollectDuesSheet';
 import HubTabs from '../components/customers/HubTabs';
 import RemindersTab from '../components/customers/RemindersTab';
+import AddSlipsTab from '../components/customers/AddSlipsTab';
+import NeedsReview from '../components/customers/NeedsReview';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
 const CAN_COLLECT_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
@@ -38,6 +40,14 @@ export default function CustomersScreen({ navigation, route }) {
   const [hasDue, setHasDue] = useState(dueOnly);
   const [collectFor, setCollectFor] = useState(null);
   const [showFilters, setShowFilters] = useState(false);
+  // Needs review (owner and manager only): the chip number and the screen it opens.
+  const [reviewCount, setReviewCount] = useState(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const loadReviewCount = useCallback(async () => {
+    if (!hasHub) return;
+    try { setReviewCount(Number(((await api.getSlipReviewCount()).data || {}).total) || 0); } catch (e) { /* the chip keeps its last number */ }
+  }, [hasHub]);
+  useFocusEffect(useCallback(() => { loadReviewCount(); }, [loadReviewCount]));
 
   // ─── UI state (only for rendering) ───────────────────────────────────────
   const [loading, setLoading] = useState(true);
@@ -227,6 +237,13 @@ export default function CustomersScreen({ navigation, route }) {
     <View style={styles.container}>
       {/* Search & Filter Header */}
       <View style={styles.headerContainer}>
+        {hasHub ? (
+          <TouchableOpacity style={[styles.reviewChip, reviewCount > 0 && styles.reviewChipOn]} onPress={() => setReviewOpen(true)}
+            accessibilityRole="button" accessibilityLabel={`Needs review, ${reviewCount}`}>
+            <Ionicons name="alert-circle-outline" size={18} color={reviewCount > 0 ? Colors.white : Colors.textSecondary} />
+            <Text style={[styles.reviewChipText, reviewCount > 0 && { color: Colors.white }]}>Needs review ({reviewCount})</Text>
+          </TouchableOpacity>
+        ) : null}
         <View style={styles.searchRow}>
           <View style={styles.searchWrap}>
             <Ionicons name="search" size={18} color={Colors.textLight} style={{ marginRight: 6 }} />
@@ -337,10 +354,16 @@ export default function CustomersScreen({ navigation, route }) {
   if (!hasHub) return customersView;
   return (
     <View style={styles.container}>
-      <HubTabs tab={tab} onChange={setTab} />
+      <HubTabs tab={tab} onChange={(t) => { setReviewOpen(false); setTab(t); }} />
       {tab === 'reminders' ? <RemindersTab isOwner={isOwner} navigation={navigation} /> : null}
-      {tab === 'customers' ? customersView : null}
-      {tab === 'insights' || tab === 'add' ? (
+      {tab === 'customers' && reviewOpen ? (
+        <NeedsReview navigation={navigation} onChanged={loadReviewCount} onBack={() => { setReviewOpen(false); loadReviewCount(); }} />
+      ) : null}
+      {tab === 'customers' && !reviewOpen ? customersView : null}
+      {tab === 'add' ? (
+        <AddSlipsTab isOwner={isOwner} onChanged={loadReviewCount} onOpenReview={() => { setTab('customers'); setReviewOpen(true); }} />
+      ) : null}
+      {tab === 'insights' ? (
         <View style={styles.centered}>
           <Text style={styles.emptyText}>This part is not ready yet.</Text>
         </View>
@@ -350,6 +373,9 @@ export default function CustomersScreen({ navigation, route }) {
 }
 
 const styles = StyleSheet.create({
+  reviewChip: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 6, minHeight: 44, marginLeft: Spacing.md, marginTop: Spacing.sm, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.background },
+  reviewChipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  reviewChipText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary },
   collectBtn: { minHeight: 44, minWidth: 84, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, backgroundColor: Colors.success, alignItems: 'center', justifyContent: 'center', marginLeft: Spacing.sm },
   collectBtnText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '800' },
   container: { flex: 1, backgroundColor: Colors.background },

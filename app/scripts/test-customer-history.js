@@ -19,6 +19,7 @@ const server = require('../../server/utils/occasions.js');
 const serverNames = require('../../server/utils/customer-names.js');
 const msgs = loadModule(path.join(__dirname, '../src/utils/reminderMessages.js'));
 const load = loadModule(path.join(__dirname, '../src/utils/reminderLoad.js'));
+const sf = loadModule(path.join(__dirname, '../src/utils/slipForm.js'));
 const serverMsgs = require('../../server/utils/reminder-messages.js');
 
 const tests = [];
@@ -84,6 +85,54 @@ test('safeParty survives a missing party', () => {
 test('missingYear', () => {
   assert.strictEqual(load.missingYear({ diwali: 2027 }, 'diwali', 2026), 2027);
   assert.strictEqual(load.missingYear(undefined, 'diwali', 2026), 2026);
+});
+
+test('slipFormProblem: an empty form gets the exact server copy', () => {
+  const copy = 'Type at least a name or phone number for the sender or the receiver.';
+  assert.strictEqual(sf.slipFormProblem({}), copy);
+  assert.strictEqual(sf.slipFormProblem({ sender_name: '  ', receiver_phone: ' ', address: 'x', card_message: 'hi' }), copy);
+  assert.strictEqual(sf.slipFormProblem(null), copy);
+});
+test('slipFormProblem: any one name or phone is enough', () => {
+  for (const k of ['sender_name', 'sender_phone', 'receiver_name', 'receiver_phone']) {
+    assert.strictEqual(sf.slipFormProblem({ [k]: 'x' }), null, k);
+  }
+});
+test('slipFormProblem: a bad amount is refused, a good or blank one is not', () => {
+  const base = { sender_name: 'Neha' };
+  assert.strictEqual(sf.slipFormProblem({ ...base, amount: 'abc' }), 'Amount must be a number, like 1800.');
+  assert.strictEqual(sf.slipFormProblem({ ...base, amount: '-5' }), 'Amount must be a number, like 1800.');
+  assert.strictEqual(sf.slipFormProblem({ ...base, amount: '1800' }), null);
+  assert.strictEqual(sf.slipFormProblem({ ...base, amount: '' }), null);
+});
+test('carryOver keeps only date and occasion', () => {
+  const f = { sender_name: 'A', sender_phone: '1', receiver_name: 'B', address: 'x', relation: 'Wife', card_message: 'm', items_text: 'i', amount: '5',
+    occasion: 'other', occasion_label: 'Retirement', occasion_yearly: true, slip_date: '11 Dec 2025', year_unknown: true, no_date: false };
+  assert.deepStrictEqual(sf.carryOver(f), { occasion: 'other', occasion_label: 'Retirement', occasion_yearly: true, slip_date: '11 Dec 2025', year_unknown: true, no_date: false });
+  assert.deepStrictEqual(sf.carryOver({}), { occasion: null, occasion_label: '', occasion_yearly: false, slip_date: '', year_unknown: false, no_date: false });
+});
+test('slipPayload: no date drops the date, trims, and sends the resolve choices', () => {
+  const b = sf.slipPayload({ sender_name: ' Neha ', slip_date: '11 Dec 2025', no_date: true, amount: '', occasion: 'birthday' }, { sender: 'keep' });
+  assert.strictEqual(b.sender_name, 'Neha');
+  assert.strictEqual(b.date, '');
+  assert.strictEqual(b.amount, '');
+  assert.strictEqual(b.occasion, 'birthday');
+  assert.deepStrictEqual(b.resolve, { sender: 'keep' });
+  const c = sf.slipPayload({ sender_name: 'N', slip_date: '11 Dec', year_unknown: true });
+  assert.strictEqual(c.date, '11 Dec'); assert.strictEqual(c.year_unknown, true); assert.strictEqual(c.resolve, undefined);
+});
+test('import field labels cover every server field', () => {
+  const { SLIP_FIELDS } = require('../../server/utils/slip-columns.js');
+  assert.deepStrictEqual(Object.keys(sf.FIELD_LABELS).sort(), [...SLIP_FIELDS].sort());
+});
+test('importSummary and lookupKey', () => {
+  assert.deepStrictEqual(sf.importSummary({ ready: 3, existing: 2, clash: 1, no_phone: 1, duplicate: 4, bad: 2 }), { import_now: 7, review_later: 2 });
+  assert.strictEqual(sf.lookupKey('+91 98765-43210'), '9876543210');
+  assert.strictEqual(sf.lookupKey('98765'), '');
+});
+test('reviewCount adds the three lists', () => {
+  assert.strictEqual(sf.reviewCount({ clashes: [1, 2], unlinked: [1], possible_same: [1] }), 4);
+  assert.strictEqual(sf.reviewCount(null), 0);
 });
 
 let failed = 0;

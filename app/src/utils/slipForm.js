@@ -1,0 +1,91 @@
+// Pure helpers for the "Type a slip" form and the Excel import screens.
+// The copy in slipFormProblem mirrors server/utils/slip-linker.js prepareSlipInput. Change both together.
+
+const t = (v) => String(v == null ? '' : v).trim();
+
+export const EMPTY_SLIP_COPY = 'Type at least a name or phone number for the sender or the receiver.';
+export const BAD_AMOUNT_COPY = 'Amount must be a number, like 1800.';
+
+// Returns plain-language copy, or null when the slip can be saved.
+export function slipFormProblem(f) {
+  const x = f || {};
+  if (!t(x.sender_name) && !t(x.sender_phone) && !t(x.receiver_name) && !t(x.receiver_phone)) return EMPTY_SLIP_COPY;
+  if (t(x.amount) !== '') {
+    const n = Number(t(x.amount));
+    if (!Number.isFinite(n) || n < 0) return BAD_AMOUNT_COPY;
+  }
+  return null;
+}
+
+// What stays on the form after "Save & next slip": the date and the occasion. Everything else clears.
+export function carryOver(f) {
+  const x = f || {};
+  return {
+    occasion: x.occasion || null,
+    occasion_label: x.occasion_label || '',
+    occasion_yearly: !!x.occasion_yearly,
+    slip_date: x.slip_date || '',
+    year_unknown: !!x.year_unknown,
+    no_date: !!x.no_date,
+  };
+}
+
+export const emptySlip = () => ({
+  sender_phone: '', sender_name: '', receiver_name: '', receiver_phone: '', address: '', relation: '',
+  card_message: '', items_text: '', amount: '', ...carryOver({}),
+});
+
+// The body for POST /customer-history/slips (and check-duplicate). resolve: { sender?, receiver? } of keep | rename | shared.
+export function slipPayload(f, resolve) {
+  const x = f || {};
+  const body = {
+    sender_name: t(x.sender_name), sender_phone: t(x.sender_phone),
+    receiver_name: t(x.receiver_name), receiver_phone: t(x.receiver_phone),
+    address: t(x.address), relation: t(x.relation), card_message: t(x.card_message), items_text: t(x.items_text),
+    amount: t(x.amount),
+    occasion: x.occasion || '',
+    date: x.no_date ? '' : t(x.slip_date),
+  };
+  if (x.occasion === 'other') { body.occasion_label = t(x.occasion_label); body.occasion_yearly = !!x.occasion_yearly; }
+  if (!x.no_date && body.date && x.year_unknown) body.year_unknown = true;
+  if (resolve && Object.keys(resolve).length) body.resolve = resolve;
+  return body;
+}
+
+export const FIELD_LABELS = {
+  sender_name: 'Sender name', sender_phone: 'Sender phone', receiver_name: 'Receiver name', receiver_phone: 'Receiver phone',
+  address: 'Address', relation: 'Relation', occasion: 'Occasion', date: 'Date', card_message: 'Card message',
+  items_text: 'Items', amount: 'Amount', note: 'Note',
+};
+
+export const RELATIONS = ['Mother', 'Father', 'Wife', 'Husband', 'Friend', 'Sister', 'Brother'];
+
+export const COUNT_LABELS = [
+  ['ready', 'Ready to import'],
+  ['existing', 'Match a customer you already have'],
+  ['clash', 'Name differs from the saved one (you will review these)'],
+  ['no_phone', 'No phone number (kept, you can link them later)'],
+  ['duplicate', 'Already imported (skipped)'],
+  ['bad', 'Could not be read (skipped)'],
+];
+
+// "Import N now · review M later" numbers from the Check rows counts.
+export function importSummary(counts) {
+  const c = counts || {};
+  const n = (c.ready || 0) + (c.existing || 0) + (c.clash || 0) + (c.no_phone || 0);
+  const review = (c.clash || 0) + (c.no_phone || 0);
+  return { import_now: n, review_later: review };
+}
+
+// Only the digits, last 10 when longer (for the live customer match).
+export function phoneDigits(raw) { return String(raw == null ? '' : raw).replace(/\D/g, ''); }
+export function lookupKey(raw) {
+  const d = phoneDigits(raw);
+  return d.length >= 10 ? d.slice(-10) : '';
+}
+
+// How many things wait in Needs review (the chip number): clashes + slips without a phone + possible same-person groups.
+export function reviewCount(d) {
+  const x = d || {};
+  return (x.clashes || []).length + (x.unlinked || []).length + (x.possible_same || []).length;
+}

@@ -1036,6 +1036,9 @@ class ApiService {
   updateSlip(id, body) {
     return this.request(`/customer-history/slips/${id}`, { method: 'PUT', body: JSON.stringify(body) });
   }
+  getSlip(id) {
+    return this.request(`/customer-history/slips/${id}`);
+  }
   deleteSlip(id) {
     return this.request(`/customer-history/slips/${id}`, { method: 'DELETE' });
   }
@@ -1072,6 +1075,9 @@ class ApiService {
 
   getSlipReview() {
     return this.request('/customer-history/review');
+  }
+  getSlipReviewCount() {
+    return this.request('/customer-history/review/count');
   }
   resolveSlip(id, party, choice) {
     return this.request(`/customer-history/slips/${id}/resolve`, { method: 'POST', body: JSON.stringify({ party, choice }) });

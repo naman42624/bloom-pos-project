@@ -552,6 +552,19 @@ check('review: counter_staff gets 403 on the review routes', async () => {
   assert((await h.api('GET', `${chUrl}/review`, tok)).status === 403, 'review');
 });
 
+check('review: /review/count matches the three lists, and counter_staff gets 403', async () => {
+  const t = await t3Owner();
+  const c = await h.api('GET', `${chUrl}/review/count`, t);
+  assert(c.status === 200, `count ${c.status} ${JSON.stringify(c.body)}`);
+  const d = c.body.data; const list = await t5Review(t);
+  assert(d.clashes === list.clashes.length || list.clashes.length === 200, `clashes ${d.clashes} vs ${list.clashes.length}`);
+  assert(d.unlinked === list.unlinked.length || list.unlinked.length === 200, `unlinked ${d.unlinked} vs ${list.unlinked.length}`);
+  assert(d.possible_same === list.possible_same.length || list.possible_same.length >= 200, `same ${d.possible_same} vs ${list.possible_same.length}`);
+  assert(d.total === d.clashes + d.unlinked + d.possible_same, 'total');
+  const tok = jwt.sign({ id: 7778 }, process.env.JWT_SECRET);
+  assert((await h.api('GET', `${chUrl}/review/count`, tok)).status === 403, 'counter_staff');
+});
+
 check('review: alsoCalled counts one sale once, even as customer, sender and receiver', async () => {
   const t = await t3Owner(); const db = await getDb();
   const cid = await t5Cust(db, 'Ac Main', '9899920020');

@@ -141,6 +141,18 @@ router.get('/review', guard(async (req, res) => {
   res.json({ success: true, data: { clashes, unlinked, possible_same: [...groups.values()] } });
 }));
 
+// The number on the Needs review chip: counts only, so the chip is cheap to refresh (the lists are capped, these are not).
+router.get('/review/count', guard(async (req, res) => {
+  const db = await getDb();
+  const status = await db.prepare(`SELECT COUNT(*) FILTER (WHERE review_status = 'name_clash') AS clashes,
+    COUNT(*) FILTER (WHERE review_status = 'unlinked') AS unlinked FROM customer_slips`).get();
+  const key = PHONE_KEY_SQL('phone');
+  const same = await db.prepare(`WITH c AS (SELECT ${key} AS k FROM users WHERE role = 'customer')
+    SELECT COUNT(*) AS n FROM (SELECT k FROM c WHERE length(k) >= 10 GROUP BY k HAVING COUNT(*) > 1) g`).get();
+  const clashes = Number(status.clashes || 0); const unlinked = Number(status.unlinked || 0); const possibleSame = Number(same.n || 0);
+  res.json({ success: true, data: { clashes, unlinked, possible_same: possibleSame, total: clashes + unlinked + possibleSame } });
+}));
+
 router.post('/slips/:id/resolve', guard(async (req, res) => {
   const { party, choice } = req.body || {};
   const out = await withTransaction((tx) => linker.resolveClash(tx, Number(req.params.id), party, choice, req.user.id));
