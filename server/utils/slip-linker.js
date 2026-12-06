@@ -22,6 +22,8 @@ async function resolveParty(db, { name, phoneRaw }, ctx) {
   const { key, extra } = splitPhones(phoneRaw);
   const out = { customerId: null, clash: false, staff: false, created: false, extraPhones: extra };
   if (!key) return out;
+  // Two requests with the same new number take turns, so only one creates the customer.
+  await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`slipphone:${key}`);
   const found = await findCustomerByPhone(db, key);
   if (found && found.role !== 'customer') { out.staff = true; return out; }
   if (found) {
@@ -63,7 +65,7 @@ async function saveSlipAddress(db, { customerId, address, name }) {
 const txt = (v) => (v === undefined || v === null ? '' : String(v).trim());
 
 // Turns a request body into the values stored on a slip. { error } on bad input.
-function prepareSlipInput(body, nowYear = new Date().getFullYear()) {
+function prepareSlipInput(body, nowYear = new Date().getFullYear(), dateOrder = 'dmy') {
   const b = body || {};
   const f = {
     sender_name: txt(b.sender_name), sender_phone_raw: txt(b.sender_phone),
@@ -83,7 +85,9 @@ function prepareSlipInput(body, nowYear = new Date().getFullYear()) {
   let slipDate = null;
   let yearUnknown = 0;
   if (b.date !== undefined && b.date !== null && String(b.date).trim() !== '') {
-    const p = parseSlipDate(String(b.date).trim(), 'dmy', nowYear);
+    // Real date cells and Excel serials must reach the parser as they are.
+    const raw = b.date instanceof Date || typeof b.date === 'number' ? b.date : String(b.date).trim();
+    const p = parseSlipDate(raw, dateOrder, nowYear);
     if (p.error) return { error: p.error };
     slipDate = p.date;
     if (slipDate && (p.yearUnknown || b.year_unknown === true || b.year_unknown === 1)) {

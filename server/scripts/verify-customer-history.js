@@ -193,4 +193,179 @@ async function t3Cleanup() {
   }
 }
 
-h.run({ cleanup: t3Cleanup });
+// ---- Task 4: Excel / CSV import ----
+const ExcelJS = require('exceljs');
+const importsUrl = '/customer-history/imports';
+const IMP_HEADERS = ['Cust Name', 'Mob', 'To', 'Deliver at', 'Dt', 'Remarks'];
+const T4 = { importId: null, importId2: null, aId: null, saleId: null, managerId: null, fileBuf: null, imp2Result: null };
+
+async function buildXlsx(rows) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Slips');
+  ws.addRow(IMP_HEADERS);
+  rows.forEach((r) => ws.addRow(r));
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+async function upload(token, buf, name, type) {
+  const fd = new FormData();
+  fd.append('file', new Blob([buf], { type: type || 'application/octet-stream' }), name);
+  const res = await fetch(`${process.env.API_BASE_URL}${importsUrl}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: fd });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+const T4_ROWS = () => [
+  ['Imp Asha', '98999 10001', 'Imp Kiran', '4 Test Colony', '11/12/2023', 'Happy birthday dear'],
+  ['Other Name', '9899910002', 'Imp Mira', '9 Test Colony', '05/03/2023', 'Congratulations'],
+  ['Imp Nophone', '', 'Imp Nora', '2 Test Colony', '01/01/2023', 'Hello'],
+  ['Imp Asha', '98999 10001', 'Imp Kiran', '4 Test Colony', '11/12/2023', 'Happy birthday dear'],
+  ['Imp Bad', '9899910003', 'Imp Bela', '1 Test Colony', '31/31/23', 'Hi'],
+  ['Imp Fiona', '9899910004', 'Imp Farah', '3 Test Colony', new Date(Date.UTC(2023, 5, 15)), 'Anniversary wishes'],
+  ['Imp Gita', '9899910005', 'Imp Gopi', '5 Test Colony', 45000, 'Thanks'],
+];
+async function t4Cust(db, phone) { return db.prepare("SELECT * FROM users WHERE role='customer' AND phone = ?").get(phone); }
+
+check('import: upload, check, commit, saved mapping, duplicates', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  await db.prepare("DELETE FROM customer_slip_mappings WHERE header_key = ?").run('cust name|mob|to|deliver at|dt|remarks');
+  await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Priya Imp', '9899910002', 'x', 'customer')").run();
+  T4.fileBuf = await buildXlsx(T4_ROWS());
+  const up = await upload(t, T4.fileBuf, 'verify-imp.xlsx');
+  assert(up.status === 201, `upload ${up.status} ${JSON.stringify(up.body)}`);
+  T4.importId = up.body.data.import_id;
+  const { guessMapping } = require('../utils/slip-columns');
+  assert(JSON.stringify(up.body.data.mapping) === JSON.stringify(guessMapping(IMP_HEADERS)), `mapping ${JSON.stringify(up.body.data.mapping)}`);
+  assert(up.body.data.headers.length === 6 && up.body.data.sample_rows.length === 5, 'headers/sample');
+
+  const chk = await h.api('POST', `${importsUrl}/${T4.importId}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  assert(chk.status === 200, `check ${chk.status} ${JSON.stringify(chk.body)}`);
+  const c = chk.body.data.counts;
+  assert(c.ready === 3 && c.clash === 1 && c.no_phone === 1 && c.duplicate === 1 && c.bad === 1 && c.existing === 0, `counts ${JSON.stringify(c)}`);
+  const bad = chk.body.data.bad_rows;
+  assert(bad.length === 1 && bad[0].row_number === 6 && /Date not understood/.test(bad[0].reason), `bad ${JSON.stringify(bad)}`);
+  assert(chk.body.data.occasion_guessed_count >= 3, `guessed ${chk.body.data.occasion_guessed_count}`);
+  assert(!(await t4Cust(db, '9899910001')), 'check must not leave a customer behind');
+  assert(Number((await db.prepare("SELECT COUNT(*) AS n FROM customer_slips WHERE import_batch_id = ?").get(T4.importId)).n) === 0, 'check must not save slips');
+
+  const com = await h.api('POST', `${importsUrl}/${T4.importId}/commit`, t, {});
+  assert(com.status === 200, `commit ${com.status} ${JSON.stringify(com.body)}`);
+  const n = (await db.prepare('SELECT COUNT(*) AS n FROM customer_slips WHERE import_batch_id = ?').get(T4.importId)).n;
+  assert(Number(n) === 5, `slips ${n}`);
+  const clashRow = await db.prepare("SELECT review_status FROM customer_slips WHERE import_batch_id = ? AND sender_name = 'Other Name'").get(T4.importId);
+  assert(clashRow.review_status === 'name_clash', 'clash stays in review');
+  const batch = await db.prepare('SELECT * FROM customer_slip_imports WHERE id = ?').get(T4.importId);
+  assert(batch.status === 'done' && batch.rows_json === null && batch.committed_at, 'batch not finished');
+  assert(batch.created_customer_ids.length === 3, `created ids ${JSON.stringify(batch.created_customer_ids)}`);
+  const guessed = await db.prepare("SELECT COUNT(*) AS n FROM customer_slips WHERE import_batch_id = ? AND occasion_guessed = 1").get(T4.importId);
+  assert(Number(guessed.n) >= 3, `guessed flag ${guessed.n}`);
+  const again = await h.api('POST', `${importsUrl}/${T4.importId}/commit`, t, {});
+  assert(again.status === 409 && again.body.message === 'This import was already saved. Open Past imports to see it.', `again ${again.status} ${JSON.stringify(again.body)}`);
+
+  const up2 = await upload(t, T4.fileBuf, 'verify-imp2.xlsx');
+  T4.importId2 = up2.body.data.import_id;
+  assert(JSON.stringify(up2.body.data.mapping) === JSON.stringify(up.body.data.mapping), 'saved mapping not used');
+  const chk2 = await h.api('POST', `${importsUrl}/${T4.importId2}/check`, t, { mapping: up2.body.data.mapping, date_order: 'dmy' });
+  const c2 = chk2.body.data.counts;
+  assert(c2.duplicate === 6 && c2.bad === 1 && c2.ready === 0 && c2.clash === 0, `re-upload counts ${JSON.stringify(c2)}`);
+});
+
+check('import: within-file effects match what commit does (second row reuses a created customer)', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const buf = await buildXlsx([
+    ['Imp Zed', '9899910010', 'Imp R1', 'x', '01/02/2022', 'a'],
+    ['Imp Zed', '9899910010', 'Imp R2', 'x', '02/02/2022', 'b'],
+    ['Imp Different', '9899910010', 'Imp R3', 'x', '03/02/2022', 'c'],
+  ]);
+  const up = await upload(t, buf, 'verify-imp3.xlsx');
+  const id = up.body.data.import_id;
+  const chk = await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  const c = chk.body.data.counts;
+  assert(c.ready === 1 && c.existing === 1 && c.clash === 1, `counts ${JSON.stringify(c)}`);
+  const com = await h.api('POST', `${importsUrl}/${id}/commit`, t, {});
+  assert(com.status === 200 && com.body.data.counts.ready === 1 && com.body.data.counts.existing === 1 && com.body.data.counts.clash === 1, `commit ${JSON.stringify(com.body)}`);
+  const users = await db.prepare("SELECT id FROM users WHERE role='customer' AND phone = '9899910010'").all();
+  assert(users.length === 1, `customers for number: ${users.length}`);
+  T4.importId3 = id;
+});
+
+check('import: undo is owner only, keeps a customer with an order, removes the rest', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const a = await t4Cust(db, '9899910001');
+  T4.aId = a.id;
+  const sale = await h.api('POST', '/sales', t, {
+    location_id: h.TEST_LOCATION_ID, order_type: 'pickup', customer_id: a.id, skip_assignment: true,
+    items: [{ product_name: 'Import test roses', quantity: 1, unit_price: 100, tax_rate: 0 }],
+  });
+  assert(sale.status === 201, `sale ${sale.status} ${JSON.stringify(sale.body)}`);
+  T4.saleId = sale.body.data.id;
+
+  const m = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Imp Manager', '9899910099', 'x', 'manager')").run();
+  T4.managerId = m.lastInsertRowid;
+  const mt = jwt.sign({ id: T4.managerId }, process.env.JWT_SECRET);
+  const list = await h.api('GET', importsUrl, mt);
+  assert(list.status === 200 && list.body.data.find((x) => x.id === T4.importId && x.can_undo === true), `list ${JSON.stringify(list.body).slice(0, 200)}`);
+  const denied = await h.api('POST', `${importsUrl}/${T4.importId}/undo`, mt, {});
+  assert(denied.status === 403, `manager undo ${denied.status}`);
+
+  const undo = await h.api('POST', `${importsUrl}/${T4.importId}/undo`, t, {});
+  assert(undo.status === 200, `undo ${undo.status} ${JSON.stringify(undo.body)}`);
+  const d = undo.body.data;
+  assert(d.slips_removed === 5, `slips_removed ${d.slips_removed}`);
+  assert(d.customers_removed === 2, `customers_removed ${d.customers_removed}`);
+  assert(d.customers_kept.length === 1 && d.customers_kept[0].id === a.id && d.customers_kept[0].reason === 'has an order', `kept ${JSON.stringify(d.customers_kept)}`);
+  assert(!(await t4Cust(db, '9899910004')) && !(await t4Cust(db, '9899910005')), 'created customers should be gone');
+  assert(await t4Cust(db, '9899910002'), 'pre-existing customer must stay');
+  const left = (await db.prepare('SELECT COUNT(*) AS n FROM customer_slips WHERE import_batch_id = ?').get(T4.importId)).n;
+  assert(Number(left) === 0, 'slips left');
+  const again = await h.api('POST', `${importsUrl}/${T4.importId}/undo`, t, {});
+  assert(again.status === 409, `second undo ${again.status}`);
+  const old = await h.api('POST', `${importsUrl}/${T4.importId3}/undo`, t, {});
+  assert(old.status === 200, `undo batch 3 ${old.status}`);
+  await db.prepare("UPDATE customer_slip_imports SET status='done', undone_at=NULL, committed_at = CURRENT_TIMESTAMP - INTERVAL '31 days' WHERE id = ?").run(T4.importId3);
+  const late = await h.api('POST', `${importsUrl}/${T4.importId3}/undo`, t, {});
+  assert(late.status === 409, `31 day undo ${late.status}`);
+});
+
+check('import: undo restores a rename and shared flag made while resolving the batch', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Old Imp Name', '9899910020', 'x', 'customer')").run();
+  const buf = await buildXlsx([['New Imp Name', '9899910020', 'Imp R9', 'x', '01/02/2022', 'a']]);
+  const up = await upload(t, buf, 'verify-imp4.xlsx');
+  const id = up.body.data.import_id;
+  await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  assert((await h.api('POST', `${importsUrl}/${id}/commit`, t, {})).status === 200, 'commit');
+  const slip = await db.prepare('SELECT id FROM customer_slips WHERE import_batch_id = ?').get(id);
+  const linker = require('../utils/slip-linker');
+  await linker.resolveClash(db, slip.id, 'sender', 'rename', 1);
+  assert((await t4Cust(db, '9899910020')).name === 'New Imp Name', 'rename');
+  const undo = await h.api('POST', `${importsUrl}/${id}/undo`, t, {});
+  assert(undo.status === 200 && undo.body.data.names_restored === 1, `undo ${JSON.stringify(undo.body)}`);
+  assert((await t4Cust(db, '9899910020')).name === 'Old Imp Name', 'name not restored');
+});
+
+check('import: wrong file type, big files and 10,001 rows are refused in plain words', async () => {
+  const t = await t3Owner();
+  let r = await upload(t, Buffer.from('hello'), 'notes.txt');
+  assert(r.status === 400 && r.body.message === 'Please choose an Excel file (.xlsx) or a CSV file.', JSON.stringify(r.body));
+  const lines = ['Name,Mob'];
+  for (let i = 0; i < 10001; i++) lines.push(`P${i},98999${String(i).padStart(5, '0')}`);
+  r = await upload(t, Buffer.from(lines.join('\n')), 'big.csv', 'text/csv');
+  assert(r.status === 400 && r.body.message === 'This file has more than 10,000 rows. Split the file into smaller parts and import them one at a time.', `${r.status} ${JSON.stringify(r.body)}`);
+  r = await upload(t, Buffer.from('Name,Mob\nCsv Person,9899910030\n'), 'ok.csv', 'text/csv');
+  assert(r.status === 201 && r.body.data.sample_rows.length === 1, `csv ${JSON.stringify(r.body)}`);
+  const tooBig = await upload(t, Buffer.alloc(5 * 1024 * 1024 + 10, 65), 'huge.csv', 'text/csv');
+  assert(tooBig.status === 400 && /bigger than 5 MB/.test(tooBig.body.message), `huge ${tooBig.status}`);
+});
+
+async function t4Cleanup() {
+  const db = await getDb();
+  if (T4.saleId) {
+    await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(T4.saleId);
+    await db.prepare('DELETE FROM sales WHERE id = ?').run(T4.saleId);
+  }
+  await db.prepare("DELETE FROM customer_slips WHERE import_batch_id IN (SELECT id FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv'))").run();
+  await db.prepare("DELETE FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv')").run();
+  await db.prepare("DELETE FROM customer_slip_mappings WHERE header_key IN ('cust name|mob|to|deliver at|dt|remarks', 'name|mob')").run();
+  if (T4.managerId) await db.prepare('DELETE FROM users WHERE id = ?').run(T4.managerId);
+}
+async function allCleanup() { await t4Cleanup(); await t3Cleanup(); }
+
+h.run({ cleanup: allCleanup });
