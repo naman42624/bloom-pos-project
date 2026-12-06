@@ -518,6 +518,31 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
    }
    ```
 
+2d. **Old-slip Excel import needs a bigger body limit and a longer read timeout (added 2026-12-06).** The owner can upload an Excel or CSV of old delivery slips (up to 5 MB, 10,000 rows) to `/api/customer-history/imports`. Nginx's default body limit is 1 MB, so set it in the `/api/` block of the web server block (the §9 block already has `client_max_body_size 20M;`). Checking or saving a 10,000-row file measured 48 to 132 seconds on a dev machine, and Nginx waits only 60 seconds by default, so a big file would show a "gateway timeout" even though the server finishes. Give the imports path its own block:
+   ```nginx
+   location /api/customer-history/imports/ {
+       client_max_body_size 6m;
+       proxy_read_timeout 180s;
+       proxy_send_timeout 180s;
+       proxy_pass http://127.0.0.1:3001;
+       proxy_http_version 1.1;
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header X-Forwarded-Proto $scheme;
+   }
+   location = /api/customer-history/imports {
+       client_max_body_size 6m;   # the file upload itself (POST) goes here
+       proxy_read_timeout 180s;
+       proxy_pass http://127.0.0.1:3001;
+       proxy_http_version 1.1;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header X-Forwarded-Proto $scheme;
+   }
+   ```
+   Small files work without this block. Deploy the server before the app.
+
 3. **Re-verify after wiring this up**, the same way the original tracking-page plan's own testing section (`docs/superpowers/specs/2026-09-11-customer-tracking-page-design.md` §7) verified it locally: open a real `tracking_url` in a private/incognito browser tab against the *production* domain, confirm it renders `TrackingScreen.js` and never touches the login screen, confirm an invalid token shows the friendly not-found state, confirm the Share Tracking Link button's WhatsApp message opens a link that actually resolves to the tracking page rather than a 404.
 
 **Until this is done, treat the tracking-link feature as backend-complete but not customer-reachable in production** — the Share Tracking Link buttons on Orders Inbox/Deliveries and the `tracking_link` WhatsApp message will all produce links that currently 404 for a real customer.
