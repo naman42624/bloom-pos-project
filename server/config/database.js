@@ -1703,6 +1703,104 @@ function ensureCompatibilityColumns() {
   ensureColumn('notifications', 'alert_key', 'TEXT');
   ensureColumn('deliveries', 'late_alerted_at', 'TIMESTAMP');
 
+  // Customer history and reminders (2026-12-06), all additive. Old delivery
+  // slips, spreadsheet imports, reminder actions and occasion tags on sales.
+  // customer_slip_imports comes first because customer_slips points at it.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS customer_slip_imports (
+      id SERIAL PRIMARY KEY,
+      file_name TEXT,
+      status VARCHAR(20) DEFAULT 'draft',
+      rows_json JSONB,
+      mapping_json JSONB,
+      date_order VARCHAR(3),
+      counts_json JSONB,
+      created_customer_ids JSONB DEFAULT '[]',
+      renamed_json JSONB DEFAULT '[]',
+      shared_set_ids JSONB DEFAULT '[]',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      committed_at TIMESTAMP,
+      undone_at TIMESTAMP
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS customer_slips (
+      id SERIAL PRIMARY KEY,
+      sender_customer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      receiver_customer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      sender_name TEXT,
+      sender_phone_raw TEXT,
+      receiver_name TEXT,
+      receiver_phone_raw TEXT,
+      relation TEXT,
+      address TEXT,
+      occasion VARCHAR(40),
+      occasion_label TEXT,
+      occasion_guessed INTEGER DEFAULT 0,
+      occasion_yearly INTEGER DEFAULT 0,
+      slip_date DATE,
+      year_unknown INTEGER DEFAULT 0,
+      card_message TEXT,
+      items_text TEXT,
+      amount NUMERIC(12,2),
+      note TEXT,
+      dup_key TEXT,
+      sender_clash INTEGER DEFAULT 0,
+      receiver_clash INTEGER DEFAULT 0,
+      review_status VARCHAR(20) DEFAULT 'ok',
+      import_batch_id INTEGER REFERENCES customer_slip_imports(id) ON DELETE SET NULL,
+      created_address_id INTEGER,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_sender ON customer_slips (sender_customer_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_receiver ON customer_slips (receiver_customer_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_date ON customer_slips (slip_date)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_batch ON customer_slips (import_batch_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_dup_key ON customer_slips (dup_key)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_slips_review ON customer_slips (review_status)');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS customer_slip_mappings (
+      header_key TEXT PRIMARY KEY,
+      mapping_json JSONB NOT NULL,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS customer_reminder_actions (
+      id SERIAL PRIMARY KEY,
+      reminder_key TEXT NOT NULL,
+      year INTEGER NOT NULL,
+      action VARCHAR(20) NOT NULL,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_customer_reminder_actions_key_year ON customer_reminder_actions (reminder_key, year)');
+  ensureColumn('users', 'is_shared_phone', 'INTEGER DEFAULT 0');
+  ensureColumn('sales', 'occasion', 'VARCHAR(40)');
+  ensureColumn('sales', 'occasion_label', 'TEXT');
+  ensureColumn('sales', 'occasion_yearly', 'INTEGER DEFAULT 0');
+  // Phone match key: last 10 digits when the number carries a 91 or 0 prefix.
+  // Same expression as the phone-key helper (Task 2 adds it and a parity test).
+  runPsql(`CREATE INDEX IF NOT EXISTS idx_users_phone_key ON users ((CASE WHEN length(regexp_replace(phone, '\\D', '', 'g')) > 10 AND (regexp_replace(phone, '\\D', '', 'g') LIKE '91%' OR regexp_replace(phone, '\\D', '', 'g') LIKE '0%') THEN right(regexp_replace(phone, '\\D', '', 'g'), 10) ELSE regexp_replace(phone, '\\D', '', 'g') END)) WHERE role = 'customer'`);
+  {
+    const { DEFAULT_TEMPLATES } = require('../utils/reminder-messages');
+    const reminderSettings = [
+      ['reminder_lead_days', '5', 'How many days before an occasion it shows on the Reminders list'],
+      ['gone_quiet_months', '6', 'Months without an order before a customer shows as gone quiet'],
+      ['reminder_template_sender', DEFAULT_TEMPLATES.sender, 'WhatsApp wording for reminding the person who ordered'],
+      ['reminder_template_receiver', DEFAULT_TEMPLATES.receiver, 'WhatsApp wording for wishing the person who received flowers'],
+      ['reminder_template_quiet', DEFAULT_TEMPLATES.quiet, 'WhatsApp wording for a customer who has gone quiet'],
+      ['festival_dates', '{}', 'Festival dates by year (JSON)'],
+    ];
+    for (const [k, v, d] of reminderSettings) {
+      runPsql(`INSERT INTO settings (key, value, description) VALUES (${quoteLiteral(k)}, ${quoteLiteral(v)}, ${quoteLiteral(d)}) ON CONFLICT (key) DO NOTHING`);
+    }
+  }
+
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
 }
