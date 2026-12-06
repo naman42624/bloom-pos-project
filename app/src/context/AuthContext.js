@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useReducer, u
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../services/api';
 import { leavePush } from '../services/pushDevice';
+import { readToken, saveToken, clearToken } from '../services/tokenStore';
 
 const AuthContext = createContext(null);
 
@@ -15,7 +16,6 @@ export function isSharedDeviceStaffRole(role) {
   return ['employee', 'counter_staff', 'florist_staff'].includes(role);
 }
 
-const STORAGE_KEY_TOKEN = '@bloomcart_token';
 const STORAGE_KEY_USER = '@bloomcart_user';
 const STORAGE_KEY_LOCATION = '@bloomcart_active_location';
 const STORAGE_KEY_DEVICE_LOCATION = '@bloomcart_device_location';
@@ -25,6 +25,38 @@ const STORAGE_KEY_DEVICE_LOCATION = '@bloomcart_device_location';
 // logout or an ended access window clears the session.
 const STORAGE_KEY_PERSONAL_DEVICE = '@petal_personal_device';
 const STORAGE_KEY_PERSONAL_DEVICE_USER = '@petal_personal_device_user';
+
+// The token lives in the token store (secure storage on phones). A failed save
+// must not stop a sign-in: the session carries on in memory and the person
+// simply signs in again after a restart.
+async function saveTokenSafe(token) {
+  try {
+    await saveToken(token);
+  } catch (e) {
+    console.warn('Could not keep the sign-in on this device:', e);
+    await clearStoredTokenQuietly();
+  }
+}
+
+// After a failed save, the store may still hold the previous person's token.
+// Clear it so a restart leaves this device signed out, not signed in as them.
+async function clearStoredTokenQuietly() {
+  try {
+    await clearToken();
+  } catch (e) {
+    console.warn('Could not clear the saved sign-in:', e);
+  }
+}
+
+// Forget the saved session: the token through the store, the rest from AsyncStorage.
+async function clearSessionKeys() {
+  try {
+    await clearToken();
+  } catch (e) {
+    console.warn('Could not clear the saved sign-in:', e);
+  }
+  await AsyncStorage.multiRemove([STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);
+}
 
 // Helpers may only call the routes in server/utils/helper-routes.js, and
 // GET /settings is not one of them, so their sessions skip that fetch.
@@ -201,7 +233,7 @@ export function AuthProvider({ children }) {
       const checkSetupStatus = () => checkSetupStatusWith(restoreDispatch);
       const personalDevice = await readPersonalDevice();
       try {
-        const token = await AsyncStorage.getItem(STORAGE_KEY_TOKEN);
+        const token = await readToken();
         const userJson = await AsyncStorage.getItem(STORAGE_KEY_USER);
         const locationJson = await AsyncStorage.getItem(STORAGE_KEY_LOCATION);
 
@@ -227,7 +259,7 @@ export function AuthProvider({ children }) {
             dispatch({ type: 'SET_SETTINGS', settings: settingsRes.data?.settings || {} });
           } catch (err) {
             try {
-              await AsyncStorage.multiRemove([STORAGE_KEY_TOKEN, STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);
+              await clearSessionKeys();
             } catch { /* storage unavailable — the session is dropped in memory anyway */ }
             if (joinedRef.current) return;
             api.clearToken();
@@ -282,7 +314,7 @@ export function AuthProvider({ children }) {
     await clearPersonalDeviceKeys();
 
     api.setToken(token);
-    await AsyncStorage.setItem(STORAGE_KEY_TOKEN, token);
+    await saveTokenSafe(token);
     await AsyncStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
 
     // Auto-select first location if available
@@ -312,7 +344,7 @@ export function AuthProvider({ children }) {
     const { user, token, locations } = response.data;
 
     api.setToken(token);
-    await AsyncStorage.setItem(STORAGE_KEY_TOKEN, token);
+    await saveTokenSafe(token);
     await AsyncStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
 
     const activeLocation = locations && locations.length > 0 ? locations[0] : null;
@@ -349,7 +381,7 @@ export function AuthProvider({ children }) {
       // helper's PIN pad (their PIN works) rather than someone else's session.
       await AsyncStorage.setItem(STORAGE_KEY_PERSONAL_DEVICE_USER, JSON.stringify(personalDevice));
       await AsyncStorage.setItem(STORAGE_KEY_PERSONAL_DEVICE, String(user.id));
-      await AsyncStorage.setItem(STORAGE_KEY_TOKEN, token);
+      await saveToken(token);
       await AsyncStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
       if (activeLocation) {
         await AsyncStorage.setItem(STORAGE_KEY_LOCATION, JSON.stringify(activeLocation));
@@ -359,6 +391,7 @@ export function AuthProvider({ children }) {
       // Storage blocked (private mode): this visit still works, but a reload
       // will need the join link again.
       console.log('Could not save the helper session on this device:', e);
+      await clearStoredTokenQuietly();
     }
     dispatch({ type: 'LOGIN', user, token, locations, activeLocation, personalDevice });
   };
@@ -369,7 +402,7 @@ export function AuthProvider({ children }) {
     api.clearToken();
     await clearPersonalDeviceKeys();
     try {
-      await AsyncStorage.multiRemove([STORAGE_KEY_TOKEN, STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);
+      await clearSessionKeys();
     } catch { /* storage unavailable — the in-memory session is cleared below */ }
     dispatch({ type: 'PERSONAL_RELEASE', lockMessage: message });
   };
@@ -380,7 +413,7 @@ export function AuthProvider({ children }) {
   const lockWithMessage = useCallback(async (message) => {
     api.clearToken();
     try {
-      await AsyncStorage.multiRemove([STORAGE_KEY_TOKEN, STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);
+      await clearSessionKeys();
     } catch { /* storage unavailable — the in-memory session is cleared below */ }
     const personalDevice = state.personalDevice || await readPersonalDevice();
     if (personalDevice) {
@@ -398,7 +431,7 @@ export function AuthProvider({ children }) {
     const { user, token } = response.data;
 
     api.setToken(token);
-    await AsyncStorage.setItem(STORAGE_KEY_TOKEN, token);
+    await saveTokenSafe(token);
     await AsyncStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
 
     dispatch({ type: 'LOGIN', user, token, locations: [], activeLocation: null });
@@ -410,7 +443,7 @@ export function AuthProvider({ children }) {
     const { user, token } = response.data;
 
     api.setToken(token);
-    await AsyncStorage.setItem(STORAGE_KEY_TOKEN, token);
+    await saveTokenSafe(token);
     await AsyncStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
 
     dispatch({ type: 'LOGIN', user, token, locations: [], activeLocation: null });
@@ -424,7 +457,7 @@ export function AuthProvider({ children }) {
     if (api.token !== leaving) return; // someone else signed in meanwhile
     api.clearToken();
     try {
-      await AsyncStorage.multiRemove([STORAGE_KEY_TOKEN, STORAGE_KEY_USER, STORAGE_KEY_LOCATION]);
+      await clearSessionKeys();
     } catch { /* storage unavailable — the in-memory session is cleared below */ }
     // A helper's own phone stays theirs: back to their PIN pad, not the login page.
     if (state.personalDevice) {

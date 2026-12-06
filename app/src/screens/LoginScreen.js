@@ -7,6 +7,7 @@ import Button from '../components/Button';
 import DismissKeyboard from '../components/DismissKeyboard';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { appAlert } from '../utils/alert';
+import { canSelfSignUp } from '../utils/signUpRule';
 
 export default function LoginScreen({ navigation }) {
   const { login } = useAuth();
@@ -101,12 +102,14 @@ export default function LoginScreen({ navigation }) {
           />
         </View>
 
-        <View style={styles.footer}>
-          <Text style={styles.footerText}>New customer?</Text>
-          <TouchableOpacity onPress={() => navigation.navigate('Register')}>
-            <Text style={styles.footerLink}> Sign Up</Text>
-          </TouchableOpacity>
-        </View>
+        {canSelfSignUp(Platform.OS) && (
+          <View style={styles.footer}>
+            <Text style={styles.footerText}>New customer?</Text>
+            <TouchableOpacity onPress={() => navigation.navigate('Register')}>
+              <Text style={styles.footerLink}> Sign Up</Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </ScrollView>
     </KeyboardAvoidingView>
     </DismissKeyboard>
