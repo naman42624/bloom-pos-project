@@ -91,3 +91,4 @@ Phone checks (Android, release build):
 - Phone makers' battery savers (e.g. Xiaomi, Oppo, Vivo) do not kill sharing; if they do, add a plain "allow in battery settings" line.
 
 Open question for the owner (not built): someone who clocks out and then opens the app inside the shop is clocked in again (the web does the same today). Blocking it would also stop auto clock-in for split shifts.
+- The customer Shop tab's Place Order button calls the broken `POST /api/sales/customer-order` endpoint (500 on every call). Decide before release whether to hide it in the phone app.
