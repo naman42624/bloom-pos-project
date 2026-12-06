@@ -24,10 +24,13 @@ import { bumpActivity } from '../hooks/useIdleLock';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import SoldByPicker from '../components/SoldByPicker';
+import OccasionPicker from '../components/OccasionPicker';
+import { occasionPayload, occasionProblem } from '../utils/occasions';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import SizeOrPriceSheet from '../components/scan/SizeOrPriceSheet';
 import { unlockAudio } from '../components/scan/scanFeedback';
+import SavedAsNote from '../components/SavedAsNote';
 import {
   blankLine, bomToLineMaterials, productLineFields, buildScannedLine, mergeScannedLine, isBlankLine, formatRupees,
   sheetModeFor,
@@ -90,6 +93,8 @@ function historyLine(kind, who, h) {
   if (n !== null && Number.isFinite(n)) parts.push(n === 0 ? 'no orders yet' : `${n} order${n === 1 ? '' : 's'}`);
   return parts.join(' • ');
 }
+
+const NO_OCCASION = { occasion: null, occasion_label: '', occasion_yearly: false };
 
 export default function QuickCheckoutScreen({ navigation, route }) {
   const { user, settings, activeLocation } = useAuth();
@@ -262,6 +267,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
   // Customer Lookup
   const [customerId, setCustomerId] = useState(null);
+  // The name saved for the matched customer, so a different typed name can say "Saved as ..."
+  const [matchedCustomerName, setMatchedCustomerName] = useState('');
   const [customerHistory, setCustomerHistory] = useState(null);
   const [customerSuggestions, setCustomerSuggestions] = useState([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -299,6 +306,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   const [submitting, setSubmitting] = useState(false);
   const guardSubmit = useSubmitGuard();
   const [soldBy, setSoldBy] = useState(null);
+  const [occasion, setOccasion] = useState(NO_OCCASION);
   const [duesCollect, setDuesCollect] = useState(EMPTY_DUES);
   // A different customer means a different dues balance, so added dues are
   // dropped. Dues carry the customer they were added for, so resuming a draft
@@ -429,6 +437,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
           if (res.data) {
             setCustomerHistory(res.data);
             setCustomerId(res.data.is_registered ? res.data.id : null);
+            setMatchedCustomerName(res.data.is_registered ? (res.data.name || '') : '');
             if (res.data.name && !customerName) {
               setCustomerName(res.data.name);
             }
@@ -444,6 +453,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       } else {
         setCustomerHistory(null);
         setCustomerId(null);
+        setMatchedCustomerName('');
       }
     }
   }, [senderSameAsReceiver, useCustomerAsSender, receiverName, customerName]);
@@ -451,7 +461,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   const selectCustomer = useCallback((c) => {
     setCustomerPhone(c.phone || '');
     setCustomerName(c.name || '');
-    if (c.id) setCustomerId(c.id);
+    if (c.id) { setCustomerId(c.id); setMatchedCustomerName(c.name || ''); }
     if (senderSameAsReceiver && useCustomerAsSender) {
       setReceiverPhone(c.phone || '');
       setReceiverName(c.name || '');
@@ -961,6 +971,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     duesCollect,
     channelDetail,
     sourceOrderRequestId,
+    occasion,
   }), [
     routeId,
     uploadedVoiceNotes,
@@ -999,6 +1010,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     duesCollect,
     channelDetail,
     sourceOrderRequestId,
+    occasion,
   ]);
 
   const applyDraftPayload = useCallback((payload, draftId = null) => {
@@ -1014,6 +1026,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setChannel(draftChannel);
     setChannelDetail(p.channelDetail || '');
     setSourceOrderRequestId(p.sourceOrderRequestId || null);
+    setOccasion(p.occasion && p.occasion.occasion ? { ...NO_OCCASION, ...p.occasion } : NO_OCCASION);
     // A phone / online order comes back in Phone & online
     if (draftChannel !== 'walk_in' || p.paymentMode === 'later') setCheckoutMode('online');
     setPreOrderType(p.preOrderType || 'pickup');
@@ -1033,6 +1046,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setDiscountValue(p.discountValue || '');
     setDiscountType(p.discountType || 'fixed');
     setCustomerId(p.customerId || null);
+    setMatchedCustomerName('');
     setPaymentMethod(p.paymentMethod || 'cash');
     setPaymentReference(p.paymentReference || '');
     setPayments(Array.isArray(p.payments) && p.payments.length > 0 ? p.payments : [{ method: 'cash', amount: '', reference: '' }]);
@@ -1153,6 +1167,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setDiscountValue('');
     setDiscountType('fixed');
     setCustomerId(null);
+    setMatchedCustomerName('');
     setCustomerHistory(null);
     setCustomerSuggestions([]);
     setReceiverHistory(null);
@@ -1170,6 +1185,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setUploadedVoiceNotes([]);
     setChannelDetail('');
     setSourceOrderRequestId(null);
+    setOccasion(NO_OCCASION);
     channelFromRequestRef.current = false;
     // A new order in Phone & online starts on that mode's defaults again
     applyModeDefaults(checkoutModeRef.current);
@@ -1464,6 +1480,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     if (paymentMode === 'credit' && !effectiveSenderPhone) {
       validationErrors.push('Credit payments require sender phone details.');
     }
+    const occasionIssue = occasionProblem(occasion);
+    if (occasionIssue) validationErrors.push(occasionIssue);
 
     const partialAdvance = parseFloat(advanceAmount) || 0;
     if (paymentMode === 'partial' && partialAdvance <= 0) {
@@ -1653,6 +1671,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         assigned_to: !skipAssignment ? assignedTo : null,
         route_id: needsDelivery ? (routeId || null) : null,
         ...(soldBy != null ? { sold_by: soldBy } : {}),
+        ...occasionPayload(occasion),
       };
 
       if (orderType === 'pre_order') {
@@ -1675,6 +1694,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       if (res.success) {
         setDiscountOk(null);
         setSoldBy(null);
+        setOccasion(NO_OCCASION);
         // Next phone or online order starts on the same channel (and app name)
         if (checkoutModeRef.current === 'online' && ONLINE_CHANNELS.some((c) => c.key === channel) && !channelFromRequestRef.current) {
           lastOnlineRef.current = { channel, app: channel === 'other_app' ? channelDetail.trim() : lastOnlineRef.current.app };
@@ -2126,6 +2146,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
                 placeholder="Name"
                 placeholderTextColor={Colors.textLight}
               />
+              {customerId ? <SavedAsNote savedName={matchedCustomerName} typedName={customerName} /> : null}
               {showSuggestions && customerSearchTarget === 'name' && customerSuggestions.length > 0 && (
                 <ScrollView style={[styles.suggestionsBox, { maxHeight: 180 }]} nestedScrollEnabled keyboardShouldPersistTaps="handled">
                   {customerSuggestions.map((c, idx) => (
@@ -2329,6 +2350,9 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             placeholderTextColor={Colors.textLight}
             multiline
           />
+
+          <Text style={styles.label}>Occasion (optional)</Text>
+          <OccasionPicker value={occasion} onChange={setOccasion} />
 
           {showBuyerGstin ? (
             <>

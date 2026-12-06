@@ -14,6 +14,7 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
 const { assertValidSeller } = require('../utils/seller');
+const { occasionByKey, isYearly } = require('../utils/occasions');
 const { helperSaleGate, answerClientRefConflict, approveHelperDiscount } = require('../utils/helper-sale');
 const { verifyApprovalPin } = require('../utils/approval-pin');
 const { writeOffError, recordWriteOff, WRITE_OFF_METHOD } = require('../utils/write-off');
@@ -2160,6 +2161,16 @@ router.post(
         }
         soldBy = Number(req.body.sold_by);
       }
+      // Occasion (optional): only a known key is kept, anything else is left NULL and the order saves normally.
+      // Stored by a separate UPDATE after the INSERT.
+      let occasionToStore = null, occasionLabelToStore = null, occasionYearlyToStore = 0;
+      if (occasionByKey(req.body.occasion)) {
+        occasionToStore = req.body.occasion;
+        if (occasionToStore === 'other') occasionLabelToStore = String(req.body.occasion_label || '').trim().slice(0, 60) || null;
+        occasionYearlyToStore = isYearly(occasionToStore, req.body.occasion_yearly) ? 1 : 0;
+        // Other with Every year needs a label; never block the order, just do not repeat it yearly.
+        if (occasionToStore === 'other' && !occasionLabelToStore) occasionYearlyToStore = 0;
+      }
       // Buyer GSTIN (optional, for a business customer who wants a GST bill)
       const buyerGstin = req.body.buyer_gstin ? String(req.body.buyer_gstin).trim().toUpperCase() : null;
       if (buyerGstin && !GSTIN_RE.test(buyerGstin)) {
@@ -2576,6 +2587,10 @@ router.post(
           billedAt, billedBy, billDate
         );
         const saleId = saleResult.lastInsertRowid;
+        if (occasionToStore) {
+          await db.prepare('UPDATE sales SET occasion = ?, occasion_label = ?, occasion_yearly = ? WHERE id = ?')
+            .run(occasionToStore, occasionLabelToStore, occasionYearlyToStore, saleId);
+        }
 
         // Insert items — omit line_total (GENERATED ALWAYS on production; DEFAULT 0 on legacy)
         const insertItem = db.prepare(

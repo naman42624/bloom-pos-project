@@ -12,11 +12,14 @@ import { showConfirm, showAlert, appAlert } from '../utils/alert';
 import DateTimePickerModal from '../components/DateTimePickerModal';
 import { writeOffLabel, writeOffProblem } from '../utils/writeOff';
 import useSubmitGuard from '../hooks/useSubmitGuard';
+import CustomerHistorySections, { HistoryStatsLines } from '../components/customers/CustomerHistorySections';
 
 export default function CustomerDetailScreen({ route, navigation }) {
   const { user, activeLocation, locations: assignedLocations } = useAuth();
   const { customerId } = route.params;
   const [customer, setCustomer] = useState(null);
+  // Old slips, also-called names and who they send to. If this fails the rest of the profile still works.
+  const [history, setHistory] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const canManage = user?.role === 'owner' || user?.role === 'manager';
@@ -128,8 +131,12 @@ export default function CustomerDetailScreen({ route, navigation }) {
 
   const fetchData = useCallback(async () => {
     try {
-      const res = await api.getCustomer(customerId);
+      const [res, hist] = await Promise.all([
+        api.getCustomer(customerId),
+        api.getCustomerHistory(customerId).catch(() => null),
+      ]);
       setCustomer(res.data);
+      setHistory(hist && hist.data ? hist.data : null);
     } catch (err) {
       appAlert('Error', err.message || 'Failed to load customer');
     } finally {
@@ -352,10 +359,13 @@ export default function CustomerDetailScreen({ route, navigation }) {
             <Text style={styles.statLabel}>Due Balance</Text>
           </View>
           <View style={styles.statCard}>
-            <Text style={styles.statValue}>{(customer.orders || []).length}</Text>
+            <Text style={styles.statValue}>{history && history.stats ? history.stats.orders : (customer.orders || []).length}</Text>
             <Text style={styles.statLabel}>Orders</Text>
           </View>
         </View>
+
+        <HistoryStatsLines history={history} />
+        <CustomerHistorySections part="top" customer={customer} history={history} canManage={canManage} navigation={navigation} onChanged={fetchData} />
 
         {/* Credit Balance Section */}
         {(customer.credit_balance > 0 || canAddDue) && (
@@ -541,34 +551,8 @@ export default function CustomerDetailScreen({ route, navigation }) {
           ))
         )}
 
-        {/* Order History */}
-        <Text style={styles.sectionTitle}>Recent Orders</Text>
-        {(customer.orders || []).length === 0 ? (
-          <View style={styles.emptySection}><Text style={styles.emptyText}>No orders yet</Text></View>
-        ) : (
-          customer.orders.map((order) => (
-            <TouchableOpacity
-              key={order.id}
-              style={styles.orderCard}
-              onPress={() => navigation.navigate('SaleDetail', { saleId: order.id })}
-            >
-              <View style={{ flex: 1 }}>
-                <Text style={styles.orderNumber}>{order.sale_number}</Text>
-                <Text style={styles.orderMeta}>{formatDate(order.created_at)} • {order.order_type?.replace(/_/g, ' ')}</Text>
-                {order.order_type === 'delivery' && (order.sender_same_as_receiver !== 1 && order.sender_same_as_receiver !== true) && (order.receiver_name || order.receiver_phone) ? (
-                  <Text style={styles.orderMeta}>
-                    To: {order.receiver_name || 'Receiver'}{order.receiver_phone ? ` • ${order.receiver_phone}` : ''}
-                  </Text>
-                ) : null}
-                {order.order_type === 'delivery' && order.delivery_address ? (
-                  <Text style={styles.orderMeta} numberOfLines={1}>Address: {order.delivery_address}</Text>
-                ) : null}
-              </View>
-              <Text style={styles.orderTotal}>₹{Number(order.grand_total || 0).toFixed(0)}</Text>
-              <Ionicons name="chevron-forward" size={16} color={Colors.textLight} />
-            </TouchableOpacity>
-          ))
-        )}
+        {/* History: app orders and old slips together */}
+        <CustomerHistorySections part="timeline" customer={customer} history={history} canManage={canManage} navigation={navigation} onChanged={fetchData} />
 
         {/* Notes */}
         {customer.notes ? (

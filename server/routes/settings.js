@@ -195,6 +195,40 @@ router.put(
         settings.urgent_alert_sound = v;
       }
 
+      // Reminder settings (customer history): plain checks with plain messages.
+      for (const [k, max, msg] of [
+        ['reminder_lead_days', 30, 'Remind how many days before: type a whole number from 1 to 30.'],
+        ['gone_quiet_months', 36, 'Gone quiet after (months): type a whole number from 1 to 36.'],
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(settings, k)) {
+          const raw = String(settings[k] == null ? '' : settings[k]).trim();
+          if (!/^\d{1,2}$/.test(raw) || Number(raw) < 1 || Number(raw) > max) return res.status(400).json({ success: false, message: msg });
+          settings[k] = String(Number(raw));
+        }
+      }
+      for (const k of ['reminder_template_sender', 'reminder_template_receiver', 'reminder_template_quiet']) {
+        if (Object.prototype.hasOwnProperty.call(settings, k)) {
+          const v = String(settings[k] == null ? '' : settings[k]).trim();
+          if (!v || v.length > 500) return res.status(400).json({ success: false, message: 'Type the message, up to 500 letters.' });
+          settings[k] = v;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(settings, 'festival_dates')) {
+        const bad = { success: false, message: 'Pick a date for each festival.' };
+        let parsed = settings.festival_dates;
+        if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch { return res.status(400).json(bad); } }
+        const known = new Set(require('../utils/occasions').OCCASIONS.filter((o) => o.kind === 'festival').map((o) => o.key));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return res.status(400).json(bad);
+        for (const [yr, byKey] of Object.entries(parsed)) {
+          if (!/^\d{4}$/.test(yr) || !byKey || typeof byKey !== 'object' || Array.isArray(byKey)) return res.status(400).json(bad);
+          for (const [fk, dv] of Object.entries(byKey)) {
+            const okDate = typeof dv === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dv) && new Date(`${dv}T00:00:00Z`).toISOString().slice(0, 10) === dv;
+            if (!known.has(fk) || !okDate) return res.status(400).json(bad);
+          }
+        }
+        settings.festival_dates = JSON.stringify(parsed);
+      }
+
       const billErr = normalizeBillSettings(settings);
       if (billErr) return res.status(400).json({ success: false, message: billErr });
 

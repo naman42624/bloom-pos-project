@@ -119,6 +119,7 @@ async function run({ cleanup } = {}) {
   await refuseIfRegisterOpen();
   let pass = 0, fail = 0;
   for (const { name, fn } of checks) {
+    if (process.env.VERIFY_ONLY && !name.includes(process.env.VERIFY_ONLY)) continue;
     try {
       await fn();
       console.log(`PASS ${name}`);

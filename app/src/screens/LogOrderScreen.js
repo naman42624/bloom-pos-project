@@ -9,6 +9,8 @@ import VoiceNoteRecorder from '../components/VoiceNoteRecorder';
 import SoldByPicker from '../components/SoldByPicker';
 import RoutePicker from '../components/RoutePicker';
 import SavedAddressChips from '../components/SavedAddressChips';
+import OccasionPicker from '../components/OccasionPicker';
+import SavedAsNote from '../components/SavedAsNote';
 import DateTimePickerModal from '../components/DateTimePickerModal';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
@@ -18,6 +20,7 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 import OldDuesCard, { EMPTY_DUES, duesAmountError, takeNowSummary } from '../components/OldDuesCard';
 import CollectDuesSheet from '../components/CollectDuesSheet';
 import OpenRegisterSheet from '../components/OpenRegisterSheet';
+import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { appAlert } from '../utils/alert';
 
 const CHANNELS = [
@@ -51,6 +54,10 @@ export default function LogOrderScreen({ navigation, route }) {
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerId, setCustomerId] = useState(null);
+  // The name saved for the picked customer, so a different typed name can say "Saved as ..."
+  const [matchedCustomerName, setMatchedCustomerName] = useState('');
+  // Optional: what the order is for. No default, nothing remembered between orders.
+  const [occasion, setOccasion] = useState({ occasion: null, occasion_label: '', occasion_yearly: false });
   const [customerSuggestions, setCustomerSuggestions] = useState([]);
   const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
   const [customerDues, setCustomerDues] = useState(0);
@@ -150,6 +157,7 @@ export default function LogOrderScreen({ navigation, route }) {
     }
     if (req.customer_id) {
       setCustomerId(req.customer_id);
+      setMatchedCustomerName(req.customer_name || '');
       setCustomerName(req.customer_name || '');
       setCustomerPhone(req.customer_phone || '');
     }
@@ -229,6 +237,7 @@ export default function LogOrderScreen({ navigation, route }) {
     const text = rawText.replace(/[^0-9+\-\s()]/g, '');
     setCustomerPhone(text);
     setCustomerId(null);
+    setMatchedCustomerName('');
     setShowCustomerSuggestions(false);
     if (customerSearchTimer.current) clearTimeout(customerSearchTimer.current);
     if (text.length >= 3) {
@@ -276,6 +285,7 @@ export default function LogOrderScreen({ navigation, route }) {
   const selectCustomer = useCallback((c) => {
     setCustomerPhone(c.phone || '');
     setCustomerName(c.name || '');
+    setMatchedCustomerName(c.id ? (c.name || '') : '');
     setCustomerId(c.id || null); // customerSearch results carry a real id, unlike customerLookup
     setShowCustomerSuggestions(false);
     setCustomerSuggestions([]);
@@ -408,6 +418,12 @@ export default function LogOrderScreen({ navigation, route }) {
   const handleSave = async () => {
     if (!canSave) return;
 
+    const occasionIssue = occasionProblem(occasion);
+    if (occasionIssue) {
+      showAlert('One more thing', occasionIssue);
+      return;
+    }
+
     // A payment is being recorded — validate the amount, and if it's cash, the physical
     // register must be open before we let this write happen (only cash writes affect
     // expected_cash; card/UPI never need this check).
@@ -474,9 +490,11 @@ export default function LogOrderScreen({ navigation, route }) {
         ...(user?.role === 'owner' || user?.role === 'manager' ? { vendor_name: vendorName || null } : {}),
         ...(sourceOrderRequestId ? { source_order_request_id: sourceOrderRequestId } : {}),
         ...(soldBy != null ? { sold_by: soldBy } : {}),
+        ...occasionPayload(occasion),
       };
       const res = await api.createSale(payload);
       setSoldBy(null);
+      setOccasion({ occasion: null, occasion_label: '', occasion_yearly: false });
       saleId = res.data?.id;
       savedItems = res.data?.items || [];
     } catch (err) {
@@ -586,6 +604,7 @@ export default function LogOrderScreen({ navigation, route }) {
           </ScrollView>
         )}
         <TextInput style={styles.input} placeholder="Name" value={customerName} onChangeText={handleNameChange} />
+        {customerId ? <SavedAsNote savedName={matchedCustomerName} typedName={customerName} /> : null}
         {showCustomerSuggestions && customerSearchTarget === 'name' && customerSuggestions.length > 0 && (
           <ScrollView style={styles.suggestionsBox} nestedScrollEnabled keyboardShouldPersistTaps="handled">
             {customerSuggestions.map((c, idx) => (
@@ -761,6 +780,9 @@ export default function LogOrderScreen({ navigation, route }) {
             <RoutePicker value={routeId} onChange={setRouteId} locationId={activeLocation?.id} />
           </View>
         )}
+
+        <Text style={styles.sectionLabel}>Occasion (optional)</Text>
+        <OccasionPicker value={occasion} onChange={setOccasion} />
 
         <Text style={styles.sectionLabel}>When is this needed? (optional)</Text>
         <View style={styles.dateTimeRow}>

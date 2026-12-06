@@ -1,22 +1,65 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity,
-  TextInput, RefreshControl, ActivityIndicator,
+  TextInput, RefreshControl, ActivityIndicator, Modal,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import CollectDuesSheet from '../components/CollectDuesSheet';
+import HubTabs from '../components/customers/HubTabs';
+import RemindersTab from '../components/customers/RemindersTab';
+import AddSlipsTab from '../components/customers/AddSlipsTab';
+import NeedsReview from '../components/customers/NeedsReview';
+import InsightsTab from '../components/customers/InsightsTab';
+import SlipForm from '../components/customers/SlipForm';
+import { OCCASIONS } from '../utils/occasions';
+import { slipDayText } from '../utils/slipForm';
+import { makeLatest } from '../utils/reminderLoad';
+import { bumpActivity } from '../hooks/useIdleLock';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
 const CAN_COLLECT_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
 
 const LIMIT = 20;
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const LAST_ORDER_OPTIONS = [
+  { value: '', label: 'Any time' },
+  { value: 'active', label: 'Ordered recently' },
+  { value: 'quiet', label: 'Gone quiet' },
+  { value: 'app_never', label: 'Never ordered in the app' },
+];
+const HUB_SORTS = [
+  { label: 'Most orders', value: 'orders_desc' },
+  { label: 'Last order', value: 'last_order_desc' },
+  { label: 'Name (A-Z)', value: 'name_asc' },
+];
+
+function FilterChip({ label, on, open, onPress }) {
+  return (
+    <TouchableOpacity style={[styles.reviewChip, styles.filterChip, on && styles.reviewChipOn]} onPress={onPress} accessibilityRole="button"
+      accessibilityState={{ expanded: !!open, selected: !!on }} accessibilityLabel={`${label} filter`}>
+      <Text style={[styles.reviewChipText, on && { color: Colors.white }]} numberOfLines={1}>{label}</Text>
+      <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={16} color={on ? Colors.white : Colors.textSecondary} />
+    </TouchableOpacity>
+  );
+}
 
 export default function CustomersScreen({ navigation, route }) {
   const { user, activeLocation } = useAuth();
   const canCollect = CAN_COLLECT_ROLES.includes(user?.role);
+  // Only owner and manager get the four tabs; counter staff keep exactly the list below.
+  const isOwner = user?.role === 'owner';
+  const hasHub = isOwner || user?.role === 'manager';
+  const [tab, setTab] = useState(route?.params?.tab || 'customers');
+  useEffect(() => {
+    if (route?.params?.tab) setTab(route.params.tab);
+  }, [route?.params?.tab]);
+  // The dashboard's "Collect dues" row always lands on the list.
+  useEffect(() => {
+    if (route?.params?.dueToken) setTab('customers');
+  }, [route?.params?.dueToken]);
   // Opened from the dashboard's "Collect dues": only customers who owe, highest first.
   const dueOnly = !!route?.params?.dueOnly;
   const [customers, setCustomers] = useState([]);
@@ -25,6 +68,24 @@ export default function CustomersScreen({ navigation, route }) {
   const [hasDue, setHasDue] = useState(dueOnly);
   const [collectFor, setCollectFor] = useState(null);
   const [showFilters, setShowFilters] = useState(false);
+  // Needs review (owner and manager only): the chip number and the screen it opens.
+  const [reviewCount, setReviewCount] = useState(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  // Owner/manager filters: occasion, month, last order. 'open' is which option list is showing.
+  const [hubFilters, setHubFilters] = useState({ occasion: '', month: '', last_order: '' });
+  const hubFiltersRef = useRef({ occasion: '', month: '', last_order: '' });
+  const [openFilter, setOpenFilter] = useState(null);
+  const [unlinked, setUnlinked] = useState([]);
+  const [editSlip, setEditSlip] = useState(null);
+  const unlinkedLatest = useRef(makeLatest()).current;
+  const reqRef = useRef(0);
+  const [addVisited, setAddVisited] = useState(tab === 'add');
+  useEffect(() => { if (tab === 'add') setAddVisited(true); }, [tab]);
+  const loadReviewCount = useCallback(async () => {
+    if (!hasHub) return;
+    try { setReviewCount(Number(((await api.getSlipReviewCount()).data || {}).total) || 0); } catch (e) { /* the chip keeps its last number */ }
+  }, [hasHub]);
+  useFocusEffect(useCallback(() => { loadReviewCount(); }, [loadReviewCount]));
 
   // ─── UI state (only for rendering) ───────────────────────────────────────
   const [loading, setLoading] = useState(true);
@@ -66,13 +127,23 @@ export default function CustomersScreen({ navigation, route }) {
 
     // Atomic lock: set synchronously before any await
     isFetchingRef.current = true;
+    // Only the newest request may change the screen: a slow older answer must not overwrite a newer search or filter.
+    const myReq = ++reqRef.current;
 
     try {
       const params = { limit: LIMIT, offset: (page - 1) * LIMIT, sort: s };
       if (q) params.search = q;
       if (d) params.has_due = 'true';
+      if (hasHub) {
+        if (q) params.deep = '1';
+        const hf = hubFiltersRef.current;
+        if (hf.occasion) params.occasion = hf.occasion;
+        if (hf.month) params.month = hf.month;
+        if (hf.last_order) params.last_order = hf.last_order;
+      }
 
       const res = await api.getCustomers(params);
+      if (myReq !== reqRef.current) return;
       const list = res.data || [];
 
       const more = list.length >= LIMIT;
@@ -84,12 +155,14 @@ export default function CustomersScreen({ navigation, route }) {
     } catch (err) {
       console.error('[CustomersScreen] fetchCustomers error:', err);
     } finally {
-      isFetchingRef.current = false;
-      setLoading(false);
-      setRefreshing(false);
-      setLoadingMore(false);
+      if (myReq === reqRef.current) {
+        isFetchingRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+        setLoadingMore(false);
+      }
     }
-  }, []);
+  }, [hasHub]);
 
   // ─── Load next page ───────────────────────────────────────────────────────
   const loadMore = useCallback(() => {
@@ -124,6 +197,31 @@ export default function CustomersScreen({ navigation, route }) {
     fetchCustomers({ page: 1, reset: true, s: newSort });
   }, [fetchCustomers]);
 
+  // Old slips with no phone number that match the words typed. They have no profile, so tapping one edits the slip.
+  const loadUnlinked = useCallback(async (text) => {
+    const id = unlinkedLatest.next();
+    try {
+      const res = await api.getUnlinkedSlips(text);
+      if (unlinkedLatest.isCurrent(id)) setUnlinked(res.data || []);
+    } catch (e) { if (unlinkedLatest.isCurrent(id)) setUnlinked([]); }
+  }, [unlinkedLatest]);
+  useEffect(() => {
+    if (!hasHub) return undefined;
+    const text = search.trim();
+    if (text.length < 2) { unlinkedLatest.next(); setUnlinked([]); return undefined; }
+    const t = setTimeout(() => loadUnlinked(text), 300);
+    return () => clearTimeout(t);
+  }, [search, hasHub, loadUnlinked, unlinkedLatest]);
+
+  const handleHubFilter = useCallback((key, value) => {
+    const next = { ...hubFiltersRef.current, [key]: value };
+    hubFiltersRef.current = next;
+    setHubFilters(next);
+    setOpenFilter(null);
+    setLoading(true);
+    fetchCustomers({ page: 1, reset: true });
+  }, [fetchCustomers]);
+
   // ─── Filter ───────────────────────────────────────────────────────────────
   const handleFilterChange = useCallback((newHasDue) => {
     setHasDue(newHasDue);
@@ -146,6 +244,12 @@ export default function CustomersScreen({ navigation, route }) {
         <Text style={styles.name} numberOfLines={1}>{item.name}</Text>
         <Text style={styles.phone}>{item.phone}</Text>
         <View style={styles.statsRow}>
+          {item.last_order_date ? (
+            <View style={styles.badge}>
+              <Ionicons name="time-outline" size={11} color={Colors.primary} />
+              <Text style={styles.badgeText}>Last order {slipDayText(item.last_order_date)}</Text>
+            </View>
+          ) : null}
           {item.order_count > 0 ? (
             <View style={styles.badge}>
               <Ionicons name="cart" size={11} color={Colors.primary} />
@@ -210,7 +314,7 @@ export default function CustomersScreen({ navigation, route }) {
     return null;
   };
 
-  return (
+  const customersView = (
     <View style={styles.container}>
       {/* Search & Filter Header */}
       <View style={styles.headerContainer}>
@@ -221,7 +325,7 @@ export default function CustomersScreen({ navigation, route }) {
               style={styles.searchInput}
               value={search}
               onChangeText={handleSearch}
-              placeholder="Search by name or phone..."
+              placeholder={hasHub ? 'Search name, phone, address or card message…' : 'Search by name or phone...'}
               placeholderTextColor={Colors.textLight}
             />
             {search.length > 0 ? (
@@ -238,12 +342,45 @@ export default function CustomersScreen({ navigation, route }) {
           </TouchableOpacity>
         </View>
 
+        {hasHub ? (
+          <View style={styles.hubChips}>
+            <FilterChip label={hubFilters.occasion ? (OCCASIONS.find((o) => o.key === hubFilters.occasion) || {}).label : 'Occasion'} on={!!hubFilters.occasion}
+              open={openFilter === 'occasion'} onPress={() => setOpenFilter(openFilter === 'occasion' ? null : 'occasion')} />
+            <FilterChip label={hubFilters.month ? MONTH_NAMES[Number(hubFilters.month) - 1] : 'Month'} on={!!hubFilters.month}
+              open={openFilter === 'month'} onPress={() => setOpenFilter(openFilter === 'month' ? null : 'month')} />
+            <FilterChip label={hubFilters.last_order ? LAST_ORDER_OPTIONS.find((o) => o.value === hubFilters.last_order).label : 'Last order'} on={!!hubFilters.last_order}
+              open={openFilter === 'last_order'} onPress={() => setOpenFilter(openFilter === 'last_order' ? null : 'last_order')} />
+            <TouchableOpacity style={[styles.reviewChip, reviewCount > 0 && styles.reviewChipOn]} onPress={() => setReviewOpen(true)}
+              accessibilityRole="button" accessibilityLabel={`Needs review, ${reviewCount}`}>
+              <Ionicons name="alert-circle-outline" size={18} color={reviewCount > 0 ? Colors.white : Colors.textSecondary} />
+              <Text style={[styles.reviewChipText, reviewCount > 0 && { color: Colors.white }]}>Needs review ({reviewCount})</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+        {hasHub && openFilter ? (
+          <View style={styles.optionPanel}>
+            {(openFilter === 'occasion'
+              ? [{ value: '', label: 'Any occasion' }, ...OCCASIONS.map((o) => ({ value: o.key, label: o.label }))]
+              : openFilter === 'month'
+                ? [{ value: '', label: 'Any month' }, ...MONTH_NAMES.map((m, i) => ({ value: String(i + 1), label: m }))]
+                : LAST_ORDER_OPTIONS).map((opt) => {
+              const on = hubFilters[openFilter] === opt.value;
+              return (
+                <TouchableOpacity key={opt.value || 'any'} style={[styles.chip, styles.optChip, on && styles.chipActive]} onPress={() => handleHubFilter(openFilter, opt.value)}
+                  accessibilityRole="button" accessibilityState={{ selected: on }}>
+                  <Text style={[styles.chipText, on && styles.chipTextActive]}>{opt.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        ) : null}
+
         {showFilters ? (
           <View style={styles.filtersPanel}>
             <Text style={styles.filterSectionTitle}>Sort By</Text>
             <View style={styles.chipsRow}>
               {[
-                { label: 'Name (A-Z)', value: 'name_asc' },
+                ...(hasHub ? HUB_SORTS : [{ label: 'Name (A-Z)', value: 'name_asc' }]),
                 { label: 'Highest Spend', value: 'spent_desc' },
                 { label: 'Highest Due', value: 'due_desc' },
                 { label: 'Recent', value: 'recent_desc' },
@@ -292,6 +429,24 @@ export default function CustomersScreen({ navigation, route }) {
               colors={[Colors.primary]}
             />
           }
+          ListHeaderComponent={hasHub && unlinked.length > 0 ? (
+            <View style={styles.unlinkedBox}>
+              <Text style={styles.unlinkedTitle} accessibilityRole="header">Slips without a phone</Text>
+              <Text style={styles.unlinkedSub}>Old slips that match your search but are not on any customer yet. Tap one to edit it.</Text>
+              {unlinked.map((u) => (
+                <TouchableOpacity key={u.id} style={styles.unlinkedRow} onPress={() => setEditSlip(u)} accessibilityRole="button"
+                  accessibilityLabel={`Old slip from ${u.sender_name || 'someone'} to ${u.receiver_name || 'someone'}. Tap to edit.`}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.name}>{u.sender_name || 'No sender name'} → {u.receiver_name || 'No receiver name'}</Text>
+                    <Text style={styles.phone}>{slipDayText(String(u.slip_date || '').slice(0, 10), 'No date')}{u.occasion ? ` · ${u.occasion.replace(/_/g, ' ')}` : ''}</Text>
+                    {u.card_message ? <Text style={styles.phone} numberOfLines={2}>Card: {u.card_message}</Text> : null}
+                    {u.address ? <Text style={styles.phone} numberOfLines={2}>{u.address}</Text> : null}
+                  </View>
+                  <Ionicons name="create-outline" size={18} color={Colors.textLight} />
+                </TouchableOpacity>
+              ))}
+            </View>
+          ) : null}
           onEndReached={loadMore}
           onEndReachedThreshold={0.5}
           ListFooterComponent={<ListFooter />}
@@ -314,15 +469,60 @@ export default function CustomersScreen({ navigation, route }) {
         }}
       />
 
+      <Modal visible={!!editSlip} animationType="slide" onRequestClose={() => setEditSlip(null)}>
+        <View style={{ flex: 1, backgroundColor: Colors.background }} onTouchStart={bumpActivity}>
+          <TouchableOpacity style={styles.modalClose} onPress={() => setEditSlip(null)} accessibilityRole="button" accessibilityLabel="Close without saving">
+            <Ionicons name="close" size={24} color={Colors.text} />
+            <Text style={styles.modalCloseText}>Close</Text>
+          </TouchableOpacity>
+          {editSlip ? (
+            <SlipForm key={editSlip.id} slip={editSlip} onCancel={() => setEditSlip(null)}
+              onDone={() => { setEditSlip(null); loadUnlinked(search.trim()); loadReviewCount(); fetchCustomers({ page: 1, reset: true }); }} />
+          ) : null}
+        </View>
+      </Modal>
+
       {/* FAB */}
       <TouchableOpacity style={styles.fab} onPress={() => navigation.navigate('CustomerForm')}>
         <Ionicons name="person-add" size={24} color={Colors.white} />
       </TouchableOpacity>
     </View>
   );
+
+  if (!hasHub) return customersView;
+  return (
+    <View style={styles.container}>
+      <HubTabs tab={tab} onChange={(t) => { setReviewOpen(false); setTab(t); }} />
+      {tab === 'reminders' ? <RemindersTab isOwner={isOwner} navigation={navigation} /> : null}
+      {tab === 'customers' && reviewOpen ? (
+        <NeedsReview navigation={navigation} onChanged={loadReviewCount} onBack={() => { setReviewOpen(false); loadReviewCount(); }} />
+      ) : null}
+      {tab === 'customers' && !reviewOpen ? customersView : null}
+      {/* Kept mounted once opened, so a half-typed slip or import survives a tab switch. */}
+      {addVisited ? (
+        <View style={tab === 'add' ? { flex: 1 } : { display: 'none' }}>
+          <AddSlipsTab active={tab === 'add'} isOwner={isOwner} onChanged={loadReviewCount} onOpenReview={() => { setTab('customers'); setReviewOpen(true); }} />
+        </View>
+      ) : null}
+      {tab === 'insights' ? <InsightsTab navigation={navigation} /> : null}
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
+  hubChips: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: Spacing.md, paddingBottom: Spacing.sm, gap: Spacing.sm },
+  filterChip: { maxWidth: '100%' },
+  optionPanel: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, paddingHorizontal: Spacing.md, paddingBottom: Spacing.md },
+  optChip: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md },
+  unlinkedBox: { backgroundColor: Colors.surface, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.border, padding: Spacing.md, marginBottom: Spacing.md },
+  unlinkedTitle: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  unlinkedSub: { fontSize: FontSize.sm, color: Colors.textSecondary, marginBottom: Spacing.sm },
+  unlinkedRow: { flexDirection: 'row', alignItems: 'center', minHeight: 56, paddingVertical: Spacing.xs, borderTopWidth: 1, borderTopColor: Colors.border },
+  modalClose: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, minHeight: 48, paddingHorizontal: Spacing.md, backgroundColor: Colors.surface, borderBottomWidth: 1, borderBottomColor: Colors.border },
+  modalCloseText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  reviewChip: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 6, minHeight: 48, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.background },
+  reviewChipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  reviewChipText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary },
   collectBtn: { minHeight: 44, minWidth: 84, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, backgroundColor: Colors.success, alignItems: 'center', justifyContent: 'center', marginLeft: Spacing.sm },
   collectBtnText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '800' },
   container: { flex: 1, backgroundColor: Colors.background },

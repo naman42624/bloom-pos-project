@@ -12,13 +12,103 @@ const { safeParseJSON } = require('../utils/json');
 const { hasOpenRegister, lockOpenRegister, registerClosedError, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { generateOrderRequestToken, buildOrderRequestUrl } = require('../utils/order-request-token');
 const { writeOffError, recordWriteOff } = require('../utils/write-off');
+const { getTimezone, todayStr } = require('../utils/time');
+const { loadSettings, subtractMonths } = require('../utils/reminders');
+
+// What counts as an order: not cancelled, not undone, not a register close top-up.
+const ORDER_RULE_SQL = "status <> 'cancelled' AND undone_at IS NULL AND entry_mode IS DISTINCT FROM 'close_topup'";
 
 // ─── GET /api/customers ─────────────────────────────────────
 // List all customers (users with role='customer') + any unique phones from sales
+// ids whose slips match a search word (sender, receiver, address or card message); fixed SQL, values bound
+const DEEP_SEARCH_IDS = `SELECT sender_customer_id FROM customer_slips WHERE sender_customer_id IS NOT NULL
+  AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)
+  UNION SELECT receiver_customer_id FROM customer_slips WHERE receiver_customer_id IS NOT NULL
+  AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)`;
+
+// Orders per customer as sender (slips plus qualifying sales), computed once and joined, not per row.
+const ORDER_COUNTS_SQL = `SELECT cid, COUNT(*) AS n FROM (
+    SELECT sender_customer_id AS cid FROM customer_slips WHERE sender_customer_id IS NOT NULL
+    UNION ALL
+    SELECT COALESCE(sender_customer_id, customer_id) AS cid FROM sales
+      WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
+  ) x GROUP BY cid`;
+const ORDERS_SORT_SQL = 'COALESCE(oc.n, 0)';
+
+// Latest order date per customer as sender: dated slips (year unknown ones skipped) and qualifying sales by shop-local day.
+// Has one ? for the time zone.
+const LAST_ORDER_SQL = `SELECT cid, MAX(d) AS last_d FROM (
+    SELECT sender_customer_id AS cid, slip_date AS d FROM customer_slips
+      WHERE sender_customer_id IS NOT NULL AND slip_date IS NOT NULL AND COALESCE(year_unknown, 0) = 0
+    UNION ALL
+    SELECT COALESCE(sender_customer_id, customer_id) AS cid, COALESCE(scheduled_date, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date) AS d FROM sales
+      WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
+  ) x GROUP BY cid`;
+
+const SHOP_DAY = `COALESCE(scheduled_date, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date)`;
+
+// Builds ` AND id IN (...)` clauses for the registered CTE from occasion, month, last_order and needs_review.
+async function buildHistoryFilters(db, q) {
+  const out = { sql: '', params: [], registeredOnly: false };
+  const tz = getTimezone();
+  const month = parseInt(q.month, 10);
+  const hasMonth = month >= 1 && month <= 12;
+  const occ = typeof q.occasion === 'string' && q.occasion.trim() ? q.occasion.trim().slice(0, 40) : '';
+
+  if (occ || hasMonth) {
+    const slipConds = ['sender_customer_id IS NOT NULL', 'occasion IS NOT NULL', 'slip_date IS NOT NULL'];
+    const saleConds = [ORDER_RULE_SQL, 'COALESCE(sender_customer_id, customer_id) IS NOT NULL', 'occasion IS NOT NULL'];
+    const slipP = []; const saleP = [];
+    if (occ) { slipConds.push('occasion = ?'); saleConds.push('occasion = ?'); slipP.push(occ); saleP.push(occ); }
+    if (hasMonth) {
+      slipConds.push('EXTRACT(MONTH FROM slip_date) = ?');
+      saleConds.push(`EXTRACT(MONTH FROM ${SHOP_DAY}) = ?`);
+      slipP.push(month); saleP.push(tz, month);
+    }
+    out.sql += ` AND id IN (SELECT sender_customer_id FROM customer_slips WHERE ${slipConds.join(' AND ')}
+      UNION SELECT COALESCE(sender_customer_id, customer_id) FROM sales WHERE ${saleConds.join(' AND ')})`;
+    out.params.push(...slipP, ...saleP);
+    out.registeredOnly = true;
+  }
+
+  if (['active', 'quiet', 'app_never'].includes(q.last_order)) {
+    if (q.last_order === 'app_never') {
+      out.sql += ` AND id NOT IN (SELECT COALESCE(sender_customer_id, customer_id) FROM sales WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL)`;
+    } else {
+      const st = await loadSettings(db);
+      const cutoff = subtractMonths(todayStr(), st.quietMonths);
+      const lastOrders = `SELECT cid FROM (
+          SELECT sender_customer_id AS cid, CASE WHEN COALESCE(year_unknown, 0) = 0 THEN slip_date END AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL AND slip_date IS NOT NULL
+          UNION ALL
+          SELECT COALESCE(sender_customer_id, customer_id) AS cid, ${SHOP_DAY} AS d FROM sales
+            WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
+        ) x GROUP BY cid HAVING MAX(d) ${q.last_order === 'quiet' ? '<' : '>='} ?::date`;
+      out.sql += ` AND id IN (${lastOrders})`;
+      out.params.push(tz, cutoff);
+    }
+    out.registeredOnly = true;
+  }
+
+  if (String(q.needs_review) === '1') {
+    out.sql += ` AND id IN (SELECT sender_customer_id FROM customer_slips WHERE sender_clash = 1 AND review_status = 'name_clash' AND sender_customer_id IS NOT NULL
+      UNION SELECT receiver_customer_id FROM customer_slips WHERE receiver_clash = 1 AND review_status = 'name_clash' AND receiver_customer_id IS NOT NULL)`;
+    out.registeredOnly = true;
+  }
+  return out;
+}
+
 router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff', 'delivery_partner'), async (req, res, next) => {
   try {
     const db = await getAsyncDb();
-    const { search, limit = 50, offset = 0, sort = 'name_asc', has_due } = req.query;
+    // The history filters and sorts are for owner and manager only. Other roles get the list exactly as before.
+    const privileged = ['owner', 'manager'].includes(req.user.role);
+    const query = privileged ? req.query : { ...req.query, deep: undefined, occasion: undefined, month: undefined, last_order: undefined, needs_review: undefined };
+    const { search, limit = 50, offset = 0, has_due } = query;
+    let sort = query.sort || 'name_asc';
+    if (!privileged && (sort === 'orders_desc' || sort === 'last_order_desc')) sort = 'name_asc';
+
+    // Optional deeper filters. Without any of them the SQL below is exactly what it always was.
+    const extra = await buildHistoryFilters(db, query);
 
     let baseSql = `
       WITH registered AS (
@@ -26,7 +116,7 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
                total_spent, credit_balance, notes, is_active, created_at,
                1 as is_registered
         FROM users
-        WHERE role = 'customer'
+        WHERE role = 'customer'${extra.sql}
       ),
       unregistered AS (
         SELECT NULL::integer as id, MAX(customer_name) as name, customer_phone as phone, NULL::varchar as email,
@@ -45,15 +135,34 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
       )
     `;
 
-    let sql = `${baseSql} SELECT * FROM combined WHERE 1=1`;
+    const byOrders = sort === 'orders_desc';
+    const byLast = sort === 'last_order_desc';
+    // sort_orders / last_order_date come from the same numbers the sort uses, so the row never contradicts the order.
+    let sql = byOrders
+      ? `${baseSql} SELECT combined.*, COALESCE(oc.n, 0) AS sort_orders FROM combined LEFT JOIN (${ORDER_COUNTS_SQL}) oc ON oc.cid = combined.id WHERE 1=1`
+      : byLast
+        ? `${baseSql} SELECT combined.*, lo.last_d::text AS last_order_date FROM combined LEFT JOIN (${LAST_ORDER_SQL}) lo ON lo.cid = combined.id WHERE 1=1`
+        : `${baseSql} SELECT * FROM combined WHERE 1=1`;
     let countSql = `${baseSql} SELECT COUNT(*) as total FROM combined WHERE 1=1`;
-    const params = [];
+    const params = [...extra.params];
+    const countParams = [...extra.params];
+    if (byLast) params.push(getTimezone());
+
+    if (extra.registeredOnly) {
+      sql += ' AND is_registered = 1';
+      countSql += ' AND is_registered = 1';
+    }
 
     if (search) {
-      const searchClause = ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)`;
+      const deep = String(query.deep) === '1';
+      const searchClause = deep
+        ? ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ? OR id IN (${DEEP_SEARCH_IDS}))`
+        : ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)`;
       sql += searchClause;
       countSql += searchClause;
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      const sp = [`%${search}%`, `%${search}%`, `%${search}%`];
+      if (deep) sp.push(...Array(8).fill(`%${search}%`));
+      params.push(...sp); countParams.push(...sp);
     }
 
     if (has_due === 'true') {
@@ -68,13 +177,15 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     else if (sort === 'spent_desc') { sortCol = 'total_spent'; sortDir = 'DESC'; }
     else if (sort === 'due_desc') { sortCol = 'credit_balance'; sortDir = 'DESC'; }
     else if (sort === 'recent_desc') { sortCol = 'created_at'; sortDir = 'DESC'; }
+    else if (sort === 'orders_desc') { sortCol = ORDERS_SORT_SQL; sortDir = 'DESC'; }
+    else if (sort === 'last_order_desc') { sortCol = 'lo.last_d'; sortDir = 'DESC'; }
 
-    sql += ` ORDER BY ${sortCol} ${sortDir} NULLS LAST LIMIT ? OFFSET ?`;
+    sql += ` ORDER BY ${sortCol} ${sortDir} NULLS LAST${byOrders || byLast ? ', name ASC' : ''} LIMIT ? OFFSET ?`;
     
     const queryParams = [...params, parseInt(limit), parseInt(offset)];
     
     let customers = await db.prepare(sql).all(...queryParams);
-    const { total } = await db.prepare(countSql).get(...params);
+    const { total } = await db.prepare(countSql).get(...countParams);
 
     // Attach order count for each customer using batched lookups
     const registeredIds = customers.filter((customer) => customer.is_registered && customer.id).map((customer) => customer.id);
@@ -119,10 +230,14 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
 
     const enriched = customers.map(c => {
       try {
+        const { sort_orders, ...row } = c;
         return {
-          ...c,
+          ...row,
           custom_dates: safeParseJSON(c.custom_dates, []),
-          order_count: c.is_registered ? (orderCountById.get(c.id) || 0) : (orderCountByPhone.get(c.phone) || 0),
+          // Most orders sort: show the count the sort used (slips plus sales), not the sales-only number.
+          order_count: byOrders && c.is_registered ? Number(c.sort_orders || 0)
+            : c.is_registered ? (orderCountById.get(c.id) || 0) : (orderCountByPhone.get(c.phone) || 0),
+          ...(byLast ? { last_order_date: c.last_order_date || null } : {}),
         };
       } catch (e) {
         console.error(`Error enriching customer ${c.id || c.phone}:`, e.message);
