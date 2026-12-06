@@ -26,10 +26,14 @@ const DEEP_SEARCH_IDS = `SELECT sender_customer_id FROM customer_slips WHERE sen
   UNION SELECT receiver_customer_id FROM customer_slips WHERE receiver_customer_id IS NOT NULL
   AND (sender_name ILIKE ? OR receiver_name ILIKE ? OR address ILIKE ? OR card_message ILIKE ?)`;
 
-// Orders by a customer as sender: slips plus qualifying sales (registered rows only; others sort as 0).
-const ORDERS_SORT_SQL = `(CASE WHEN id IS NULL THEN 0 ELSE
-  (SELECT COUNT(*) FROM customer_slips cs WHERE cs.sender_customer_id = combined.id)
-  + (SELECT COUNT(*) FROM sales o WHERE COALESCE(o.sender_customer_id, o.customer_id) = combined.id AND ${ORDER_RULE_SQL}) END)`;
+// Orders per customer as sender (slips plus qualifying sales), computed once and joined, not per row.
+const ORDER_COUNTS_SQL = `SELECT cid, COUNT(*) AS n FROM (
+    SELECT sender_customer_id AS cid FROM customer_slips WHERE sender_customer_id IS NOT NULL
+    UNION ALL
+    SELECT COALESCE(sender_customer_id, customer_id) AS cid FROM sales
+      WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
+  ) x GROUP BY cid`;
+const ORDERS_SORT_SQL = 'COALESCE(oc.n, 0)';
 
 const SHOP_DAY = `COALESCE(scheduled_date, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date)`;
 
@@ -116,7 +120,10 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
       )
     `;
 
-    let sql = `${baseSql} SELECT * FROM combined WHERE 1=1`;
+    const byOrders = sort === 'orders_desc';
+    let sql = byOrders
+      ? `${baseSql} SELECT combined.* FROM combined LEFT JOIN (${ORDER_COUNTS_SQL}) oc ON oc.cid = combined.id WHERE 1=1`
+      : `${baseSql} SELECT * FROM combined WHERE 1=1`;
     let countSql = `${baseSql} SELECT COUNT(*) as total FROM combined WHERE 1=1`;
     const params = [...extra.params];
 

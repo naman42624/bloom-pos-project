@@ -39,8 +39,8 @@ async function loadProfile(db, customerId) {
     FROM sales s
     LEFT JOIN users su ON su.id = COALESCE(s.sender_customer_id, s.customer_id) AND su.role = 'customer'
     LEFT JOIN users ru ON ru.id = s.receiver_customer_id AND ru.role = 'customer'
-    WHERE (COALESCE(s.sender_customer_id, s.customer_id) = ? OR s.receiver_customer_id = ?) AND ${ORDER_RULE}
-    ORDER BY d DESC, s.id DESC`).all(tz, customerId, customerId);
+    WHERE (s.sender_customer_id = ? OR (s.sender_customer_id IS NULL AND s.customer_id = ?) OR s.receiver_customer_id = ?) AND ${ORDER_RULE}
+    ORDER BY d DESC, s.id DESC`).all(tz, customerId, customerId, customerId);
 
   const asSender = (id, fallback) => id === customerId || (id == null && fallback === customerId);
   const slipsOut = slipRows.filter((s) => s.sender_customer_id === customerId);

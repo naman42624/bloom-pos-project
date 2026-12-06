@@ -685,7 +685,7 @@ async function t6Cleanup() {
   }
 }
 // ---- Task 7: profile history, deeper search, insights ----
-const T7 = { sender: null, many: null, saleIds: [], staffId: null, helperId: null };
+const T7 = { sender: null, many: null, saleIds: [], staffId: null, helperId: null, riderId: null };
 async function t7Setup() {
   if (T7.sender) return;
   const t = await t3Owner(); const db = await getDb();
@@ -708,6 +708,7 @@ async function t7Setup() {
   T7.staffId = st.lastInsertRowid;
   const hp = await db.prepare("INSERT INTO users (name, phone, password, role, access_until) VALUES ('Pf Helper', '9899310002', 'x', 'helper', CURRENT_DATE + 30)").run();
   T7.helperId = hp.lastInsertRowid;
+  T7.riderId = (await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Pf Rider', '9899310003', 'x', 'delivery_partner')").run()).lastInsertRowid;
 }
 const t7Token = (id) => jwt.sign({ id }, process.env.JWT_SECRET);
 
@@ -806,6 +807,8 @@ check('roles: counter staff cannot use the hub but can read a profile; helper ca
   assert(ok.status === 200, `profile for counter staff ${ok.status}`);
   const no = await h.api('GET', `/customer-history/customer/${T7.sender}`, t7Token(T7.helperId));
   assert(no.status === 403, `helper profile ${no.status}`);
+  const rider = await h.api('GET', `/customer-history/customer/${T7.sender}`, t7Token(T7.riderId));
+  assert(rider.status === 403, `delivery partner profile ${rider.status}`);
   const w = await h.api('PUT', `/customer-history/customer/${T7.sender}/main-name`, st, { name: 'Pf Sender' });
   assert(w.status === 403, `main-name for counter staff ${w.status}`);
   const u = await h.api('POST', '/customer-history/imports/1/undo', st);

@@ -18,9 +18,9 @@ const router = express.Router();
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 router.use(authenticate);
 
-// The profile is read at the counter too, so it takes the same roles as GET /api/customers.
+// The profile is read at the counter too, so it takes the roles that can open the customer screen (not riders).
 // It is registered before the owner/manager gate below. Helpers stay default-denied.
-router.get('/customer/:id', authorize('owner', 'manager', 'employee', 'counter_staff', 'delivery_partner'), async (req, res, next) => {
+router.get('/customer/:id', authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
   try {
     const data = await loadProfile(await getDb(), Number(req.params.id));
     res.json({ success: true, data });
