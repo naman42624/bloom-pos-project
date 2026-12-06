@@ -416,6 +416,142 @@ check('import: CSV dates follow the day-first / month-first choice, phones keep 
   assert(sl.d === '2023-01-02', `iso got ${sl.d}`);
 });
 
+// ---- Task 5: Needs review ----
+const chUrl = '/customer-history';
+const NOT_FOUND = 'That slip was not found. Go back to the list and open it again.';
+async function t5Cust(db, name, phone, extra) {
+  const r = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES (?, ?, 'x', 'customer')").run(name, phone);
+  return r.lastInsertRowid;
+}
+async function t5Review(t) { const r = await h.api('GET', `${chUrl}/review`, t); assert(r.status === 200, `review ${r.status} ${JSON.stringify(r.body)}`); return r.body.data; }
+const T5 = {};
+
+check('review: a name clash is listed with the customer name, rename fixes it, import undo restores the old name', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  T5.old = await t5Cust(db, 'Rv Old', '9899920001');
+  const buf = await buildXlsx([['Rv New', '9899920001', 'Rv R1', 'x', '01/02/2022', 'a']]);
+  const up = await upload(t, buf, 'verify-imp-t5.xlsx');
+  const id = up.body.data.import_id;
+  await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  assert((await h.api('POST', `${importsUrl}/${id}/commit`, t, {})).status === 200, 'commit');
+  const slip = await db.prepare('SELECT id FROM customer_slips WHERE import_batch_id = ?').get(id);
+  const rv = await t5Review(t);
+  const row = rv.clashes.find((c) => c.id === slip.id);
+  assert(row && row.sender_customer_name === 'Rv Old', `clash row ${JSON.stringify(row)}`);
+  const r = await h.api('POST', `${slipsUrl}/${slip.id}/resolve`, t, { party: 'sender', choice: 'rename' });
+  assert(r.status === 200 && r.body.data.review_status === 'ok', `resolve ${r.status} ${JSON.stringify(r.body)}`);
+  assert((await db.prepare('SELECT name FROM users WHERE id = ?').get(T5.old)).name === 'Rv New', 'not renamed');
+  assert(!(await t5Review(t)).clashes.some((c) => c.id === slip.id), 'still in review');
+  assert((await h.api('POST', `${importsUrl}/${id}/undo`, t, {})).status === 200, 'undo');
+  assert((await db.prepare('SELECT name FROM users WHERE id = ?').get(T5.old)).name === 'Rv Old', 'name not restored');
+});
+
+check('review: Keep survives an unrelated edit of the slip, a changed name clashes again', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  await t5Cust(db, 'Kp Owner', '9899920002');
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Kp Other', sender_phone: '9899920002', receiver_name: 'Kp R' });
+  assert(r.body.data.review_status === 'name_clash', 'expected clash');
+  const id = r.body.data.id;
+  assert((await h.api('POST', `${slipsUrl}/${id}/resolve`, t, { party: 'sender', choice: 'keep' })).status === 200, 'keep');
+  const p = await h.api('PUT', `${slipsUrl}/${id}`, t, { sender_name: 'Kp Other', sender_phone: '9899920002', receiver_name: 'Kp R', amount: 900 });
+  assert(p.status === 200 && p.body.data.review_status === 'ok', `after edit ${JSON.stringify(p.body)}`);
+  assert(!(await t5Review(t)).clashes.some((c) => c.id === id), 'reappeared in review');
+  const p2 = await h.api('PUT', `${slipsUrl}/${id}`, t, { sender_name: 'Someone Different', sender_phone: '9899920002', receiver_name: 'Kp R' });
+  assert(p2.body.data.review_status === 'name_clash', `changed name should clash, got ${p2.body.data.review_status}`);
+});
+
+check('review: a non-numeric id is a plain 404, not a 500', async () => {
+  const t = await t3Owner();
+  let r = await h.api('GET', `${slipsUrl}/abc`, t);
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `get ${r.status} ${JSON.stringify(r.body)}`);
+  r = await h.api('PUT', `${slipsUrl}/abc`, t, { sender_name: 'x' });
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `put ${r.status} ${JSON.stringify(r.body)}`);
+  r = await h.api('DELETE', `${slipsUrl}/abc`, t);
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `delete ${r.status}`);
+  r = await h.api('POST', `${slipsUrl}/abc/resolve`, t, { party: 'sender', choice: 'keep' });
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `resolve ${r.status}`);
+  r = await h.api('POST', `${slipsUrl}/abc/link`, t, { customer_id: 1 });
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `link ${r.status}`);
+  r = await h.api('POST', `${slipsUrl}/99999999/resolve`, t, { party: 'sender', choice: 'keep' });
+  assert(r.status === 404 && r.body.message === NOT_FOUND, `missing ${r.status} ${JSON.stringify(r.body)}`);
+});
+
+check('review: rename is refused on a shared number', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Sh Family', '9899920003');
+  await db.prepare('UPDATE users SET is_shared_phone = 1 WHERE id = ?').run(cid);
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Sh Member', sender_phone: '9899920003' });
+  assert(r.body.data.review_status === 'ok', 'shared never clashes');
+  // force a clash flag so the choice can be tried
+  await db.prepare("UPDATE customer_slips SET sender_clash = 1, review_status = 'name_clash' WHERE id = ?").run(r.body.data.id);
+  const x = await h.api('POST', `${slipsUrl}/${r.body.data.id}/resolve`, t, { party: 'sender', choice: 'rename' });
+  assert(x.status === 400 && x.body.message === 'This number is marked as shared, so its name is not changed. Pick Keep instead.', `${x.status} ${JSON.stringify(x.body)}`);
+  assert((await db.prepare('SELECT name FROM users WHERE id = ?').get(cid)).name === 'Sh Family', 'renamed anyway');
+});
+
+check('review: slip without a phone shows suggestions by address, link sets the sender; staff cannot be linked', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Ul Customer', '9899920004');
+  await db.prepare("INSERT INTO customer_addresses (customer_id, label, address_line_1, is_default) VALUES (?, 'Home', '88 Suggest Street', 1)").run(cid);
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Ul Unknown', receiver_name: 'Ul Rcv', address: ' 88 suggest STREET ' });
+  assert(r.body.data.review_status === 'unlinked', 'expected unlinked');
+  const id = r.body.data.id;
+  const row = (await t5Review(t)).unlinked.find((u) => u.id === id);
+  assert(row && row.suggestions.some((s) => s.customer_id === cid && s.phone), `suggestions ${JSON.stringify(row)}`);
+  assert(row.suggestions.length <= 3, 'max 3');
+  const staff = await h.api('POST', `${slipsUrl}/${id}/link`, t, { customer_id: T3.staffId });
+  assert(staff.status === 400, `staff link ${staff.status}`);
+  const l = await h.api('POST', `${slipsUrl}/${id}/link`, t, { customer_id: cid });
+  assert(l.status === 200, `link ${l.status} ${JSON.stringify(l.body)}`);
+  const sl = await db.prepare('SELECT sender_customer_id, review_status FROM customer_slips WHERE id = ?').get(id);
+  assert(sl.sender_customer_id === cid, 'not linked');
+  assert(sl.review_status === 'name_clash', `different name should flag clash, got ${sl.review_status}`);
+  assert(!(await t5Review(t)).unlinked.some((u) => u.id === id), 'still unlinked');
+});
+
+check('review: two stored forms of one number appear together in possible_same', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const a = await t5Cust(db, 'Ps One', '9899920009');
+  const b = await t5Cust(db, 'Ps Two', '+91 9899920009');
+  const g = (await t5Review(t)).possible_same.find((x) => x.customers.some((c) => c.id === a));
+  assert(g && g.key === '9899920009' && g.customers.some((c) => c.id === b) && g.customers.length === 2, `group ${JSON.stringify(g)}`);
+});
+
+check('review: main-name only takes the current name or a name from also-called', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Mn Main', '9899920010');
+  await h.api('POST', slipsUrl, t, { sender_name: 'Mn Alt', sender_phone: '9899920010', resolve: { sender: 'keep' } });
+  await h.api('POST', slipsUrl, t, { sender_name: 'Mn Alt', sender_phone: '9899920010', receiver_name: 'Mn R2', resolve: { sender: 'keep' } });
+  const bad = await h.api('PUT', `${chUrl}/customer/${cid}/main-name`, t, { name: 'Not Listed' });
+  assert(bad.status === 400 && bad.body.message === 'Pick one of the names shown.', `${bad.status} ${JSON.stringify(bad.body)}`);
+  const linker = require('../utils/slip-linker');
+  const also = await linker.alsoCalled(db, cid);
+  assert(also.length === 1 && also[0].name === 'Mn Alt' && also[0].count === 2, `also ${JSON.stringify(also)}`);
+  const ok = await h.api('PUT', `${chUrl}/customer/${cid}/main-name`, t, { name: 'Mn Alt' });
+  assert(ok.status === 200, `ok ${ok.status} ${JSON.stringify(ok.body)}`);
+  assert((await db.prepare('SELECT name FROM users WHERE id = ?').get(cid)).name === 'Mn Alt', 'not renamed');
+  assert((await h.api('PUT', `${chUrl}/customer/${cid}/main-name`, t, { name: 'Mn Alt' })).status === 200, 'current name allowed');
+  assert((await h.api('PUT', `${chUrl}/customer/abc/main-name`, t, { name: 'x' })).status === 404, 'bad id');
+});
+
+check('review: shared-phone on means a different name on that number is ok, off again clashes', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Sp Home', '9899920011');
+  const on = await h.api('PUT', `${chUrl}/customer/${cid}/shared-phone`, t, { shared: true });
+  assert(on.status === 200, `on ${on.status} ${JSON.stringify(on.body)}`);
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Sp Other', sender_phone: '9899920011' });
+  assert(r.body.data.review_status === 'ok', `got ${r.body.data.review_status}`);
+  assert((await h.api('PUT', `${chUrl}/customer/${cid}/shared-phone`, t, { shared: false })).status === 200, 'off');
+  const r2 = await h.api('POST', slipsUrl, t, { sender_name: 'Sp Other2', sender_phone: '9899920011' });
+  assert(r2.body.data.review_status === 'name_clash', `got ${r2.body.data.review_status}`);
+  assert((await h.api('PUT', `${chUrl}/customer/${cid}/shared-phone`, t, { shared: 'yes' })).status === 400, 'non-boolean');
+});
+
+check('review: counter_staff gets 403 on the review routes', async () => {
+  const tok = jwt.sign({ id: 7778 }, process.env.JWT_SECRET);
+  assert((await h.api('GET', `${chUrl}/review`, tok)).status === 403, 'review');
+});
+
 async function t4Cleanup() {
   const db = await getDb();
   if (T4.saleId) {
@@ -423,6 +559,9 @@ async function t4Cleanup() {
     await db.prepare('DELETE FROM sales WHERE id = ?').run(T4.saleId);
   }
   await db.prepare("DELETE FROM customer_slips WHERE import_batch_id IN (SELECT id FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv'))").run();
+  await db.prepare("DELETE FROM customer_slips WHERE sender_name LIKE 'Rv %' OR sender_name LIKE 'Kp %' OR sender_name LIKE 'Sh %' OR sender_name LIKE 'Ul %' OR sender_name LIKE 'Mn %' OR sender_name LIKE 'Sp %' OR sender_name = 'Someone Different'").run();
+  await db.prepare("DELETE FROM customer_addresses WHERE customer_id IN (SELECT id FROM users WHERE phone LIKE '989992%')").run();
+  await db.prepare("DELETE FROM users WHERE phone LIKE '%989992%' AND role = 'customer'").run();
   await db.prepare("DELETE FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv')").run();
   await db.prepare("DELETE FROM recurring_orders WHERE customer_id IN (SELECT id FROM users WHERE phone LIKE '989991%')").run();
   await db.prepare("DELETE FROM customer_slip_mappings WHERE header_key IN ('cust name|mob|to|deliver at|dt|remarks', 'name|mob')").run();

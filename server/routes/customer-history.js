@@ -6,12 +6,22 @@ const { authenticate, authorize } = require('../middleware/auth');
 const multer = require('multer');
 const linker = require('../utils/slip-linker');
 const importer = require('../utils/slip-import');
+const { PHONE_KEY_SQL } = require('../utils/phone-key');
+const { cleanName } = require('../utils/customer-names');
 const { SLIP_FIELDS, headerKey, guessMapping } = require('../utils/slip-columns');
 
 const router = express.Router();
 router.use(authenticate, authorize('owner', 'manager'));
 
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
+
+// A bad or huge :id is a plain 404 (never a Postgres cast error).
+router.param('id', (req, res, next, id) => {
+  if (/^\d{1,9}$/.test(id)) return next();
+  const what = req.path.startsWith('/imports') ? 'import' : req.path.startsWith('/customer') ? 'customer' : 'slip';
+  return fail(res, 404, what === 'slip' ? linker.SLIP_NOT_FOUND
+    : `That ${what} was not found. Go back to the list and open it again.`);
+});
 
 async function newCtx(req) {
   const passwordHash = await bcrypt.hash(`bloom_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`, 10);
@@ -44,7 +54,7 @@ async function save(req, res, id) {
       const status = await applyResolve(tx, saved, req.body.resolve, req.user.id);
       return { id: saved.id, review_status: status, duplicate_of: saved.duplicate_of };
     });
-    if (!out) return fail(res, 404, 'That slip was not found.');
+    if (!out) return fail(res, 404, linker.SLIP_NOT_FOUND);
     return res.status(id ? 200 : 201).json({ success: true, data: out });
   } catch (err) {
     if (err.status) return fail(res, err.status, err.message);
@@ -70,7 +80,7 @@ router.get('/slips/:id', async (req, res, next) => {
     const slip = await db.prepare(`SELECT s.*, su.name AS sender_customer_name, ru.name AS receiver_customer_name
       FROM customer_slips s LEFT JOIN users su ON su.id = s.sender_customer_id LEFT JOIN users ru ON ru.id = s.receiver_customer_id
       WHERE s.id = ?`).get(req.params.id);
-    if (!slip) return fail(res, 404, 'That slip was not found.');
+    if (!slip) return fail(res, 404, linker.SLIP_NOT_FOUND);
     res.json({ success: true, data: slip });
   } catch (e) { next(e); }
 });
@@ -81,10 +91,79 @@ router.delete('/slips/:id', async (req, res, next) => {
   try {
     const db = await getDb();
     const r = await db.prepare('DELETE FROM customer_slips WHERE id = ?').run(req.params.id);
-    if (!r.changes) return fail(res, 404, 'That slip was not found.');
+    if (!r.changes) return fail(res, 404, linker.SLIP_NOT_FOUND);
     res.json({ success: true });
   } catch (e) { next(e); }
 });
+
+
+const guard = (fn) => async (req, res, next) => {
+  try { await fn(req, res); } catch (e) { if (e.status) return fail(res, e.status, e.message); return next(e); }
+};
+
+// ---- Needs review ----
+const REVIEW_CAP = 200;
+
+router.get('/review', guard(async (req, res) => {
+  const db = await getDb();
+  const clashes = await db.prepare(`SELECT s.*, su.name AS sender_customer_name, ru.name AS receiver_customer_name
+    FROM customer_slips s LEFT JOIN users su ON su.id = s.sender_customer_id LEFT JOIN users ru ON ru.id = s.receiver_customer_id
+    WHERE s.review_status = 'name_clash' ORDER BY s.id LIMIT ${REVIEW_CAP}`).all();
+  const unlinkedRows = await db.prepare(`SELECT * FROM customer_slips WHERE review_status = 'unlinked' ORDER BY id LIMIT ${REVIEW_CAP}`).all();
+  const unlinked = [];
+  for (const s of unlinkedRows) unlinked.push({ ...s, suggestions: await linker.suggestLinks(db, s) });
+  const key = PHONE_KEY_SQL('phone');
+  const rows = await db.prepare(`WITH c AS (SELECT id, name, phone, ${key} AS k FROM users WHERE role = 'customer')
+    SELECT id, name, phone, k FROM c WHERE length(k) >= 10 AND k IN (
+      SELECT k FROM c WHERE length(k) >= 10 GROUP BY k HAVING COUNT(*) > 1 ORDER BY MIN(id) LIMIT ${REVIEW_CAP})
+    ORDER BY k, id`).all();
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.k)) groups.set(r.k, { key: r.k, customers: [] });
+    groups.get(r.k).customers.push({ id: r.id, name: r.name, phone: r.phone });
+  }
+  res.json({ success: true, data: { clashes, unlinked, possible_same: [...groups.values()] } });
+}));
+
+router.post('/slips/:id/resolve', guard(async (req, res) => {
+  const { party, choice } = req.body || {};
+  const out = await withTransaction((tx) => linker.resolveClash(tx, Number(req.params.id), party, choice, req.user.id));
+  res.json({ success: true, data: out });
+}));
+
+router.post('/slips/:id/link', guard(async (req, res) => {
+  const out = await withTransaction((tx) => linker.linkSlip(tx, Number(req.params.id), (req.body || {}).customer_id));
+  res.json({ success: true, data: out });
+}));
+
+async function loadCustomer(db, id) {
+  const u = await db.prepare("SELECT id, name FROM users WHERE id = ? AND role = 'customer'").get(Number(id));
+  if (!u) { const e = new Error('That customer was not found. Go back to the list and open it again.'); e.status = 404; throw e; }
+  return u;
+}
+
+router.put('/customer/:id/main-name', guard(async (req, res) => {
+  const db = await getDb();
+  const u = await loadCustomer(db, req.params.id);
+  const wanted = cleanName((req.body || {}).name);
+  let chosen = wanted && wanted === cleanName(u.name) ? u.name : null;
+  if (!chosen && wanted) {
+    const hit = (await linker.alsoCalled(db, u.id)).find((a) => cleanName(a.name) === wanted);
+    if (hit) chosen = hit.name;
+  }
+  if (!chosen) return fail(res, 400, 'Pick one of the names shown.');
+  if (chosen !== u.name) await db.prepare('UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(chosen, u.id);
+  res.json({ success: true, data: { id: u.id, name: chosen } });
+}));
+
+router.put('/customer/:id/shared-phone', guard(async (req, res) => {
+  const shared = (req.body || {}).shared;
+  if (typeof shared !== 'boolean') return fail(res, 400, 'Say whether this number is shared.');
+  const db = await getDb();
+  const u = await loadCustomer(db, req.params.id);
+  await db.prepare('UPDATE users SET is_shared_phone = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(shared ? 1 : 0, u.id);
+  res.json({ success: true, data: { id: u.id, is_shared_phone: shared ? 1 : 0 } });
+}));
 
 // ---- Excel / CSV import ----
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -93,9 +172,6 @@ const uploadFile = (req, res, next) => upload.single('file')(req, res, (err) => 
   if (err && err.code === 'LIMIT_FILE_SIZE') return fail(res, 400, TOO_LARGE);
   return err ? next(err) : next();
 });
-const guard = (fn) => async (req, res, next) => {
-  try { await fn(req, res); } catch (e) { if (e.status) return fail(res, e.status, e.message); return next(e); }
-};
 
 async function loadDraft(db, id) {
   const imp = await db.prepare('SELECT * FROM customer_slip_imports WHERE id = ?').get(id);
