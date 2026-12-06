@@ -169,7 +169,7 @@ check('slips: counter_staff gets 403; no sales created', async () => {
   const tok = jwt.sign({ id: 7778 }, process.env.JWT_SECRET);
   const r = await h.api('POST', slipsUrl, tok, { sender_name: 'X' });
   assert(r.status === 403, `status ${r.status}`);
-  const ids = (await db.prepare("SELECT id FROM users WHERE role='customer' AND phone LIKE '98999%'").all()).map((x) => x.id);
+  const ids = (await db.prepare("SELECT id FROM users WHERE role='customer' AND regexp_replace(phone, '\\D', '', 'g') LIKE '%98999%'").all()).map((x) => x.id);
   const t = await salesTotals(db, ids);
   assert(t.n === 0 && t.sum === 0, `sales ${JSON.stringify(t)}`);
 });
