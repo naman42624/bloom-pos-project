@@ -6,4 +6,18 @@ const DEFAULT_TEMPLATES = {
   quiet: "Hi {sender}, it's been a while! We have fresh flowers and new designs this season. Reply here if you'd like to see some. – {shop}",
 };
 
-module.exports = { DEFAULT_TEMPLATES };
+// vars: sender, receiver, relation, occasion (label), date ('11 Dec'), shop.
+// {receiver_part} = "<relation or receiver>'s " when known, else ''.
+// Unknown or empty placeholders become ''.
+function fillTemplate(template, vars) {
+  const v = vars || {};
+  const who = v.relation || v.receiver || '';
+  const all = { ...v, receiver_part: who ? `${who}'s ` : '' };
+  return String(template == null ? '' : template)
+    .replace(/\{(\w+)\}/g, (_, k) => (all[k] == null ? '' : String(all[k])))
+    .replace(/ {2,}/g, ' ')
+    .replace(/ ,/g, ',')
+    .trim();
+}
+
+module.exports = { DEFAULT_TEMPLATES, fillTemplate };
