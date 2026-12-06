@@ -806,6 +806,7 @@ check('customers: filters occasion, month, last_order, needs_review and orders_d
   const iMany = b.data.findIndex((c) => c.id === T7.many); const iSender = b.data.findIndex((c) => c.id === T7.sender);
   assert(iMany >= 0 && iSender >= 0 && iMany < iSender, `orders_desc order ${iMany} ${iSender}`);
   assert(b.data[iMany].order_count >= b.data[iSender].order_count, 'orders_desc row counts follow the sort');
+  assert(b.data.every((c) => !('sort_orders' in c)), 'sort_orders must not leak');
   b = await get('sort=last_order_desc');
   const dated = b.data.filter((c) => c.last_order_date);
   assert(dated.length >= 1, 'last_order_desc has dates');

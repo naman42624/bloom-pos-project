@@ -43,3 +43,11 @@ export function timelineDateNote(row) {
   if (row.group === 2) return 'No date';
   return '';
 }
+
+// GET /customers/:id returns at most this many newest app orders.
+export const ORDER_CAP = 20;
+// The note under History when the order list may be cut short, or '' when it is complete.
+export function orderCapNote(orders) {
+  return Array.isArray(orders) && orders.length >= ORDER_CAP
+    ? `Showing the ${ORDER_CAP} newest app orders. Search Orders for older ones.` : '';
+}

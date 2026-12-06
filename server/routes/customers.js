@@ -225,8 +225,9 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
 
     const enriched = customers.map(c => {
       try {
+        const { sort_orders, ...row } = c;
         return {
-          ...c,
+          ...row,
           custom_dates: safeParseJSON(c.custom_dates, []),
           // Most orders sort: show the count the sort used (slips plus sales), not the sales-only number.
           order_count: byOrders && c.is_registered ? Number(c.sort_orders || 0)

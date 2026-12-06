@@ -6,7 +6,7 @@ import { View, Text, TouchableOpacity, StyleSheet, Modal, Switch } from 'react-n
 import { Ionicons } from '@expo/vector-icons';
 import api from '../../services/api';
 import SlipForm from './SlipForm';
-import { mergeTimeline, timelineDateNote } from '../../utils/customerTimeline';
+import { mergeTimeline, timelineDateNote, orderCapNote } from '../../utils/customerTimeline';
 import { slipDayText } from '../../utils/slipForm';
 import { occasionByKey } from '../../utils/occasions';
 import { formatDate } from '../../utils/datetime';
@@ -120,6 +120,7 @@ export default function CustomerHistorySections({ part = 'top', customer, histor
             <Text style={styles.moreText}>Show all {rows.length}</Text>
           </TouchableOpacity>
         ) : null}
+        {orderCapNote(customer.orders) ? <Text style={styles.mutedLine}>{orderCapNote(customer.orders)}</Text> : null}
         {history && history.slips && history.slips.length >= 100 ? (
           <Text style={styles.mutedLine}>Showing the 100 newest old slips.</Text>
         ) : null}

@@ -179,6 +179,12 @@ test('slipToForm round-trips through slipPayload', () => {
   assert.strictEqual(sf.slipToForm({ sender_name: 'A', slip_date: null }).no_date, true);
 });
 
+test('orderCapNote only when the 20-order cap may have cut the list', () => {
+  assert.strictEqual(tl.orderCapNote(Array(19).fill({})), '');
+  assert.strictEqual(tl.orderCapNote(Array(20).fill({})), 'Showing the 20 newest app orders. Search Orders for older ones.');
+  assert.strictEqual(tl.orderCapNote(null), '');
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log(`PASS ${n}`); } catch (e) { failed++; console.log(`FAIL ${n}\n   ${e.message}`); }
