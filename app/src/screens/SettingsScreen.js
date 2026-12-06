@@ -482,7 +482,7 @@ export default function SettingsScreen() {
           {/* ─── General Settings ─── */}
           {sortedKeys.map((key) => {
             const setting = settings[key];
-            const currentValue = editedValues[key] !== undefined ? editedValues[key] : setting.value;
+            const currentValue = editedValues[key] !== undefined ? editedValues[key] : setting?.value;
 
             // Special rendering for supplier_manager_fields
             if (key === 'supplier_manager_fields') {
