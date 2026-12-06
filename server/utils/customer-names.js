@@ -7,7 +7,13 @@ function cleanName(s) {
     .split(/\s+/)
     .filter(Boolean)
     .filter((w) => !HONORIFICS.has(w) && w !== 'ji');
-  return words.join(' ');
+  // Join runs of single-letter initials: "r k sharma" -> "rk sharma".
+  const out = [];
+  for (const w of words) {
+    if (w.length === 1 && out.length && out[out.length - 1].init) out[out.length - 1].w += w;
+    else out.push({ w, init: w.length === 1 });
+  }
+  return out.map((o) => o.w).join(' ');
 }
 
 function sameName(a, b) {

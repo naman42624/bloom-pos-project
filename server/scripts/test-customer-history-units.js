@@ -70,6 +70,11 @@ test('guessMapping address beats receiver name', () => {
   const m = guessMapping(['Receiver Address', 'Sender Name', 'Receiver Name', 'To Address']);
   eq(m[0], 'address'); eq(m[1], 'sender_name'); eq(m[2], 'receiver_name'); eq(m[3], 'skip');
 });
+test('sameName dotted initials', () => {
+  assert.strictEqual(sameName('R.K. Sharma', 'RK Sharma'), true);
+  assert.strictEqual(sameName('R.K. Sharma', 'R K Sharma'), true);
+  assert.strictEqual(sameName('R.K. Sharma', 'Neha Sharma'), false);
+});
 test('sameName honorific glued with dot', () => {
   assert.strictEqual(sameName('Mrs.Neha', 'Neha'), true);
   assert.strictEqual(sameName('Dr.Priya Shah', 'priya shah'), true);
