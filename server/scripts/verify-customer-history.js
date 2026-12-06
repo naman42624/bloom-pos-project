@@ -348,11 +348,72 @@ check('import: wrong file type, big files and 10,001 rows are refused in plain w
   const lines = ['Name,Mob'];
   for (let i = 0; i < 10001; i++) lines.push(`P${i},98999${String(i).padStart(5, '0')}`);
   r = await upload(t, Buffer.from(lines.join('\n')), 'big.csv', 'text/csv');
-  assert(r.status === 400 && r.body.message === 'This file has more than 10,000 rows. Split the file into smaller parts and import them one at a time.', `${r.status} ${JSON.stringify(r.body)}`);
+  assert(r.status === 400 && r.body.message === 'This file is too big. Split it into smaller files of up to 10,000 rows and import each one.', `${r.status} ${JSON.stringify(r.body)}`);
   r = await upload(t, Buffer.from('Name,Mob\nCsv Person,9899910030\n'), 'ok.csv', 'text/csv');
   assert(r.status === 201 && r.body.data.sample_rows.length === 1, `csv ${JSON.stringify(r.body)}`);
   const tooBig = await upload(t, Buffer.alloc(5 * 1024 * 1024 + 10, 65), 'huge.csv', 'text/csv');
-  assert(tooBig.status === 400 && /bigger than 5 MB/.test(tooBig.body.message), `huge ${tooBig.status}`);
+  assert(tooBig.status === 400 && tooBig.body.message === 'This file is too big. Split it into smaller files of up to 10,000 rows and import each one.', `huge ${tooBig.status}`);
+});
+
+check('import: undo keeps a created customer that has a recurring order, a request, a saved date, with plain copy', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const buf = await buildXlsx([
+    ['Imp Keep1', '9899910041', 'Imp RK1', 'x', '01/02/2022', 'a'],
+    ['Imp Keep2', '9899910042', 'Imp RK2', 'x', '02/02/2022', 'b'],
+    ['Imp Keep3', '9899910043', 'Imp RK3', 'x', '03/02/2022', 'c'],
+    ['Imp Gone', '9899910044', 'Imp RK4', 'x', '04/02/2022', 'd'],
+  ]);
+  const up = await upload(t, buf, 'verify-imp5.xlsx');
+  const id = up.body.data.import_id;
+  await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  assert((await h.api('POST', `${importsUrl}/${id}/commit`, t, {})).status === 200, 'commit');
+  const k1 = await t4Cust(db, '9899910041'), k2 = await t4Cust(db, '9899910042'), k3 = await t4Cust(db, '9899910043');
+  await db.prepare("INSERT INTO order_requests (customer_id, order_type, items_json, status) VALUES (?, 'pickup', '[]', 'pending')").run(k1.id);
+  await db.prepare("INSERT INTO special_dates (customer_id, label, date) VALUES (?, 'Test', '01-02')").run(k2.id);
+  await db.prepare("INSERT INTO recurring_orders (customer_id, location_id, next_run_date, created_by) VALUES (?, ?, CURRENT_DATE, 1)").run(k3.id, h.TEST_LOCATION_ID);
+  const undo = await h.api('POST', `${importsUrl}/${id}/undo`, t, {});
+  assert(undo.status === 200, JSON.stringify(undo.body));
+  const kept = Object.fromEntries(undo.body.data.customers_kept.map((x) => [x.id, x.reason]));
+  assert(kept[k1.id] === 'has an order', `request: ${JSON.stringify(kept)}`);
+  assert(kept[k2.id] === 'has saved dates', `dates: ${JSON.stringify(kept)}`);
+  assert(kept[k3.id] === 'has an order' && undo.body.data.customers_removed === 1, `removed ${undo.body.data.customers_removed} ${JSON.stringify(kept)}`);
+  await db.prepare('DELETE FROM order_requests WHERE customer_id = ?').run(k1.id);
+  await db.prepare('DELETE FROM special_dates WHERE customer_id = ?').run(k2.id);
+  const old = await h.api('POST', `${importsUrl}/${id}/undo`, t, {});
+  assert(old.status === 409 && old.body.message === 'This import was never saved or was already undone. Open Past imports to check it.', JSON.stringify(old.body));
+});
+
+check('import: a 10,000-row file with distinct phones can be checked (bounded locks)', async () => {
+  const t = await t3Owner();
+  const lines = ['Name,Mob,To,Receiver Phone'];
+  for (let i = 0; i < 10000; i++) lines.push(`P${i},98999${String(i).padStart(5, '0')},R${i},97999${String(i).padStart(5, '0')}`);
+  const t0 = Date.now();
+  const up = await upload(t, Buffer.from(lines.join('\n')), 'verify-imp-big.csv', 'text/csv');
+  assert(up.status === 201, `upload ${up.status} ${JSON.stringify(up.body)}`);
+  const chk = await h.api('POST', `${importsUrl}/${up.body.data.import_id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  console.log(`   (10,000-row check took ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+  assert(chk.status === 200 && Object.values(chk.body.data.counts).reduce((a, b) => a + b, 0) === 10000 && chk.body.data.counts.bad === 0 && chk.body.data.counts.ready > 9900, `check ${chk.status} ${JSON.stringify(chk.body).slice(0, 300)}`);
+});
+
+check('import: CSV dates follow the day-first / month-first choice, phones keep leading zeros', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  for (const [order, want] of [['dmy', '2023-12-11'], ['mdy', '2023-11-12']]) {
+    const up = await upload(t, Buffer.from('Name,Mob,Dt\nImp Csvdate,09899910050,11-12-2023\n'), `verify-imp-${order}.csv`, 'text/csv');
+    const id = up.body.data.import_id;
+    const chk = await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: order });
+    assert(chk.status === 200 && chk.body.data.counts.bad === 0, `check ${JSON.stringify(chk.body)}`);
+    assert((await h.api('POST', `${importsUrl}/${id}/commit`, t, {})).status === 200, 'commit');
+    const sl = await db.prepare("SELECT to_char(slip_date, 'YYYY-MM-DD') AS d, sender_phone_raw FROM customer_slips WHERE import_batch_id = ?").get(id);
+    assert(sl.d === want, `${order}: got ${sl.d}, want ${want}`);
+    assert(sl.sender_phone_raw === '09899910050', `phone ${sl.sender_phone_raw}`);
+    assert((await h.api('POST', `${importsUrl}/${id}/undo`, t, {})).status === 200, 'undo');
+  }
+  const up = await upload(t, Buffer.from('Name,Mob,Dt\nImp Csvdate2,9899910051,2023-01-02\n'), 'verify-imp-iso.csv', 'text/csv');
+  const id = up.body.data.import_id;
+  await h.api('POST', `${importsUrl}/${id}/check`, t, { mapping: up.body.data.mapping, date_order: 'dmy' });
+  await h.api('POST', `${importsUrl}/${id}/commit`, t, {});
+  const sl = await db.prepare("SELECT to_char(slip_date, 'YYYY-MM-DD') AS d FROM customer_slips WHERE import_batch_id = ?").get(id);
+  assert(sl.d === '2023-01-02', `iso got ${sl.d}`);
 });
 
 async function t4Cleanup() {
@@ -363,6 +424,7 @@ async function t4Cleanup() {
   }
   await db.prepare("DELETE FROM customer_slips WHERE import_batch_id IN (SELECT id FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv'))").run();
   await db.prepare("DELETE FROM customer_slip_imports WHERE file_name LIKE 'verify-imp%' OR file_name IN ('ok.csv','big.csv')").run();
+  await db.prepare("DELETE FROM recurring_orders WHERE customer_id IN (SELECT id FROM users WHERE phone LIKE '989991%')").run();
   await db.prepare("DELETE FROM customer_slip_mappings WHERE header_key IN ('cust name|mob|to|deliver at|dt|remarks', 'name|mob')").run();
   if (T4.managerId) await db.prepare('DELETE FROM users WHERE id = ?').run(T4.managerId);
 }

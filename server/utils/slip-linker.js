@@ -18,12 +18,30 @@ async function findCustomerByPhone(db, key) {
   return other || null;
 }
 
+// A bounded set of 1024 locks (never one per number): a big import would otherwise
+// fill the shared lock table. Namespace 61204 is used nowhere else in the server.
+const PHONE_LOCK_NS = 61204;
+async function lockPhoneBucket(db, key) {
+  await db.prepare('SELECT pg_advisory_xact_lock(?::int, (hashtext(?) & 1023)::int)').get(PHONE_LOCK_NS, `slipphone:${key}`);
+}
+
+// Both parties' buckets, lowest first, so two slips can never wait on each other.
+async function lockPhoneBuckets(db, keys) {
+  const buckets = new Set();
+  for (const k of keys.filter(Boolean)) {
+    buckets.add(Number((await db.prepare('SELECT (hashtext(?) & 1023)::int AS b').get(`slipphone:${k}`)).b));
+  }
+  for (const b of [...buckets].sort((x, y) => x - y)) {
+    await db.prepare('SELECT pg_advisory_xact_lock(?::int, ?::int)').get(PHONE_LOCK_NS, b);
+  }
+}
+
 async function resolveParty(db, { name, phoneRaw }, ctx) {
   const { key, extra } = splitPhones(phoneRaw);
   const out = { customerId: null, clash: false, staff: false, created: false, extraPhones: extra };
   if (!key) return out;
   // Two requests with the same new number take turns, so only one creates the customer.
-  await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`slipphone:${key}`);
+  await lockPhoneBucket(db, key);
   const found = await findCustomerByPhone(db, key);
   if (found && found.role !== 'customer') { out.staff = true; return out; }
   if (found) {
@@ -125,6 +143,7 @@ async function findDuplicate(db, values, excludeId) {
 
 // Links, saves the address, then inserts (existingId null) or updates the slip.
 async function writeSlip(db, values, ctx, existing) {
+  await lockPhoneBuckets(db, [splitPhones(values.sender_phone_raw).key, splitPhones(values.receiver_phone_raw).key]);
   const sender = await resolveParty(db, { name: values.sender_name, phoneRaw: values.sender_phone_raw }, ctx);
   const receiver = await resolveParty(db, { name: values.receiver_name, phoneRaw: values.receiver_phone_raw }, ctx);
 

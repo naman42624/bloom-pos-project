@@ -8,7 +8,7 @@ const { SLIP_FIELDS } = require('./slip-columns');
 const { OCCASIONS, guessOccasion } = require('./occasions');
 
 const MAX_ROWS = 10000;
-const TOO_BIG = 'This file has more than 10,000 rows. Split the file into smaller parts and import them one at a time.';
+const TOO_BIG = 'This file is too big. Split it into smaller files of up to 10,000 rows and import each one.';
 const UNDO_DAYS = 30;
 
 const fail = (status, message) => { const e = new Error(message); e.status = status; return e; };
@@ -33,7 +33,7 @@ async function readSheet(buffer, fileName) {
   const wb = new ExcelJS.Workbook();
   try {
     if (name.endsWith('.xlsx')) await wb.xlsx.load(buffer);
-    else if (name.endsWith('.csv')) await wb.csv.read(Readable.from([buffer]));
+    else if (name.endsWith('.csv')) await wb.csv.read(Readable.from([buffer]), { map: (v) => v });  // raw text: dates and phones reach our own parser untouched
     else throw fail(400, 'Please choose an Excel file (.xlsx) or a CSV file.');
   } catch (e) {
     if (e.status) throw e;
@@ -145,11 +145,21 @@ async function commitImport(tx, importId, ctx) {
 const canUndo = (imp) => imp.status === 'done' && imp.committed_at
   && Date.now() - new Date(imp.committed_at).getTime() <= UNDO_DAYS * 86400000;
 
+// Tables that hold a customer's own orders or standing orders; some may not exist everywhere.
+async function usedByOrderTables(tx, id) {
+  for (const table of ['recurring_orders', 'pre_orders', 'order_requests']) {
+    const there = await tx.prepare("SELECT 1 AS ok FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = 'customer_id'").get(table);
+    if (!there) continue;
+    if (Number((await tx.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE customer_id = ?`).get(id)).n) > 0) return true;
+  }
+  return false;
+}
+
 async function undoImport(tx, importId) {
   const imp = await tx.prepare('SELECT * FROM customer_slip_imports WHERE id = ? FOR UPDATE').get(importId);
   if (!imp) throw fail(404, 'That import was not found.');
-  if (imp.status !== 'done') throw fail(409, 'This import cannot be undone.');
-  if (!canUndo(imp)) throw fail(409, `Imports can only be undone for ${UNDO_DAYS} days.`);
+  if (imp.status !== 'done') throw fail(409, 'This import was never saved or was already undone. Open Past imports to check it.');
+  if (!canUndo(imp)) throw fail(409, "This import is more than 30 days old, so it can't be undone. Edit or delete its slips one by one instead.");
 
   const slips = await tx.prepare('SELECT id, created_address_id FROM customer_slips WHERE import_batch_id = ?').all(importId);
   await tx.prepare('DELETE FROM customer_slips WHERE import_batch_id = ?').run(importId);
@@ -173,6 +183,8 @@ async function undoImport(tx, importId) {
     if (!u) continue;
     let reason = null;
     if (Number((await tx.prepare('SELECT COUNT(*) AS n FROM sales WHERE customer_id = ? OR sender_customer_id = ? OR receiver_customer_id = ?').get(id, id, id)).n) > 0) reason = 'has an order';
+    else if (await usedByOrderTables(tx, id)) reason = 'has an order';
+    else if (Number((await tx.prepare('SELECT COUNT(*) AS n FROM special_dates WHERE customer_id = ?').get(id)).n) > 0) reason = 'has saved dates';
     else if (Number((await tx.prepare('SELECT COUNT(*) AS n FROM customer_slips WHERE sender_customer_id = ? OR receiver_customer_id = ?').get(id, id)).n) > 0) reason = 'has other slips';
     else if (Number(u.credit_balance || 0) !== 0 || Number((await tx.prepare('SELECT COUNT(*) AS n FROM credit_payments WHERE customer_id = ?').get(id)).n) > 0) reason = 'has dues';
     else if (Number((await tx.prepare('SELECT COUNT(*) AS n FROM customer_addresses WHERE customer_id = ?').get(id)).n) > 0) reason = 'has addresses added outside this import';

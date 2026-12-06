@@ -88,7 +88,7 @@ router.delete('/slips/:id', async (req, res, next) => {
 
 // ---- Excel / CSV import ----
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
-const TOO_LARGE = 'This file is bigger than 5 MB. Split the file into smaller parts and import them one at a time.';
+const TOO_LARGE = 'This file is too big. Split it into smaller files of up to 10,000 rows and import each one.';
 const uploadFile = (req, res, next) => upload.single('file')(req, res, (err) => {
   if (err && err.code === 'LIMIT_FILE_SIZE') return fail(res, 400, TOO_LARGE);
   return err ? next(err) : next();
