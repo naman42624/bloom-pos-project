@@ -113,7 +113,8 @@ export default function ReminderSettingsScreen() {
         <Text style={styles.desc}>A customer with 2 or more orders and none for this long shows under Gone quiet. Use 1 to 36.</Text>
 
         <Text style={styles.section}>WhatsApp messages</Text>
-        <Text style={styles.desc}>Words in curly brackets are filled in for you: {'{sender}'} {'{receiver}'} {'{relation}'} {'{occasion}'} {'{date}'} {'{shop}'}</Text>
+        <Text style={styles.desc}>Words in curly brackets are filled in for you: {'{sender}'} {'{receiver}'} {'{relation}'} {'{occasion}'} {'{date}'} {'{shop}'} {'{receiver_part}'}</Text>
+        <Text style={styles.desc}>{'{receiver_part}'} is "Neha's mother's " when the flowers went to someone else, and blank when they did not.</Text>
         {TEMPLATE_ROWS.map(([k, , label]) => (
           <View key={k} style={styles.tplBlock}>
             <Input label={label} value={tpl[k]} onChangeText={(t) => { setTpl((p) => ({ ...p, [k]: t })); setError(null); }} multiline numberOfLines={3} autoCapitalize="sentences" maxLength={500} />

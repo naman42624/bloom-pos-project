@@ -193,7 +193,12 @@ router.put('/customer/:id/main-name', guard(async (req, res) => {
     if (hit) chosen = hit.name;
   }
   if (!chosen) return fail(res, 400, 'Pick one of the names shown.');
-  if (chosen !== u.name) await db.prepare('UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(chosen, u.id);
+  if (chosen !== u.name) {
+    await db.prepare('UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(chosen, u.id);
+    await db.prepare(`INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+      VALUES ('customer', ?, ?, 'customer_renamed', ?, ?, CURRENT_TIMESTAMP)`)
+      .run(u.id, req.user.id, JSON.stringify({ name: u.name }), JSON.stringify({ name: chosen, via: 'main_name' }));
+  }
   res.json({ success: true, data: { id: u.id, name: chosen } });
 }));
 

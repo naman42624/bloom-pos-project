@@ -78,7 +78,7 @@ async function buildHistoryFilters(db, q) {
       const st = await loadSettings(db);
       const cutoff = subtractMonths(todayStr(), st.quietMonths);
       const lastOrders = `SELECT cid FROM (
-          SELECT sender_customer_id AS cid, slip_date AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL AND slip_date IS NOT NULL
+          SELECT sender_customer_id AS cid, CASE WHEN COALESCE(year_unknown, 0) = 0 THEN slip_date END AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL AND slip_date IS NOT NULL
           UNION ALL
           SELECT COALESCE(sender_customer_id, customer_id) AS cid, ${SHOP_DAY} AS d FROM sales
             WHERE ${ORDER_RULE_SQL} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL
@@ -100,10 +100,15 @@ async function buildHistoryFilters(db, q) {
 router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff', 'delivery_partner'), async (req, res, next) => {
   try {
     const db = await getAsyncDb();
-    const { search, limit = 50, offset = 0, sort = 'name_asc', has_due } = req.query;
+    // The history filters and sorts are for owner and manager only. Other roles get the list exactly as before.
+    const privileged = ['owner', 'manager'].includes(req.user.role);
+    const query = privileged ? req.query : { ...req.query, deep: undefined, occasion: undefined, month: undefined, last_order: undefined, needs_review: undefined };
+    const { search, limit = 50, offset = 0, has_due } = query;
+    let sort = query.sort || 'name_asc';
+    if (!privileged && (sort === 'orders_desc' || sort === 'last_order_desc')) sort = 'name_asc';
 
     // Optional deeper filters. Without any of them the SQL below is exactly what it always was.
-    const extra = await buildHistoryFilters(db, req.query);
+    const extra = await buildHistoryFilters(db, query);
 
     let baseSql = `
       WITH registered AS (
@@ -149,7 +154,7 @@ router.get('/', authenticate, authorize('owner', 'manager', 'employee', 'counter
     }
 
     if (search) {
-      const deep = String(req.query.deep) === '1';
+      const deep = String(query.deep) === '1';
       const searchClause = deep
         ? ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ? OR id IN (${DEEP_SEARCH_IDS}))`
         : ` AND (name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)`;

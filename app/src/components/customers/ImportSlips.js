@@ -141,6 +141,7 @@ export default function ImportSlips({ onOpenReview, onImported }) {
             {!hasWho ? <Text style={styles.error}>Pick at least one name or phone column.</Text> : null}
             {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
             <Button title="Check rows" size="lg" loading={busy} disabled={!hasWho} onPress={runCheck} />
+            {busy ? <Text style={styles.sub}>Checking a big file can take 2–3 minutes. Keep this page open.</Text> : null}
             <Button title="Choose a different file" variant="ghost" onPress={reset} />
             <FieldPicker visible={pickFor !== null} current={pickFor !== null ? (mapping[pickFor] || 'skip') : 'skip'}
               onClose={() => setPickFor(null)} onPick={(f) => { setMapping((m) => ({ ...m, [pickFor]: f })); setPickFor(null); }} />
@@ -160,7 +161,7 @@ export default function ImportSlips({ onOpenReview, onImported }) {
                   </View>
                 ))}
               </View>
-              {check.occasion_guessed_count ? <Text style={styles.sub}>{check.occasion_guessed_count} occasions were guessed from the card message.</Text> : null}
+              {check.occasion_guessed_count ? <Text style={styles.sub}>{check.occasion_guessed_count} {Number(check.occasion_guessed_count) === 1 ? 'occasion was' : 'occasions were'} guessed from the card message.</Text> : null}
               {(check.bad_rows || []).length ? (
                 <View style={styles.badBox}>
                   <Text style={styles.sectionLabel}>Rows that could not be read</Text>
@@ -172,6 +173,7 @@ export default function ImportSlips({ onOpenReview, onImported }) {
               ) : null}
               {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
               <Button title={`Import ${s.import_now} now · review ${s.review_later} later`} size="lg" loading={busy} disabled={s.import_now === 0} onPress={runImport} />
+              {busy ? <Text style={styles.sub}>Saving a big file can take 2–3 minutes. Keep this page open.</Text> : null}
               <Button title="Back to the columns" variant="ghost" onPress={() => setStep('map')} />
             </View>
           );

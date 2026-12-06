@@ -122,6 +122,7 @@ function prepareSlipInput(body, nowYear = new Date().getFullYear(), dateOrder = 
     if (occasion === 'other') {
       occasionLabel = txt(b.occasion_label) || null;
       occasionYearly = isYearly('other', b.occasion_yearly) ? 1 : 0;
+      if (occasionYearly && !occasionLabel) return { error: 'Type what the occasion is, or switch off Every year.' };
     } else {
       occasionYearly = isYearly(occasion, 0) ? 1 : 0;
     }
@@ -223,6 +224,9 @@ async function resolveClash(db, slipId, party, choice, userId) {
       }
       if (u && u.name !== slipName) {
         await db.prepare('UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(slipName, customerId);
+        await db.prepare(`INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+          VALUES ('customer', ?, ?, 'customer_renamed', ?, ?, CURRENT_TIMESTAMP)`)
+          .run(customerId, userId || null, JSON.stringify({ name: u.name }), JSON.stringify({ name: slipName, via: 'slip_resolve', slip_id: slipId }));
         if (slip.import_batch_id) {
           const b = await db.prepare('SELECT renamed_json FROM customer_slip_imports WHERE id = ?').get(slip.import_batch_id);
           const list = Array.isArray(b && b.renamed_json) ? b.renamed_json : [];

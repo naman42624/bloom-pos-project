@@ -206,7 +206,7 @@ async function goneQuiet(db, { today, months }) {
   const cutoff = subtractMonths(today, months);
   const rows = await db.prepare(`SELECT u.id AS customer_id, u.name, u.phone, o.orders, o.last_order FROM (
       SELECT cid, COUNT(*) AS orders, MAX(d) AS last_order FROM (
-        SELECT sender_customer_id AS cid, slip_date AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL
+        SELECT sender_customer_id AS cid, CASE WHEN COALESCE(year_unknown, 0) = 0 THEN slip_date END AS d FROM customer_slips WHERE sender_customer_id IS NOT NULL
         UNION ALL
         SELECT COALESCE(sender_customer_id, customer_id) AS cid, COALESCE(scheduled_date, ((created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)::date) AS d
           FROM sales WHERE ${ORDER_RULE} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL

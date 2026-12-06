@@ -88,6 +88,12 @@ test('missingYear', () => {
   assert.strictEqual(load.missingYear(undefined, 'diwali', 2026), 2026);
 });
 
+test('slipFormProblem: Other with Every year needs a label', () => {
+  const base = { sender_name: 'A', occasion: 'other', occasion_yearly: true, occasion_label: ' ' };
+  assert.strictEqual(sf.slipFormProblem(base), 'Type what the occasion is, or switch off Every year.');
+  assert.strictEqual(sf.slipFormProblem({ ...base, occasion_label: 'Pet day' }), null);
+  assert.strictEqual(sf.slipFormProblem({ ...base, occasion_yearly: false }), null);
+});
 test('slipFormProblem: an empty form gets the exact server copy', () => {
   const copy = 'Type at least a name or phone number for the sender or the receiver.';
   assert.strictEqual(sf.slipFormProblem({}), copy);

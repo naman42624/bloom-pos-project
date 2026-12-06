@@ -7,6 +7,8 @@ export const EMPTY_SLIP_COPY = 'Type at least a name or phone number for the sen
 export const BAD_AMOUNT_COPY = 'Amount must be a number, like 1800.';
 
 // Returns plain-language copy, or null when the slip can be saved.
+export const OTHER_LABEL_COPY = 'Type what the occasion is, or switch off Every year.';
+
 export function slipFormProblem(f) {
   const x = f || {};
   if (!t(x.sender_name) && !t(x.sender_phone) && !t(x.receiver_name) && !t(x.receiver_phone)) return EMPTY_SLIP_COPY;
@@ -14,6 +16,7 @@ export function slipFormProblem(f) {
     const n = Number(t(x.amount));
     if (!Number.isFinite(n) || n < 0) return BAD_AMOUNT_COPY;
   }
+  if (x.occasion === 'other' && x.occasion_yearly && !t(x.occasion_label)) return OTHER_LABEL_COPY;
   return null;
 }
 

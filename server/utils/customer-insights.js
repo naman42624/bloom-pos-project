@@ -14,7 +14,7 @@ async function loadInsights(db) {
 
   // One row per customer: every order as sender (slips plus qualifying sales).
   const per = await db.prepare(`SELECT cid, COUNT(*) AS orders, MAX(d) AS last_order, COALESCE(SUM(amt) FILTER (WHERE is_sale), 0) AS spent_sales FROM (
-      SELECT sender_customer_id AS cid, slip_date AS d, 0 AS amt, false AS is_sale FROM customer_slips WHERE sender_customer_id IS NOT NULL
+      SELECT sender_customer_id AS cid, CASE WHEN COALESCE(year_unknown, 0) = 0 THEN slip_date END AS d, 0 AS amt, false AS is_sale FROM customer_slips WHERE sender_customer_id IS NOT NULL
       UNION ALL
       SELECT COALESCE(sender_customer_id, customer_id) AS cid, ${LOCAL_DATE} AS d, grand_total AS amt, true AS is_sale
         FROM sales WHERE ${ORDER_RULE} AND COALESCE(sender_customer_id, customer_id) IS NOT NULL

@@ -20,6 +20,7 @@ import useSubmitGuard from '../hooks/useSubmitGuard';
 import OldDuesCard, { EMPTY_DUES, duesAmountError, takeNowSummary } from '../components/OldDuesCard';
 import CollectDuesSheet from '../components/CollectDuesSheet';
 import OpenRegisterSheet from '../components/OpenRegisterSheet';
+import { OTHER_LABEL_COPY } from '../utils/slipForm';
 import { appAlert } from '../utils/alert';
 
 const CHANNELS = [
@@ -416,6 +417,11 @@ export default function LogOrderScreen({ navigation, route }) {
 
   const handleSave = async () => {
     if (!canSave) return;
+
+    if (occasion.occasion === 'other' && occasion.occasion_yearly && !String(occasion.occasion_label || '').trim()) {
+      showAlert('One more thing', OTHER_LABEL_COPY);
+      return;
+    }
 
     // A payment is being recorded — validate the amount, and if it's cash, the physical
     // register must be open before we let this write happen (only cash writes affect

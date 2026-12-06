@@ -11,7 +11,9 @@ function splitPhones(raw) {
   const parts = String(raw == null ? '' : raw)
     .split(/[\/,;&\n]+|\s+or\s+/i)
     .map((s) => s.trim())
-    .filter((s) => /\d/.test(s));
+    .filter((s) => /\d/.test(s))
+    // Two numbers typed with only a space between them: a part with 20+ digits is cut at its spaces.
+    .flatMap((s) => (s.replace(/\D/g, '').length >= 20 ? s.split(/\s+/).filter((t) => /\d/.test(t)) : [s]));
   if (!parts.length) return { key: '', extra: [] };
   return { key: phoneKey(parts[0]), extra: parts.slice(1) };
 }

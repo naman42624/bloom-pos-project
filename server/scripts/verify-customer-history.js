@@ -969,6 +969,93 @@ async function t8Cleanup() {
   const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') = '9899400001'").all()).map((x) => x.id);
   for (const id of ids) { await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id); await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {}); }
 }
-async function allCleanup() { await t8Cleanup(); await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
+
+// ---- Final review fixes ----
+const FF = { ids: [] };
+async function ffCleanup() {
+  const db = await getDb();
+  const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '98995000%' OR name LIKE 'Ff %'").all()).map((x) => x.id);
+  for (const id of ids) {
+    await db.prepare('DELETE FROM customer_slips WHERE sender_customer_id = ? OR receiver_customer_id = ?').run(id, id).catch(() => {});
+    await db.prepare('DELETE FROM audit_logs WHERE entity_type = ? AND entity_id = ?').run('customer', id).catch(() => {});
+    await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id).catch(() => {});
+    await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {});
+  }
+  await db.prepare("DELETE FROM customer_slips WHERE sender_name LIKE 'Ff %'").run().catch(() => {});
+  for (const id of FF.ids) {
+    for (const tb of ['payments', 'production_tasks', 'sale_items']) await db.prepare(`DELETE FROM ${tb} WHERE sale_id = ?`).run(id).catch(() => {});
+    await db.prepare('DELETE FROM sales WHERE id = ?').run(id).catch(() => {});
+  }
+}
+check('final: year-unknown-only customer is not Gone quiet with a year-2000 date, and the filter agrees with the sort', async () => {
+  const t = await t3Owner();
+  const s = (d) => h.api('POST', slipsUrl, t, { sender_name: 'Ff Unknown', sender_phone: '9899500001', receiver_name: 'Ff Who', date: d, year_unknown: true });
+  assert((await s('10/1')).status === 201 && (await s('12/3')).status === 201, 'two slips');
+  const q = await h.api('GET', '/customer-history/quiet', t);
+  assert(!q.body.data.items.find((i) => i.name === 'Ff Unknown'), `in quiet: ${JSON.stringify(q.body.data.items.filter((i) => i.name === 'Ff Unknown'))}`);
+  assert(!q.body.data.items.some((i) => String(i.last_order).startsWith('2000')), 'a year-2000 last order is listed');
+  const f = await h.api('GET', '/customers?search=Ff%20Unknown&last_order=quiet', t);
+  assert(f.status === 200 && !f.body.data.some((c) => c.name === 'Ff Unknown'), 'quiet filter lists it');
+  const srt = await h.api('GET', '/customers?search=Ff%20Unknown&sort=last_order_desc', t);
+  const row = srt.body.data.find((c) => c.name === 'Ff Unknown');
+  assert(row && row.last_order_date == null, `sort row ${JSON.stringify(row)}`);
+  const ins = await h.api('GET', '/customer-history/insights', t);
+  assert(ins.status === 200, `insights ${ins.status}`);
+});
+check('final: rider and counter staff cannot use the history params', async () => {
+  const t = await t3Owner(); await t7Setup();
+  const rt = t7Token(T7.riderId);
+  const a = await h.api('GET', '/customers?search=zebrafinch&deep=1', rt);
+  const b = await h.api('GET', '/customers?search=zebrafinch', rt);
+  assert(a.status === 200 && JSON.stringify(a.body.data) === JSON.stringify(b.body.data), 'deep changed the rider result');
+  assert(!a.body.data.some((c) => c.id === T7.sender), 'rider found a card-message hit');
+  const c = await h.api('GET', '/customers?search=Pf%20&limit=100&last_order=quiet&sort=orders_desc', rt);
+  const d = await h.api('GET', '/customers?search=Pf%20&limit=100', rt);
+  assert(c.status === 200 && JSON.stringify(c.body.data) === JSON.stringify(d.body.data) && c.body.total === d.body.total, 'filters changed the rider result');
+  const own = await h.api('GET', '/customers?search=zebrafinch&deep=1', t);
+  assert(own.body.data.some((x) => x.id === T7.sender), 'owner deep search broke');
+});
+check('final: Other with Every year needs a label on slips; orders just do not repeat', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  let r = await h.api('POST', slipsUrl, t, { sender_name: 'Ff Other', sender_phone: '9899500002', occasion: 'other', occasion_yearly: true });
+  assert(r.status === 400 && r.body.message === 'Type what the occasion is, or switch off Every year.', JSON.stringify(r.body));
+  r = await h.api('POST', slipsUrl, t, { sender_name: 'Ff Other', sender_phone: '9899500002', occasion: 'other', occasion_label: 'Pet day', occasion_yearly: true });
+  assert(r.status === 201, `with label ${r.status}`);
+  r = await h.api('POST', slipsUrl, t, { sender_name: 'Ff Other', sender_phone: '9899500002', occasion: 'other' });
+  assert(r.status === 201, `without yearly ${r.status}`);
+  const sale = await t8Sale(t, { occasion: 'other', occasion_label: '   ', occasion_yearly: 1 });
+  assert(sale.status === 201, `sale ${sale.status} ${JSON.stringify(sale.body)}`);
+  FF.ids.push(sale.body.data.id);
+  const row = await db.prepare('SELECT occasion, occasion_yearly FROM sales WHERE id = ?').get(sale.body.data.id);
+  assert(row.occasion === 'other' && Number(row.occasion_yearly) === 0, JSON.stringify(row));
+});
+check('final: renaming a customer writes an audit row', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const cid = await t5Cust(db, 'Ff Audit', '9899500003');
+  const base = Number((await db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE entity_type = 'customer' AND entity_id = ? AND action = 'customer_renamed'").get(cid)).n);
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Ff Zed Person', sender_phone: '9899500003', resolve: { sender: 'rename' } });
+  assert(r.status === 201, `slip ${r.status}`);
+  let row = await db.prepare("SELECT previous_state, new_state FROM audit_logs WHERE entity_type = 'customer' AND entity_id = ? AND action = 'customer_renamed' ORDER BY id DESC LIMIT 1").get(cid);
+  assert(row && JSON.stringify(row.previous_state).includes('Ff Audit') && JSON.stringify(row.new_state).includes('Ff Zed Person'), `resolve audit ${JSON.stringify(row)}`);
+  await h.api('POST', slipsUrl, t, { sender_name: 'Ff Alt', sender_phone: '9899500003', resolve: { sender: 'keep' } });
+  await h.api('POST', slipsUrl, t, { sender_name: 'Ff Alt', sender_phone: '9899500003', receiver_name: 'Ff R', resolve: { sender: 'keep' } });
+  const ok = await h.api('PUT', `${chUrl}/customer/${cid}/main-name`, t, { name: 'Ff Alt' });
+  assert(ok.status === 200, `main-name ${ok.status}`);
+  const n = Number((await db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE entity_type = 'customer' AND entity_id = ? AND action = 'customer_renamed'").get(cid)).n);
+  assert(n === base + 2, `audit rows ${n} vs ${base}`);
+  row = await db.prepare("SELECT previous_state, new_state FROM audit_logs WHERE entity_type = 'customer' AND entity_id = ? ORDER BY id DESC LIMIT 1").get(cid);
+  assert(JSON.stringify(row.new_state).includes('Ff Alt'), `main-name audit ${JSON.stringify(row)}`);
+});
+check('final: a typed 20-digit run is two numbers, no 20-digit customer is created', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const r = await h.api('POST', slipsUrl, t, { sender_name: 'Ff Two', sender_phone: '9899500004 9899500005', receiver_name: 'Ff Rcv' });
+  assert(r.status === 201, `slip ${r.status}`);
+  const bad = await db.prepare("SELECT id FROM users WHERE role = 'customer' AND length(regexp_replace(phone, '\\D', '', 'g')) >= 20").all();
+  assert(bad.length === 0, 'a 20-digit customer exists');
+  const u = await db.prepare("SELECT phone FROM users WHERE role = 'customer' AND name = 'Ff Two'").get();
+  assert(u && /9899500004/.test(u.phone), `phone ${JSON.stringify(u)}`);
+});
+
+async function allCleanup() { await ffCleanup(); await t8Cleanup(); await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
 
 h.run({ cleanup: allCleanup });

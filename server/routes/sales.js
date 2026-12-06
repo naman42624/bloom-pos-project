@@ -2168,6 +2168,8 @@ router.post(
         occasionToStore = req.body.occasion;
         if (occasionToStore === 'other') occasionLabelToStore = String(req.body.occasion_label || '').trim().slice(0, 60) || null;
         occasionYearlyToStore = isYearly(occasionToStore, req.body.occasion_yearly) ? 1 : 0;
+        // Other with Every year needs a label; never block the order, just do not repeat it yearly.
+        if (occasionToStore === 'other' && !occasionLabelToStore) occasionYearlyToStore = 0;
       }
       // Buyer GSTIN (optional, for a business customer who wants a GST bill)
       const buyerGstin = req.body.buyer_gstin ? String(req.body.buyer_gstin).trim().toUpperCase() : null;

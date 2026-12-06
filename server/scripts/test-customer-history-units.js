@@ -18,6 +18,9 @@ test('phoneKey landline with 0', () => eq(phoneKey('0172 2345678'), '1722345678'
 test('phoneKey short number kept', () => eq(phoneKey('12345'), '12345'));
 test('phoneKey no digits', () => eq(phoneKey('abc'), ''));
 test('splitPhones two numbers', () => eq(splitPhones('9876543210 / 9123456789'), { key: '9876543210', extra: ['9123456789'] }));
+test('splitPhones two numbers with only a space', () => eq(splitPhones('9876543210 9123456789'), { key: '9876543210', extra: ['9123456789'] }));
+test('splitPhones one number with a space stays one', () => eq(splitPhones('98765 43210'), { key: '9876543210', extra: [] }));
+test('splitPhones +91 with spaces stays one', () => eq(splitPhones('+91 98765 43210'), { key: '9876543210', extra: [] }));
 
 test('PHONE_KEY_SQL matches phoneKey in the database', async () => {
   if (!process.env.DATABASE_URL) { console.log('  (skipped: DATABASE_URL unset)'); return; }
