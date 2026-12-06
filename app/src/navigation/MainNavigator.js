@@ -22,6 +22,7 @@ import ProfileScreen from '../screens/ProfileScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import QuickSaleTilesScreen from '../screens/QuickSaleTilesScreen';
 import BillSettingsScreen from '../screens/BillSettingsScreen';
+import ReminderSettingsScreen from '../screens/ReminderSettingsScreen';
 import DataManagementScreen from '../screens/DataManagementScreen';
 
 // Phase 2 — Inventory
@@ -351,6 +352,7 @@ function CustomersStack() {
   return (
     <Stack.Navigator screenOptions={stackScreenOptions}>
       <Stack.Screen name="CustomersList" component={CustomersScreen} options={{ title: 'Customers' }} />
+      <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="CustomerDetail" component={CustomerDetailScreen} options={{ title: 'Customer' }} />
       <Stack.Screen
         name="CustomerForm"
@@ -380,6 +382,7 @@ function ProfileStack() {
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
+      <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="ExpenseItem" component={ExpenseItemScreen} options={{ title: 'Expense item' }} />
       <Stack.Screen name="ShoppingMoneyBack" component={ShoppingMoneyBackScreen} options={{ title: 'Shopping money' }} />
       <Stack.Screen name="RiderKm" component={RiderKmScreen} options={({ route }) => ({ title: route.params?.name ? `${route.params.name} · Km` : 'Km account' })} />
@@ -619,6 +622,7 @@ function MoreStack() {
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
+      <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="DataManagement" component={DataManagementScreen} options={{ title: 'Data Management' }} />
       <Stack.Screen name="SaleDetail" component={SaleDetailScreen} options={{ title: 'Sale Details' }} />
       <Stack.Screen name="RefundSale" component={RefundSaleScreen} options={{ title: 'Refund' }} />

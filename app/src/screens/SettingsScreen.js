@@ -56,6 +56,8 @@ const BILL_KEYS = ['bill_round_off', 'bill_legal_name', 'bill_pan', 'bill_terms'
   'invoice_series_mode', 'invoice_prefix', 'credit_note_prefix',
   // Edited with the Quick sale buttons
   'quick_sale_label', 'quick_sale_hsn'];
+// Edited on their own screen (ReminderSettingsScreen)
+const REMINDER_KEYS = ['reminder_lead_days', 'gone_quiet_months', 'reminder_template_sender', 'reminder_template_receiver', 'reminder_template_quiet', 'festival_dates'];
 
 const CASH_MODE_OPTIONS = [
   {
@@ -200,9 +202,11 @@ export default function SettingsScreen() {
 
   const hasChanges = Object.keys(editedValues).length > 0;
   const sortedKeys = Object.keys(settings)
-    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'rider_km_required' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !LIMIT_KEYS.includes(k))
+    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'rider_km_required' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !REMINDER_KEYS.includes(k) && !LIMIT_KEYS.includes(k))
     // One "Bill and GST" row stands for every bill setting
     .concat(settings.bill_round_off ? ['bill_round_off'] : [])
+    // One "Customer reminders" row stands for every reminder setting
+    .concat(['customer_reminders'])
     .sort();
 
   const handlePrefToggle = async (key, currentValue) => {
@@ -526,6 +530,25 @@ export default function SettingsScreen() {
                   <View style={{ flex: 1 }}>
                     <Text style={styles.settingLabel}>Bill and GST</Text>
                     <Text style={styles.settingDesc}>What the printed bill shows, GST rates, HSN codes and bill numbers</Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              );
+            }
+
+            if (key === 'customer_reminders') {
+              if (!isOwner) return null;
+              return (
+                <TouchableOpacity
+                  key={key}
+                  style={[styles.settingRow, { flexDirection: 'row', alignItems: 'center', minHeight: 56 }]}
+                  onPress={() => navigation.navigate('ReminderSettings')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Customer reminders"
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.settingLabel}>Customer reminders</Text>
+                    <Text style={styles.settingDesc}>When birthday and festival reminders show, the WhatsApp wording, and festival dates</Text>
                   </View>
                   <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
                 </TouchableOpacity>

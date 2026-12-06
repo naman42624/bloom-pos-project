@@ -17,6 +17,8 @@ const app = loadModule(path.join(__dirname, '../src/utils/occasions.js'));
 const names = loadModule(path.join(__dirname, '../src/utils/customerNames.js'));
 const server = require('../../server/utils/occasions.js');
 const serverNames = require('../../server/utils/customer-names.js');
+const msgs = loadModule(path.join(__dirname, '../src/utils/reminderMessages.js'));
+const serverMsgs = require('../../server/utils/reminder-messages.js');
 
 const tests = [];
 const test = (n, f) => tests.push({ n, f });
@@ -50,6 +52,23 @@ test('savedAsText', () => {
   assert.strictEqual(names.savedAsText('', 'Neha'), null);
   assert.strictEqual(names.savedAsText(null, 'Neha'), null);
   assert.strictEqual(names.savedAsText('Priya Kapoor', ''), null);
+});
+
+test('app DEFAULT_TEMPLATES deep-equal the server defaults', () => {
+  assert.deepStrictEqual(msgs.DEFAULT_TEMPLATES, serverMsgs.DEFAULT_TEMPLATES);
+});
+test('app fillTemplate gives the same strings as the server', () => {
+  const vars = [
+    { sender: 'Priya', receiver: 'Neha', relation: 'wife', occasion: 'Birthday', date: '11 Dec', shop: 'Petal' },
+    { sender: 'Priya', receiver: '', relation: '', occasion: 'Anniversary', date: '3 Jan', shop: 'Petal' },
+    { sender: 'Priya', receiver: 'Neha', occasion: 'Birthday', date: '', shop: 'Petal' },
+    {}, null,
+  ];
+  for (const t of [...Object.values(serverMsgs.DEFAULT_TEMPLATES), 'Hi {sender} {unknown} , ok  {date}']) {
+    for (const v of vars) assert.strictEqual(msgs.fillTemplate(t, v), serverMsgs.fillTemplate(t, v), `${t} / ${JSON.stringify(v)}`);
+  }
+  assert.strictEqual(msgs.fillTemplate(msgs.DEFAULT_TEMPLATES.sender, vars[0]),
+    "Hi Priya, wife's Birthday is coming up on 11 Dec. Would you like us to prepare flowers again? – Petal");
 });
 
 let failed = 0;

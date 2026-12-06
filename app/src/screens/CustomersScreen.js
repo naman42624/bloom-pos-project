@@ -8,6 +8,8 @@ import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import CollectDuesSheet from '../components/CollectDuesSheet';
+import HubTabs from '../components/customers/HubTabs';
+import RemindersTab from '../components/customers/RemindersTab';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
 const CAN_COLLECT_ROLES = ['owner', 'manager', 'employee', 'counter_staff'];
@@ -17,6 +19,17 @@ const LIMIT = 20;
 export default function CustomersScreen({ navigation, route }) {
   const { user, activeLocation } = useAuth();
   const canCollect = CAN_COLLECT_ROLES.includes(user?.role);
+  // Only owner and manager get the four tabs; counter staff keep exactly the list below.
+  const isOwner = user?.role === 'owner';
+  const hasHub = isOwner || user?.role === 'manager';
+  const [tab, setTab] = useState(route?.params?.tab || 'customers');
+  useEffect(() => {
+    if (route?.params?.tab) setTab(route.params.tab);
+  }, [route?.params?.tab]);
+  // The dashboard's "Collect dues" row always lands on the list.
+  useEffect(() => {
+    if (route?.params?.dueToken) setTab('customers');
+  }, [route?.params?.dueToken]);
   // Opened from the dashboard's "Collect dues": only customers who owe, highest first.
   const dueOnly = !!route?.params?.dueOnly;
   const [customers, setCustomers] = useState([]);
@@ -210,7 +223,7 @@ export default function CustomersScreen({ navigation, route }) {
     return null;
   };
 
-  return (
+  const customersView = (
     <View style={styles.container}>
       {/* Search & Filter Header */}
       <View style={styles.headerContainer}>
@@ -318,6 +331,20 @@ export default function CustomersScreen({ navigation, route }) {
       <TouchableOpacity style={styles.fab} onPress={() => navigation.navigate('CustomerForm')}>
         <Ionicons name="person-add" size={24} color={Colors.white} />
       </TouchableOpacity>
+    </View>
+  );
+
+  if (!hasHub) return customersView;
+  return (
+    <View style={styles.container}>
+      <HubTabs tab={tab} onChange={setTab} />
+      {tab === 'reminders' ? <RemindersTab isOwner={isOwner} navigation={navigation} /> : null}
+      {tab === 'customers' ? customersView : null}
+      {tab === 'insights' || tab === 'add' ? (
+        <View style={styles.centered}>
+          <Text style={styles.emptyText}>This part is not ready yet.</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
