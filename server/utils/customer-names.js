@@ -3,7 +3,7 @@ const HONORIFICS = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'shri', 'smt']);
 function cleanName(s) {
   const words = String(s == null ? '' : s)
     .toLowerCase()
-    .replace(/\./g, '')
+    .replace(/\./g, ' ')
     .split(/\s+/)
     .filter(Boolean)
     .filter((w) => !HONORIFICS.has(w) && w !== 'ji');

@@ -9,8 +9,8 @@ function headerKey(headers) {
 const RULES = [
   ['receiver_phone', /(receiver|recipient|\bto\b)\W*(phone|mob|mobile|no|contact)/],
   ['sender_phone', /phone|\bmob|mobile|contact|whatsapp|\bcell\b/],
-  ['receiver_name', /receiver|recipient|\bto\b|send\s*to/],
   ['address', /address|\baddr|deliver\w*\s*at|location|\barea\b/],
+  ['receiver_name', /receiver|recipient|\bto\b|send\s*to/],
   ['relation', /relation/],
   ['occasion', /occasion|event|reason/],
   ['date', /date|\bdt\b|\bday\b/],

@@ -66,6 +66,15 @@ test('empty and year pivot', () => {
 test('guessMapping', () => eq(guessMapping(['Cust Name', 'Mob', 'To', 'Deliver at', 'Dt', 'Remarks', 'Rate']),
   { 0: 'sender_name', 1: 'sender_phone', 2: 'receiver_name', 3: 'address', 4: 'date', 5: 'card_message', 6: 'amount' }));
 
+test('guessMapping address beats receiver name', () => {
+  const m = guessMapping(['Receiver Address', 'Sender Name', 'Receiver Name', 'To Address']);
+  eq(m[0], 'address'); eq(m[1], 'sender_name'); eq(m[2], 'receiver_name'); eq(m[3], 'skip');
+});
+test('sameName honorific glued with dot', () => {
+  assert.strictEqual(sameName('Mrs.Neha', 'Neha'), true);
+  assert.strictEqual(sameName('Dr.Priya Shah', 'priya shah'), true);
+});
+
 const vars = { sender: 'Neha', receiver: 'Kamla', relation: 'mother', occasion: 'birthday', date: '11 Dec', shop: 'Petal' };
 test('fillTemplate with relation', () => eq(fillTemplate(DEFAULT_TEMPLATES.sender, vars),
   "Hi Neha, mother's birthday is coming up on 11 Dec. Would you like us to prepare flowers again? – Petal"));
