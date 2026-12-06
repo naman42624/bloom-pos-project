@@ -18,6 +18,7 @@ const names = loadModule(path.join(__dirname, '../src/utils/customerNames.js'));
 const server = require('../../server/utils/occasions.js');
 const serverNames = require('../../server/utils/customer-names.js');
 const msgs = loadModule(path.join(__dirname, '../src/utils/reminderMessages.js'));
+const load = loadModule(path.join(__dirname, '../src/utils/reminderLoad.js'));
 const serverMsgs = require('../../server/utils/reminder-messages.js');
 
 const tests = [];
@@ -69,6 +70,20 @@ test('app fillTemplate gives the same strings as the server', () => {
   }
   assert.strictEqual(msgs.fillTemplate(msgs.DEFAULT_TEMPLATES.sender, vars[0]),
     "Hi Priya, wife's Birthday is coming up on 11 Dec. Would you like us to prepare flowers again? – Petal");
+});
+test('makeLatest ignores a stale response', () => {
+  const l = load.makeLatest();
+  const a = l.next(); const b = l.next();
+  assert.strictEqual(l.isCurrent(a), false);
+  assert.strictEqual(l.isCurrent(b), true);
+});
+test('safeParty survives a missing party', () => {
+  assert.deepStrictEqual(load.safeParty(undefined), { customer_id: null, name: '', phone: '', relation: null });
+  assert.strictEqual(load.safeParty({ name: 'A', phone: '1' }).name, 'A');
+});
+test('missingYear', () => {
+  assert.strictEqual(load.missingYear({ diwali: 2027 }, 'diwali', 2026), 2027);
+  assert.strictEqual(load.missingYear(undefined, 'diwali', 2026), 2026);
 });
 
 let failed = 0;

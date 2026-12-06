@@ -265,7 +265,7 @@ router.get('/reminders', guard(async (req, res) => {
   const [events, actions, ordersBySender] = await Promise.all([
     reminders.loadReminderEvents(db), reminders.loadActions(db), reminders.loadOrdersBySender(db, today)]);
   const out = reminders.buildReminders(events, { today, windowDays: days, leadDays: st.leadDays, festivalDates: st.festivalDates, actions, ordersBySender });
-  res.json({ success: true, data: { items: out.items, missing_festivals: out.missing_festivals, templates: st.templates, shop_name: st.shopName } });
+  res.json({ success: true, data: { items: out.items, missing_festivals: out.missing_festivals, missing_years: out.missing_years, templates: st.templates, shop_name: st.shopName } });
 }));
 
 router.post('/reminders/action', guard(async (req, res) => {

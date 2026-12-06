@@ -35,6 +35,7 @@ function reminderKey(e) {
 function buildReminders(events, { today, windowDays, leadDays, festivalDates, actions, ordersBySender }) {
   const thisYear = Number(today.slice(0, 4));
   const missing = new Set();
+  const missingYears = {};
   const groups = new Map();
   for (const e of events || []) {
     const o = occasionByKey(e.occasion);
@@ -47,12 +48,12 @@ function buildReminders(events, { today, windowDays, leadDays, festivalDates, ac
     let date;
     if (o.kind === 'festival') {
       date = festivalDate(e.occasion, thisYear, festivalDates);
-      if (!date) { missing.add(e.occasion); continue; }
+      if (!date) { missing.add(e.occasion); missingYears[e.occasion] = thisYear; continue; }
       if (date < today) {
         date = festivalDate(e.occasion, thisYear + 1, festivalDates);
         if (!date) {
           // Next year can only matter when 1 Jan is inside the window.
-          if (dayNum(`${thisYear + 1}-01-01`) - dayNum(today) <= Math.max(windowDays, leadDays)) missing.add(e.occasion);
+          if (dayNum(`${thisYear + 1}-01-01`) - dayNum(today) <= Math.max(windowDays, leadDays)) { missing.add(e.occasion); missingYears[e.occasion] = thisYear + 1; }
           continue;
         }
       }
@@ -100,7 +101,7 @@ function buildReminders(events, { today, windowDays, leadDays, festivalDates, ac
     });
   }
   items.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.sender.name.localeCompare(b.sender.name)));
-  return { items, missing_festivals: [...missing] };
+  return { items, missing_festivals: [...missing], missing_years: missingYears };
 }
 
 // ---------- DB part ----------

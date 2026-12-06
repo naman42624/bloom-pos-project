@@ -1,4 +1,5 @@
-import React, { useState, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, RefreshControl, Modal, Linking,
 } from 'react-native';
@@ -6,6 +7,7 @@ import api from '../../services/api';
 import Button from '../Button';
 import { waLink } from '../../utils/contact';
 import { fillTemplate, DEFAULT_TEMPLATES } from '../../utils/reminderMessages';
+import { makeLatest, safeParty, missingYear } from '../../utils/reminderLoad';
 import { occasionByKey } from '../../utils/occasions';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
@@ -44,6 +46,10 @@ export default function RemindersTab({ isOwner, navigation }) {
   const [range, setRange] = useState('7'); // '7' | '30' | 'quiet'
   const [items, setItems] = useState([]);
   const [missing, setMissing] = useState([]);
+  const [missingYears, setMissingYears] = useState({});
+  const latest = useRef(makeLatest()).current;
+  const sending = useRef(new Set()).current;
+  const rangeRef = useRef(range);
   const [templates, setTemplates] = useState(DEFAULT_TEMPLATES);
   const [shop, setShop] = useState('');
   const [loading, setLoading] = useState(true);
@@ -54,25 +60,32 @@ export default function RemindersTab({ isOwner, navigation }) {
   const [busyKey, setBusyKey] = useState(null);
 
   const load = useCallback(async (r, isRefresh) => {
+    const id = latest.next();
     if (!isRefresh) setLoading(true);
     setError('');
     try {
       const res = r === 'quiet' ? await api.getQuietCustomers() : await api.getReminders(r === '30' ? 30 : 7);
+      if (!latest.isCurrent(id)) return;
       const d = res.data || {};
       setItems(d.items || []);
+      setMissingYears(d.missing_years || {});
       setMissing(r === 'quiet' ? [] : (d.missing_festivals || []));
       if (d.templates) setTemplates({ ...DEFAULT_TEMPLATES, ...d.templates });
       setShop(d.shop_name || '');
     } catch (e) {
+      if (!latest.isCurrent(id)) return;
       setItems([]);
       setError(e.message || 'The list did not load. Check your connection and tap Try again.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (latest.isCurrent(id)) { setLoading(false); setRefreshing(false); }
     }
-  }, []);
+  }, [latest]);
 
-  useEffect(() => { load(range); }, [range, load]);
+  // Items from another chip must never be drawn under this one.
+  const switchRange = (k) => { setItems([]); setRange(k); };
+  useEffect(() => { rangeRef.current = range; load(range); }, [range, load]);
+  // Back from Customer reminders (or any other screen): fetch again.
+  useFocusEffect(useCallback(() => { load(rangeRef.current, true); }, [load]));
 
   const removeLocal = (key) => setItems((prev) => prev.filter((x) => (x.key || `q${x.customer_id}`) !== key));
 
@@ -82,6 +95,9 @@ export default function RemindersTab({ isOwner, navigation }) {
 
   // Open WhatsApp with the message, then record it. A failed record never loses the list.
   const message = async (it, who) => {
+    const lock = `${it.key}|${who}`;
+    if (sending.has(lock)) return;
+    sending.add(lock);
     setActionError('');
     const vars = {
       sender: it.sender.name, receiver: it.receiver.name, relation: it.receiver.relation || '',
@@ -98,7 +114,9 @@ export default function RemindersTab({ isOwner, navigation }) {
       if (senderDone && receiverDone) removeLocal(it.key);
       else setItems((prev) => prev.map((x) => (x.key === it.key ? { ...x, done } : x)));
     } catch (e) {
-      setActionError(e.message || 'WhatsApp opened but we could not save that you messaged. Tap the button again if needed.');
+      setActionError(`WhatsApp opened, but we couldn't mark this as messaged. Tap Done ▾ → Ordered or Skip this year when you are finished, or pull down to try again. ${e.message || ''}`.trim());
+    } finally {
+      sending.delete(lock);
     }
   };
 
@@ -117,13 +135,18 @@ export default function RemindersTab({ isOwner, navigation }) {
   };
 
   const messageQuiet = async (c) => {
+    const lock = `q${c.customer_id}|wa`;
+    if (sending.has(lock)) return;
+    sending.add(lock);
     setActionError('');
     openWhatsApp(c.phone, fillTemplate(templates.quiet, { sender: c.name, shop }));
     try {
       await api.quietAction(c.customer_id, 'quiet_messaged');
       removeLocal(`q${c.customer_id}`);
     } catch (e) {
-      setActionError(e.message || 'WhatsApp opened but we could not save that you messaged. Tap the button again if needed.');
+      setActionError(`WhatsApp opened, but we couldn't mark this as messaged. Tap Don't remind when you are finished, or pull down to try again. ${e.message || ''}`.trim());
+    } finally {
+      sending.delete(lock);
     }
   };
 
@@ -150,7 +173,7 @@ export default function RemindersTab({ isOwner, navigation }) {
     <TouchableOpacity
       key={key}
       style={[styles.chip, range === key && styles.chipOn]}
-      onPress={() => setRange(key)}
+      onPress={() => switchRange(key)}
       accessibilityRole="button"
       accessibilityState={{ selected: range === key }}
     >
@@ -158,7 +181,8 @@ export default function RemindersTab({ isOwner, navigation }) {
     </TouchableOpacity>
   );
 
-  const renderCard = (it) => {
+  const renderCard = (raw) => {
+    const it = { ...raw, sender: safeParty(raw.sender), receiver: safeParty(raw.receiver), times: raw.times || [], done: raw.done || {} };
     const name = occasionName(it);
     const sent = sentLine(it);
     const forWhom = it.receiver.name ? `for ${it.receiver.name}` : (it.receiver.phone ? 'for the receiver' : '');
@@ -230,7 +254,7 @@ export default function RemindersTab({ isOwner, navigation }) {
 
           {missing.map((k) => (
             <View key={k} style={styles.banner}>
-              <Text style={styles.bannerText}>Add this year's date for {festivalName(k)} in Settings → Customer reminders to see its reminders.</Text>
+              <Text style={styles.bannerText}>Add the {missingYear(missingYears, k, new Date().getFullYear())} date for {festivalName(k)} in Settings → Customer reminders to see its reminders.</Text>
               {isOwner ? (
                 <TouchableOpacity style={styles.bannerBtn} onPress={() => navigation.navigate('ReminderSettings')} accessibilityRole="button">
                   <Text style={styles.bannerBtnText}>Open Customer reminders</Text>
@@ -258,7 +282,7 @@ export default function RemindersTab({ isOwner, navigation }) {
 
       <Modal visible={!!menuFor} transparent animationType="fade" onRequestClose={() => setMenuFor(null)}>
         <TouchableOpacity style={styles.backdrop} activeOpacity={1} onPress={() => setMenuFor(null)}>
-          <View style={styles.sheet}>
+          <TouchableOpacity activeOpacity={1} style={styles.sheet} onPress={() => {}}>
             <Text style={styles.sheetTitle}>Done with this reminder?</Text>
             {[
               ['ordered', 'Ordered', 'They already ordered.'],
@@ -273,7 +297,7 @@ export default function RemindersTab({ isOwner, navigation }) {
             <TouchableOpacity style={styles.sheetCancel} onPress={() => setMenuFor(null)} accessibilityRole="button">
               <Text style={styles.sheetCancelText}>Cancel</Text>
             </TouchableOpacity>
-          </View>
+          </TouchableOpacity>
         </TouchableOpacity>
       </Modal>
     </View>
