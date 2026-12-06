@@ -1029,6 +1029,86 @@ class ApiService {
     return this.request(`/customers/lookup?phone=${encodeURIComponent(phone)}`);
   }
 
+  // ─── Customer history: old slips, imports, review, reminders ───
+  createSlip(body) {
+    return this.request('/customer-history/slips', { method: 'POST', body: JSON.stringify(body) });
+  }
+  updateSlip(id, body) {
+    return this.request(`/customer-history/slips/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+  deleteSlip(id) {
+    return this.request(`/customer-history/slips/${id}`, { method: 'DELETE' });
+  }
+  checkSlipDuplicate(params = {}) {
+    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== '')).toString();
+    return this.request(`/customer-history/slips/check-duplicate${qs ? `?${qs}` : ''}`);
+  }
+
+  // file: a web File. Sent as multipart field "file".
+  async uploadSlipImport(file) {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await fetch(`${API_BASE_URL}/customer-history/imports`, {
+      method: 'POST',
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+      body: formData,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
+    return data;
+  }
+  checkSlipImport(id, body) {
+    return this.request(`/customer-history/imports/${id}/check`, { method: 'POST', body: JSON.stringify(body) });
+  }
+  commitSlipImport(id) {
+    return this.request(`/customer-history/imports/${id}/commit`, { method: 'POST', body: JSON.stringify({}) });
+  }
+  listSlipImports() {
+    return this.request('/customer-history/imports');
+  }
+  undoSlipImport(id) {
+    return this.request(`/customer-history/imports/${id}/undo`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  getSlipReview() {
+    return this.request('/customer-history/review');
+  }
+  resolveSlip(id, party, choice) {
+    return this.request(`/customer-history/slips/${id}/resolve`, { method: 'POST', body: JSON.stringify({ party, choice }) });
+  }
+  linkSlip(id, customerId) {
+    return this.request(`/customer-history/slips/${id}/link`, { method: 'POST', body: JSON.stringify({ customer_id: customerId }) });
+  }
+  setCustomerMainName(id, name) {
+    return this.request(`/customer-history/customer/${id}/main-name`, { method: 'PUT', body: JSON.stringify({ name }) });
+  }
+  setCustomerSharedPhone(id, shared) {
+    return this.request(`/customer-history/customer/${id}/shared-phone`, { method: 'PUT', body: JSON.stringify({ shared: !!shared }) });
+  }
+
+  getReminders(days = 7) {
+    return this.request(`/customer-history/reminders?days=${days === 30 ? 30 : 7}`);
+  }
+  reminderAction(key, year, action) {
+    return this.request('/customer-history/reminders/action', { method: 'POST', body: JSON.stringify({ reminder_key: key, year, action }) });
+  }
+  getQuietCustomers() {
+    return this.request('/customer-history/quiet');
+  }
+  quietAction(customerId, action) {
+    return this.request(`/customer-history/quiet/${customerId}/action`, { method: 'POST', body: JSON.stringify({ action }) });
+  }
+
+  getCustomerHistory(id) {
+    return this.request(`/customer-history/customer/${id}`);
+  }
+  getUnlinkedSlips(search) {
+    return this.request(`/customer-history/unlinked?search=${encodeURIComponent(search || '')}`);
+  }
+  getCustomerInsights() {
+    return this.request('/customer-history/insights');
+  }
+
   customerSearch(query) {
     return this.request(`/customers/search?q=${encodeURIComponent(query)}`);
   }

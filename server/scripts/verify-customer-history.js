@@ -839,6 +839,72 @@ async function t7Cleanup() {
     await db.prepare('DELETE FROM users WHERE id = ?').run(id);
   }
 }
-async function allCleanup() { await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
+
+// ---- Task 8: occasion on new orders ----
+const T8 = { saleIds: [] };
+async function t8Sale(t, extra) {
+  const { todayStr } = require('../utils/time');
+  const d = new Date(`${todayStr()}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 2);
+  // An order dated in the window would hide its own reminder (the sender already ordered), so a year back is used for the reminder check.
+  if (extra && extra.__lastYear) { d.setUTCFullYear(d.getUTCFullYear() - 1); delete extra.__lastYear; }
+  const r = await h.api('POST', '/sales', t, {
+    location_id: h.TEST_LOCATION_ID, order_type: 'pickup', skip_assignment: true,
+    scheduled_date: d.toISOString().slice(0, 10), sender_name: 'Oc Sender', sender_phone: '9899400001', receiver_name: 'Oc Receiver',
+    items: [{ product_name: 'Occasion roses', quantity: 1, unit_price: 80, tax_rate: 0 }], ...extra,
+  });
+  if (r.status === 201) T8.saleIds.push(r.body.data.id);
+  return r;
+}
+check('occasion: a new order stores it and shows in reminders', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  // Reminders need a customer with a phone on the order
+  const cust = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES ('Oc Sender', '9899400001', 'x', 'customer')").run();
+  const r = await t8Sale(t, { occasion: 'birthday', __lastYear: true, customer_id: cust.lastInsertRowid, sender_customer_id: cust.lastInsertRowid });
+  assert(r.status === 201, `sale ${r.status} ${JSON.stringify(r.body)}`);
+  const row = await db.prepare('SELECT occasion, occasion_label, occasion_yearly FROM sales WHERE id = ?').get(r.body.data.id);
+  assert(row.occasion === 'birthday' && row.occasion_label == null && Number(row.occasion_yearly) === 1, JSON.stringify(row));
+  const rem = await h.api('GET', `${chUrl}/reminders?days=7`, t);
+  assert(rem.status === 200, `reminders ${rem.status}`);
+  const hit = rem.body.data.items.find((i) => i.sender.customer_id === cust.lastInsertRowid && i.occasion === 'birthday');
+  assert(hit && hit.days_away === 2, `order missing from reminders ${JSON.stringify(rem.body.data.items.map((i) => i.key))}`);
+});
+check('occasion: other keeps a trimmed label and the yearly flag only when set', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const a = await t8Sale(t, { occasion: 'other', occasion_label: `  Pet's day ${'x'.repeat(80)}`, occasion_yearly: 1 });
+  const b = await t8Sale(t, { occasion: 'other', occasion_label: 'Retirement' });
+  const c = await t8Sale(t, { occasion: 'sympathy', occasion_label: 'ignored', occasion_yearly: 1 });
+  assert(a.status === 201 && b.status === 201 && c.status === 201, 'sales');
+  const q = (id) => db.prepare('SELECT occasion_label, occasion_yearly FROM sales WHERE id = ?').get(id);
+  const ra = await q(a.body.data.id), rb = await q(b.body.data.id), rc = await q(c.body.data.id);
+  assert(ra.occasion_label.length === 60 && ra.occasion_label.startsWith("Pet's day") && Number(ra.occasion_yearly) === 1, JSON.stringify(ra));
+  assert(rb.occasion_label === 'Retirement' && Number(rb.occasion_yearly) === 0, JSON.stringify(rb));
+  assert(rc.occasion_label == null && Number(rc.occasion_yearly) === 0, JSON.stringify(rc));
+});
+check('occasion: an unknown key is refused with plain words and nothing is saved', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const before = Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE sender_name = 'Oc Sender'").get()).n);
+  const r = await t8Sale(t, { occasion: 'bogus' });
+  assert(r.status === 400 && /occasion/i.test(r.body.message), `bogus ${r.status} ${JSON.stringify(r.body)}`);
+  const after = Number((await db.prepare("SELECT COUNT(*) AS n FROM sales WHERE sender_name = 'Oc Sender'").get()).n);
+  assert(before === after, 'a sale was saved');
+});
+check('occasion: no occasion stores NULL and the helper rebuild drops the field', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  const r = await t8Sale(t, {});
+  const row = await db.prepare('SELECT occasion, occasion_yearly FROM sales WHERE id = ?').get(r.body.data.id);
+  assert(row.occasion == null && Number(row.occasion_yearly || 0) === 0, JSON.stringify(row));
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../utils/helper-sale.js'), 'utf8');
+  assert(!/occasion/.test(src), 'helper-sale.js must not mention occasion (its rebuilt body is a whitelist)');
+});
+async function t8Cleanup() {
+  const db = await getDb();
+  for (const id of T8.saleIds) {
+    for (const tb of ['payments', 'production_tasks', 'sale_items']) await db.prepare(`DELETE FROM ${tb} WHERE sale_id = ?`).run(id).catch(() => {});
+    await db.prepare('DELETE FROM sales WHERE id = ?').run(id).catch(() => {});
+  }
+  const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') = '9899400001'").all()).map((x) => x.id);
+  for (const id of ids) { await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id); await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {}); }
+}
+async function allCleanup() { await t8Cleanup(); await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
 
 h.run({ cleanup: allCleanup });

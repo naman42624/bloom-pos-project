@@ -9,6 +9,8 @@ import VoiceNoteRecorder from '../components/VoiceNoteRecorder';
 import SoldByPicker from '../components/SoldByPicker';
 import RoutePicker from '../components/RoutePicker';
 import SavedAddressChips from '../components/SavedAddressChips';
+import OccasionPicker from '../components/OccasionPicker';
+import SavedAsNote from '../components/SavedAsNote';
 import DateTimePickerModal from '../components/DateTimePickerModal';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { useAuth } from '../context/AuthContext';
@@ -51,6 +53,10 @@ export default function LogOrderScreen({ navigation, route }) {
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerId, setCustomerId] = useState(null);
+  // The name saved for the picked customer, so a different typed name can say "Saved as ..."
+  const [matchedCustomerName, setMatchedCustomerName] = useState('');
+  // Optional: what the order is for. No default, nothing remembered between orders.
+  const [occasion, setOccasion] = useState({ occasion: null, occasion_label: '', occasion_yearly: false });
   const [customerSuggestions, setCustomerSuggestions] = useState([]);
   const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
   const [customerDues, setCustomerDues] = useState(0);
@@ -150,6 +156,7 @@ export default function LogOrderScreen({ navigation, route }) {
     }
     if (req.customer_id) {
       setCustomerId(req.customer_id);
+      setMatchedCustomerName(req.customer_name || '');
       setCustomerName(req.customer_name || '');
       setCustomerPhone(req.customer_phone || '');
     }
@@ -229,6 +236,7 @@ export default function LogOrderScreen({ navigation, route }) {
     const text = rawText.replace(/[^0-9+\-\s()]/g, '');
     setCustomerPhone(text);
     setCustomerId(null);
+    setMatchedCustomerName('');
     setShowCustomerSuggestions(false);
     if (customerSearchTimer.current) clearTimeout(customerSearchTimer.current);
     if (text.length >= 3) {
@@ -276,6 +284,7 @@ export default function LogOrderScreen({ navigation, route }) {
   const selectCustomer = useCallback((c) => {
     setCustomerPhone(c.phone || '');
     setCustomerName(c.name || '');
+    setMatchedCustomerName(c.id ? (c.name || '') : '');
     setCustomerId(c.id || null); // customerSearch results carry a real id, unlike customerLookup
     setShowCustomerSuggestions(false);
     setCustomerSuggestions([]);
@@ -474,6 +483,10 @@ export default function LogOrderScreen({ navigation, route }) {
         ...(user?.role === 'owner' || user?.role === 'manager' ? { vendor_name: vendorName || null } : {}),
         ...(sourceOrderRequestId ? { source_order_request_id: sourceOrderRequestId } : {}),
         ...(soldBy != null ? { sold_by: soldBy } : {}),
+        ...(occasion.occasion ? {
+          occasion: occasion.occasion,
+          ...(occasion.occasion === 'other' ? { occasion_label: occasion.occasion_label.trim(), occasion_yearly: occasion.occasion_yearly ? 1 : 0 } : {}),
+        } : {}),
       };
       const res = await api.createSale(payload);
       setSoldBy(null);
@@ -586,6 +599,7 @@ export default function LogOrderScreen({ navigation, route }) {
           </ScrollView>
         )}
         <TextInput style={styles.input} placeholder="Name" value={customerName} onChangeText={handleNameChange} />
+        {customerId ? <SavedAsNote savedName={matchedCustomerName} typedName={customerName} /> : null}
         {showCustomerSuggestions && customerSearchTarget === 'name' && customerSuggestions.length > 0 && (
           <ScrollView style={styles.suggestionsBox} nestedScrollEnabled keyboardShouldPersistTaps="handled">
             {customerSuggestions.map((c, idx) => (
@@ -761,6 +775,9 @@ export default function LogOrderScreen({ navigation, route }) {
             <RoutePicker value={routeId} onChange={setRouteId} locationId={activeLocation?.id} />
           </View>
         )}
+
+        <Text style={styles.sectionLabel}>Occasion (optional)</Text>
+        <OccasionPicker value={occasion} onChange={setOccasion} />
 
         <Text style={styles.sectionLabel}>When is this needed? (optional)</Text>
         <View style={styles.dateTimeRow}>

@@ -28,6 +28,7 @@ import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import SizeOrPriceSheet from '../components/scan/SizeOrPriceSheet';
 import { unlockAudio } from '../components/scan/scanFeedback';
+import SavedAsNote from '../components/SavedAsNote';
 import {
   blankLine, bomToLineMaterials, productLineFields, buildScannedLine, mergeScannedLine, isBlankLine, formatRupees,
   sheetModeFor,
@@ -262,6 +263,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
   // Customer Lookup
   const [customerId, setCustomerId] = useState(null);
+  // The name saved for the matched customer, so a different typed name can say "Saved as ..."
+  const [matchedCustomerName, setMatchedCustomerName] = useState('');
   const [customerHistory, setCustomerHistory] = useState(null);
   const [customerSuggestions, setCustomerSuggestions] = useState([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -429,6 +432,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
           if (res.data) {
             setCustomerHistory(res.data);
             setCustomerId(res.data.is_registered ? res.data.id : null);
+            setMatchedCustomerName(res.data.is_registered ? (res.data.name || '') : '');
             if (res.data.name && !customerName) {
               setCustomerName(res.data.name);
             }
@@ -444,6 +448,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       } else {
         setCustomerHistory(null);
         setCustomerId(null);
+        setMatchedCustomerName('');
       }
     }
   }, [senderSameAsReceiver, useCustomerAsSender, receiverName, customerName]);
@@ -451,7 +456,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   const selectCustomer = useCallback((c) => {
     setCustomerPhone(c.phone || '');
     setCustomerName(c.name || '');
-    if (c.id) setCustomerId(c.id);
+    if (c.id) { setCustomerId(c.id); setMatchedCustomerName(c.name || ''); }
     if (senderSameAsReceiver && useCustomerAsSender) {
       setReceiverPhone(c.phone || '');
       setReceiverName(c.name || '');
@@ -1033,6 +1038,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setDiscountValue(p.discountValue || '');
     setDiscountType(p.discountType || 'fixed');
     setCustomerId(p.customerId || null);
+    setMatchedCustomerName('');
     setPaymentMethod(p.paymentMethod || 'cash');
     setPaymentReference(p.paymentReference || '');
     setPayments(Array.isArray(p.payments) && p.payments.length > 0 ? p.payments : [{ method: 'cash', amount: '', reference: '' }]);
@@ -1153,6 +1159,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setDiscountValue('');
     setDiscountType('fixed');
     setCustomerId(null);
+    setMatchedCustomerName('');
     setCustomerHistory(null);
     setCustomerSuggestions([]);
     setReceiverHistory(null);
@@ -2126,6 +2133,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
                 placeholder="Name"
                 placeholderTextColor={Colors.textLight}
               />
+              {customerId ? <SavedAsNote savedName={matchedCustomerName} typedName={customerName} /> : null}
               {showSuggestions && customerSearchTarget === 'name' && customerSuggestions.length > 0 && (
                 <ScrollView style={[styles.suggestionsBox, { maxHeight: 180 }]} nestedScrollEnabled keyboardShouldPersistTaps="handled">
                   {customerSuggestions.map((c, idx) => (

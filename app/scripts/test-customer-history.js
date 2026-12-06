@@ -1,0 +1,54 @@
+// Plain-node tests for the app mirrors of occasions and customer names. Run: node scripts/test-customer-history.js
+const assert = require('assert');
+const path = require('path');
+const Module = require('module');
+const babel = require('@babel/core');
+
+function loadModule(file) {
+  const { code } = babel.transformFileSync(file, { presets: ['babel-preset-expo'], babelrc: false, configFile: false });
+  const m = new Module(file, module);
+  m.filename = file;
+  m.paths = Module._nodeModulePaths(path.dirname(file));
+  m._compile(code, file);
+  return m.exports;
+}
+
+const app = loadModule(path.join(__dirname, '../src/utils/occasions.js'));
+const names = loadModule(path.join(__dirname, '../src/utils/customerNames.js'));
+const server = require('../../server/utils/occasions.js');
+const serverNames = require('../../server/utils/customer-names.js');
+
+const tests = [];
+const test = (n, f) => tests.push({ n, f });
+
+test('app OCCASIONS keys, labels and kinds equal the server list', () => {
+  const pick = (l) => l.map((o) => [o.key, o.label, o.kind]);
+  assert.deepStrictEqual(pick(app.OCCASIONS), pick(server.OCCASIONS));
+});
+test('the chip row is the five usual occasions', () => {
+  assert.deepStrictEqual(app.OCCASIONS.filter((o) => o.chip).map((o) => o.key), ['birthday', 'anniversary', 'valentines', 'mothers_day', 'sympathy']);
+  assert.deepStrictEqual(server.OCCASIONS.filter((o) => o.chip).map((o) => o.key), ['birthday', 'anniversary', 'valentines', 'mothers_day', 'sympathy']);
+});
+test('sameName matches the server on the Task 2 cases and extras', () => {
+  const cases = [['Mrs. Sharma', 'sharma'], ['R K Sharma', 'rk sharma'], ['Priya', 'Priya Kapoor'], ['Priya Kapoor', 'Neha'], ['', 'Neha'], ['Rahul Sharma', 'rahul']];
+  for (const [a, b] of cases) assert.strictEqual(names.sameName(a, b), serverNames.sameName(a, b), `${a} / ${b}`);
+  assert.strictEqual(names.sameName('Priya Kapoor', 'Neha'), false);
+  assert.strictEqual(names.sameName('Priya', 'Priya Kapoor'), true);
+});
+test('cleanName matches the server', () => {
+  for (const s of ['Dr. R. K. Sharma ji', 'smt  Anita', '', null]) assert.strictEqual(names.cleanName(s), serverNames.cleanName(s));
+});
+test('savedAsText', () => {
+  assert.strictEqual(names.savedAsText('Priya Kapoor', 'Neha'), 'Saved as Priya Kapoor');
+  assert.strictEqual(names.savedAsText('Rahul Sharma', 'rahul'), null);
+  assert.strictEqual(names.savedAsText('', 'Neha'), null);
+  assert.strictEqual(names.savedAsText(null, 'Neha'), null);
+  assert.strictEqual(names.savedAsText('Priya Kapoor', ''), null);
+});
+
+let failed = 0;
+for (const { n, f } of tests) {
+  try { f(); console.log(`PASS ${n}`); } catch (e) { failed++; console.log(`FAIL ${n}\n   ${e.message}`); }
+}
+console.log(`${tests.length - failed}/${tests.length} passed`);
+process.exit(failed ? 1 : 0);
