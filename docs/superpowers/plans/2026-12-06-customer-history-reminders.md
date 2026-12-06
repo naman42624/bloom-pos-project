@@ -126,7 +126,7 @@ Create `customer_slip_imports` **before** `customer_slips`, because the slips ta
 - [ ] **Step 3:** Run `node server/scripts/verify-customer-history.js` against the dev server on this worktree's port. Expected: FAIL, columns missing.
 - [ ] **Step 4:** Add the DDL to `database.js`. The settings defaults come from `server/utils/reminder-messages.js` (Task 2), so seed them with a `require` of that module. To keep Task 1 independent, create the module now with just `DEFAULT_TEMPLATES` exported.
 - [ ] **Step 5:** Restart the server, then restart it a second time to prove the DDL is idempotent. Run the check. Expected: PASS.
-- [ ] **Step 6:** Commit with the spec files and this plan: `feat(customers): tables for old slips, imports and reminders`.
+- [ ] **Step 6:** Commit (spec files and this plan are already committed): `feat(customers): tables for old slips, imports and reminders`.
 
 ---
 
