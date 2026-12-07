@@ -857,6 +857,12 @@ function ensureCoreTables() {
   // the foreign key. Dropped (approved 2026-12-06; production had 0 rows).
   // Dev never had it. Idempotent, like users_role_check below.
   try { runPsql('ALTER TABLE special_dates DROP CONSTRAINT IF EXISTS special_dates_customer_id_fkey'); } catch (_) {}
+  // Same for customer_addresses: its customer_id also pointed at the unused
+  // customers table, so every address saved for a real customer (users id)
+  // failed on production (checkout, profile Add address, old slips). Dropped
+  // (approved 2026-12-07; production had 1 row, from the old customers table,
+  // left as is). Dev never had it.
+  try { runPsql('ALTER TABLE customer_addresses DROP CONSTRAINT IF EXISTS customer_addresses_customer_id_fkey'); } catch (_) {}
 
   runPsql(`
     CREATE TABLE IF NOT EXISTS sale_drafts (
