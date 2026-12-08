@@ -11,7 +11,8 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
-import { shareByIds } from '../utils/galleryShare';
+import ShareReadySheet from '../components/ShareReadySheet';
+import { prepareWebByIds, shareNativeByIds } from '../utils/galleryShare';
 
 const MAX_WIDTH = 800;
 
@@ -89,14 +90,20 @@ export default function GalleryDesignScreen({ navigation, route }) {
 
   const onUseInOrder = () => {}; // Task 14 wires this.
 
+  const [ready, setReady] = useState(null);
   const onShare = guard(async () => {
     setBusy(true);
     try {
-      const r = await shareByIds(api, [design.id], { Platform, origin: getApiOrigin() });
-      if (r.empty) showAlert('Nothing to share', 'This design has no photo yet.');
-      else if (r.downloaded > 0) showAlert('Photo saved', 'The photo was saved to this device. Attach it in WhatsApp.');
+      if (Platform.OS === 'web') {
+        const r = await prepareWebByIds(api, [design.id], getApiOrigin());
+        if (r.items.length === 0) showAlert('Nothing to share', 'This design has no photo yet.');
+        else setReady(r);
+      } else {
+        const r = await shareNativeByIds(api, [design.id], getApiOrigin());
+        if (r.empty) showAlert('Nothing to share', 'This design has no photo yet.');
+      }
     } catch (e) {
-      showAlert("Couldn't share", (e && e.message) || 'Check the connection and try again.');
+      showAlert("Couldn't get the photo ready", 'Check the connection and tap Share again.');
     } finally { setBusy(false); }
   });
 
@@ -160,6 +167,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
 
   return (
     <View style={styles.page}>
+      <ShareReadySheet ready={ready} onClose={() => setReady(null)} />
       <ScrollView style={styles.column} contentContainerStyle={{ paddingBottom: Spacing.xl }}>
         {design.resolved_from ? (
           <View style={styles.infoBanner}>

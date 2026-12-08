@@ -136,9 +136,29 @@ atest('web: cancelling the share sheet (AbortError) is quiet', async () => {
   const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: () => {} });
   assert.deepStrictEqual([r.shared, r.downloaded, r.cancelled], [0, 0, true]);
 });
-atest('web: a real share error is thrown', async () => {
+atest('web: NotAllowedError falls back to downloading the fetched files', async () => {
+  const dl = [];
+  const nav = { canShare: () => true, share: async () => { const e = new Error('raw browser words'); e.name = 'NotAllowedError'; throw e; } };
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: (f) => dl.push(f) });
+  assert.strictEqual(dl.length, 3);
+  assert.deepStrictEqual([r.shared, r.downloaded, r.fellBack, r.cancelled], [0, 3, true, false]);
+});
+atest('web: any other share error also falls back to download', async () => {
+  const dl = [];
   const nav = { canShare: () => true, share: async () => { throw new Error('boom'); } };
-  await assert.rejects(() => sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: () => {} }), /boom/);
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: (f) => dl.push(f) });
+  assert.strictEqual(r.fellBack, true);
+  assert.strictEqual(dl.length, 3);
+});
+test('sendPrepared calls navigator.share synchronously (keeps the tap)', () => {
+  let called = false;
+  const nav = { canShare: () => true, share: () => { called = true; return Promise.resolve(); } };
+  sh.sendPrepared([{}], [{}], { nav, download: () => {} });
+  assert.strictEqual(called, true);
+});
+atest('prepareShare fetches every file once', async () => {
+  const files = await sh.prepareShare(shareItems, { fetchFile: fakeFetch });
+  assert.strictEqual(files.length, 3);
 });
 atest('native: one share call per item, with progress', async () => {
   const calls = []; const prog = [];

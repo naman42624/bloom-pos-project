@@ -58,7 +58,7 @@ export default function GalleryLinkSheet({ visible, onClose, selectedIds, view }
 
   const copy = async () => {
     const ok = await copyText(made.url);
-    if (ok) setCopied(true); else showAlert("Couldn't copy", 'Press and hold the link to copy it.');
+    if (ok) setCopied(true); else showAlert("Couldn't copy", 'Press and hold the link below to copy it.');
   };
 
   const whatsapp = () => Linking.openURL(whatsappLinkUrl(made.url));

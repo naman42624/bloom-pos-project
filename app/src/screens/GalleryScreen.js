@@ -9,7 +9,8 @@ import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { showConfirm, appAlert, showAlert } from '../utils/alert';
 import GalleryLinkSheet from '../components/GalleryLinkSheet';
-import { shareByIds, buildShowItems } from '../utils/galleryShare';
+import ShareReadySheet from '../components/ShareReadySheet';
+import { prepareWebByIds, shareNativeByIds, buildShowItems } from '../utils/galleryShare';
 import { titleFromView } from '../utils/galleryLinks';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
@@ -167,17 +168,24 @@ export default function GalleryScreen({ navigation, route }) {
   const [linkSheet, setLinkSheet] = useState(false);
   const [working, setWorking] = useState('');
 
+  const [ready, setReady] = useState(null);
+
   const onShare = async () => {
     if (busyRef.current || selected.size === 0) return;
     busyRef.current = true;
-    setWorking('Getting ready to share...');
+    setWorking('Getting photos ready…');
     try {
-      const r = await shareByIds(api, [...selected], { Platform, origin: getApiOrigin() }, (i, n) => setWorking(`Share ${i} of ${n}`));
-      if (r.empty) showAlert('Nothing to share', 'These designs have no photo yet.');
-      else if (r.downloaded > 0) showAlert('Photos saved', `${r.downloaded} ${r.downloaded === 1 ? 'photo was' : 'photos were'} saved to this device. Attach ${r.downloaded === 1 ? 'it' : 'them'} in WhatsApp.`);
-      if (!r.empty) exitSelect();
+      if (Platform.OS === 'web') {
+        const r = await prepareWebByIds(api, [...selected], getApiOrigin());
+        if (r.items.length === 0) showAlert('Nothing to share', 'These designs have no photo yet.');
+        else setReady(r);
+      } else {
+        const r = await shareNativeByIds(api, [...selected], getApiOrigin(), (i, n) => setWorking(`Share ${i} of ${n}`));
+        if (r.empty) showAlert('Nothing to share', 'These designs have no photo yet.');
+        else if (!r.cancelled) exitSelect();
+      }
     } catch (e) {
-      showAlert("Couldn't share", (e && e.message) || 'Check the connection and try again.');
+      showAlert("Couldn't get the photos ready", 'Check the connection and tap Share again.');
     } finally {
       busyRef.current = false;
       setWorking('');
@@ -483,6 +491,7 @@ export default function GalleryScreen({ navigation, route }) {
         ) : null}
       </View>
 
+      <ShareReadySheet ready={ready} onClose={() => setReady(null)} onSent={exitSelect} />
       <GalleryLinkSheet visible={linkSheet} onClose={() => setLinkSheet(false)} selectedIds={[...selected]} view={linkView} />
       {working ? (
         <View style={styles.working} pointerEvents="none"><ActivityIndicator color={Colors.white} /><Text style={styles.workingText}>{working}</Text></View>

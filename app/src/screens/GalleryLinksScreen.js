@@ -13,6 +13,7 @@ export default function GalleryLinksScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [copiedId, setCopiedId] = useState(null);
+  const [failedId, setFailedId] = useState(null);
   const busy = useRef(false);
 
   const load = useCallback(async () => {
@@ -28,8 +29,8 @@ export default function GalleryLinksScreen() {
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const copy = async (l) => {
-    if (await copyText(l.url)) { setCopiedId(l.id); setTimeout(() => setCopiedId((c) => (c === l.id ? null : c)), 2000); }
-    else showAlert("Couldn't copy", 'Press and hold the link to copy it.');
+    if (await copyText(l.url)) { setFailedId(null); setCopiedId(l.id); setTimeout(() => setCopiedId((c) => (c === l.id ? null : c)), 2000); }
+    else setFailedId(l.id);
   };
 
   const switchOff = (l) => {
@@ -53,6 +54,12 @@ export default function GalleryLinksScreen() {
         <Text style={styles.line}>{l.design_count} {l.design_count === 1 ? 'design' : 'designs'} · {l.view_count} {l.view_count === 1 ? 'view' : 'views'}</Text>
         <Text style={styles.line}>Made by {l.created_by_name || 'someone'}</Text>
         <Text style={[styles.line, styles.ends, !active && { color: Colors.danger }]}>{endsLabel(l)}</Text>
+        {failedId === l.id ? (
+          <View>
+            <Text style={styles.line}>Couldn't copy. Press and hold the link below to copy it.</Text>
+            <Text selectable style={styles.url}>{l.url}</Text>
+          </View>
+        ) : null}
         <View style={styles.btnRow}>
           <TouchableOpacity onPress={() => copy(l)} accessibilityRole="button" accessibilityLabel={`Copy link ${l.title}`} style={styles.btn}>
             <Text style={styles.btnText}>{copiedId === l.id ? 'Copied' : 'Copy'}</Text>
@@ -99,6 +106,7 @@ const styles = StyleSheet.create({
   cardOff: { opacity: 0.75 },
   title: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text },
   line: { fontSize: FontSize.md, color: Colors.textSecondary, marginTop: 2 },
+  url: { fontSize: FontSize.md, color: Colors.text, backgroundColor: Colors.surfaceAlt, padding: Spacing.sm, borderRadius: BorderRadius.md, marginTop: Spacing.xs },
   ends: { fontWeight: '600' },
   btnRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginTop: Spacing.md },
   btn: { flexGrow: 1, minHeight: 48, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.surface },
