@@ -150,6 +150,15 @@ async function resolveDesign(db, idOrCode) {
   return { design: hit, resolvedFrom: null };
 }
 
+// Price per piece as typed at the counter (GST included, before discount).
+// gross_amount is quantity x shelf price; older lines fall back to price + GST.
+function shelfPrice(r) {
+  const qty = Number(r.quantity) || 1;
+  const round2 = (n) => Math.round(n * 100) / 100;
+  if (r.gross_amount !== null && r.gross_amount !== undefined) return round2(Number(r.gross_amount) / qty);
+  return round2(Number(r.unit_price) + Number(r.tax_amount || 0) / qty);
+}
+
 async function designDetail(db, design, resolvedFrom, role) {
   const type = await db.prepare('SELECT id, name FROM gallery_types WHERE id = ?').get(design.type_id);
   const tags = await db.prepare(
@@ -189,7 +198,7 @@ async function designDetail(db, design, resolvedFrom, role) {
   if (resolvedFrom) out.resolved_from = resolvedFrom;
   if (canSeePrice(role)) {
     const sold = await db.prepare(
-      `SELECT s.created_at AS date, si.unit_price, si.quantity
+      `SELECT s.created_at AS date, si.unit_price, si.quantity, si.gross_amount, si.tax_amount
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
          JOIN gallery_designs gd ON gd.id = si.gallery_design_id
@@ -201,7 +210,7 @@ async function designDetail(db, design, resolvedFrom, role) {
       min: num(design.price_min),
       max: num(design.price_max),
       note: design.price_note || null,
-      last_sold: sold.map((r) => ({ date: r.date, unit_price: Number(r.unit_price), quantity: Number(r.quantity) })),
+      last_sold: sold.map((r) => ({ date: r.date, unit_price: shelfPrice(r), quantity: Number(r.quantity) })),
     };
   }
   return out;

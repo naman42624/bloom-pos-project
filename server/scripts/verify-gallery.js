@@ -1049,6 +1049,24 @@ check('orders: last_sold shows the 5 newest, skips a cancelled sale and an undon
   assert(ms.status === 201, 'merged sale');
 });
 
+check('orders: last_sold shows the typed GST-inclusive price, not the ex-GST stored one', async () => {
+  await orderFixtures();
+  const d = O.designs[1];
+  const r = await orderSale(d.id, {}, 1200, 1);
+  assert(r.status === 201, `sale ${r.status}`);
+  const r2 = await h.api('POST', '/sales', O.owner, {
+    location_id: h.TEST_LOCATION_ID, order_type: 'pickup', skip_assignment: true,
+    items: [{ product_name: 'Gallery order line', quantity: 2, unit_price: 1200, tax_rate: 5, gallery_design_id: d.id }],
+  });
+  assert(r2.status === 201, `sale2 ${r2.status}`);
+  O.saleIds.push(r2.body.data.id);
+  const g = await get(O.manager, `/designs/${d.id}`);
+  const top = g.data.price.last_sold[0];
+  assert(top.unit_price === 1200 && top.quantity === 2, `got ${JSON.stringify(top)}`);
+  const stored = await (await getDb()).prepare('SELECT unit_price FROM sale_items WHERE sale_id = ?').get(r2.body.data.id);
+  assert(Number(stored.unit_price) !== 1200, 'fixture did not strip GST');
+});
+
 check('orders: sort=ordered puts the design with 2 counted lines above one with 1', async () => {
   await orderFixtures();
   const db = await getDb();
