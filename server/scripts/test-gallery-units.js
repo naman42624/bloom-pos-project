@@ -93,8 +93,7 @@ test('processPhoto: sizes, rotation, stripped metadata, taken_at', async () => {
   assert.strictEqual(hq.orientation, undefined);
   assert.strictEqual(r.bytes, fs.statSync(abs(r.hq_path)).size);
   assert.strictEqual(r.phash.length, 16);
-  assert.ok(r.taken_at instanceof Date);
-  assert.ok(r.taken_at.toISOString().startsWith('2024-05-01'), r.taken_at.toISOString());
+  assert.strictEqual(r.taken_at, '2024-05-01 10:00:00');
   assert.ok(fs.existsSync(f), 'caller tmp file is left alone');
 });
 

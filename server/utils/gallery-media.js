@@ -1,6 +1,7 @@
 // Media helpers for the photo gallery: photo and video processing, hashing,
 // the stamped share copy and small file utilities. No routes live here.
 // Paths returned are relative to server/uploads, e.g. gallery/<32 hex>.jpg.
+// processPhoto returns taken_at as a wall-clock string 'YYYY-MM-DD HH:MM:SS' or null.
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -140,9 +141,10 @@ function readTakenAt(exif) {
   if (!m) return null;
   const [y, mo, d, h, mi, s] = m.slice(1).map(Number);
   if (y < 1990 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return null;
-  // Wall-clock time kept as written: stored as the same digits in UTC, so the
-  // value reads identically on any server time zone.
-  return new Date(Date.UTC(y, mo - 1, d, h, mi, s));
+  // Wall-clock string as written in the EXIF. A string (not a Date) so node-pg
+  // sends the same digits to a TIMESTAMP column whatever the server time zone.
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${String(y).padStart(4, '0')}-${p2(mo)}-${p2(d)} ${p2(h)}:${p2(mi)}:${p2(s)}`;
 }
 
 async function processPhoto(tmpPath) {
