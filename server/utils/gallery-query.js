@@ -34,11 +34,15 @@ function escapeLike(s) {
 const COUNTED_SALE = "s.status <> 'cancelled' AND s.undone_at IS NULL AND s.entry_mode IS DISTINCT FROM 'close_topup'";
 
 const LIVE = 'd.archived_at IS NULL AND d.merged_into_id IS NULL';
+// Archived by hand (not merged away). Only editors may list these.
+const ARCHIVED = 'd.archived_at IS NOT NULL AND d.merged_into_id IS NULL';
 const NO_TAGS = 'NOT EXISTS (SELECT 1 FROM gallery_design_tags nt WHERE nt.design_id = d.id)';
 
 // Filters shared by the list and the total. Returns { where, params }.
-function buildFilters(query) {
-  const where = [LIVE];
+// opts.archived lists archived designs instead of live ones (editors only;
+// the route checks the role).
+function buildFilters(query, opts = {}) {
+  const where = [opts.archived ? ARCHIVED : LIVE];
   const params = [];
   const typeId = positiveInt(query.type_id, null);
   if (typeId) { where.push('d.type_id = ?'); params.push(typeId); }
@@ -64,13 +68,20 @@ function orderBy(sort) {
   const date = 'COALESCE(c.taken_at, d.created_at) DESC, d.id DESC';
   if (sort === 'newest') return date;
   if (sort === 'shared') return `COALESCE(d.share_count, 0) DESC, ${date}`;
-  if (sort === 'ordered') {
-    return `(SELECT COUNT(*) FROM sale_items si
-              JOIN sales s ON s.id = si.sale_id
-              JOIN gallery_designs gd ON gd.id = si.gallery_design_id
-             WHERE COALESCE(gd.merged_into_id, gd.id) = d.id AND ${COUNTED_SALE}) DESC, ${date}`;
-  }
+  if (sort === 'ordered') return `COALESCE(oc.n, 0) DESC, ${date}`;
   return `COALESCE(d.is_best, 0) DESC, ${date}`;
+}
+
+// Most ordered: one pre-counted table of counted sale lines per design, with a
+// merged-away design's lines counted for the design it was merged into.
+function sortJoin(sort) {
+  if (sort !== 'ordered') return '';
+  return `LEFT JOIN (SELECT COALESCE(gd.merged_into_id, gd.id) AS did, COUNT(*) AS n
+                       FROM sale_items si
+                       JOIN sales s ON s.id = si.sale_id
+                       JOIN gallery_designs gd ON gd.id = si.gallery_design_id
+                      WHERE ${COUNTED_SALE}
+                      GROUP BY 1) oc ON oc.did = d.id`;
 }
 
 function parsePaging(query) {
@@ -88,6 +99,7 @@ async function filterDesignIds(db, query, cap) {
     `SELECT d.id
        FROM gallery_designs d
        LEFT JOIN gallery_media c ON c.id = d.cover_media_id
+       ${sortJoin(sort)}
       WHERE ${where}
       ORDER BY ${orderBy(sort)}
       LIMIT ?`
@@ -95,10 +107,10 @@ async function filterDesignIds(db, query, cap) {
   return rows.map((r) => r.id);
 }
 
-async function listDesigns(db, query) {
+async function listDesigns(db, query, opts = {}) {
   const sort = SORTS.includes(query.sort) ? query.sort : 'best';
   const { limit, offset } = parsePaging(query);
-  const { where, params } = buildFilters(query);
+  const { where, params } = buildFilters(query, opts);
   const rows = await db.prepare(
     `SELECT d.id, d.code, d.title, d.type_id, d.is_best,
             c.kind AS cover_kind, c.thumb_path AS cover_thumb, c.display_path AS cover_display,
@@ -106,6 +118,7 @@ async function listDesigns(db, query) {
             EXISTS (SELECT 1 FROM gallery_media v WHERE v.design_id = d.id AND v.kind = 'video') AS has_video
        FROM gallery_designs d
        LEFT JOIN gallery_media c ON c.id = d.cover_media_id
+       ${sortJoin(sort)}
       WHERE ${where}
       ORDER BY ${orderBy(sort)}
       LIMIT ? OFFSET ?`
@@ -133,8 +146,9 @@ async function listDesigns(db, query) {
 }
 
 // Finds a design by numeric id or by code (any case) and follows one merge hop.
-// Returns { design, resolvedFrom } or null.
-async function resolveDesign(db, idOrCode) {
+// Returns { design, resolvedFrom } or null. opts.allowArchived (editors only)
+// also returns a design that was archived by hand.
+async function resolveDesign(db, idOrCode, opts = {}) {
   const raw = String(idOrCode || '').trim();
   if (!raw) return null;
   const hit = /^\d+$/.test(raw) && raw.length <= 9
@@ -143,10 +157,10 @@ async function resolveDesign(db, idOrCode) {
   if (!hit) return null;
   if (hit.merged_into_id) {
     const kept = await db.prepare('SELECT * FROM gallery_designs WHERE id = ?').get(hit.merged_into_id);
-    if (!kept || kept.archived_at) return null;
+    if (!kept || (kept.archived_at && !opts.allowArchived)) return null;
     return { design: kept, resolvedFrom: hit.code };
   }
-  if (hit.archived_at) return null;
+  if (hit.archived_at && !opts.allowArchived) return null;
   return { design: hit, resolvedFrom: null };
 }
 
@@ -181,6 +195,7 @@ async function designDetail(db, design, resolvedFrom, role) {
     title: design.title || null,
     type: type ? { id: type.id, name: type.name } : null,
     is_best: Number(design.is_best) === 1,
+    archived: !!design.archived_at,
     tags: tags.map((t) => ({ id: t.id, tag_group: t.tag_group, name: t.name })),
     media: media.map((m) => ({
       id: m.id,
