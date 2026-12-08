@@ -8,7 +8,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { canEditGallery, canSellGallery, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS } from '../utils/gallery';
+import { canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 
@@ -90,12 +90,13 @@ export default function GalleryDesignScreen({ navigation, route }) {
 
   const media = design ? (design.media || []) : [];
   const current = media[index];
-  const near = current && current.near_duplicate;
+  const near = canEdit && current && current.near_duplicate;
 
   const keepBoth = guard(async () => {
     setBusy(true);
     try {
       await api.galleryKeepMedia(current.id);
+      markGalleryDirty();
       await load();
     } catch (e) {
       showAlert('Could not keep both', (e && e.message) || 'Please try again.');
@@ -107,6 +108,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
       setBusy(true);
       try {
         const res = await api.galleryDeleteMedia(current.id);
+        markGalleryDirty();
         if (res && res.data && res.data.design_archived) { navigation.goBack(); return; }
         await load();
       } catch (e) {

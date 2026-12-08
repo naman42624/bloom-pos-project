@@ -77,3 +77,13 @@ export const TAG_GROUP_ORDER = ['colour', 'flowers', 'occasion', 'size', 'other'
 
 export const EMPTY_COPY = 'No designs yet. Tap Upload to add photos.';
 export const NO_MATCH_COPY = 'Nothing matches. Clear a filter or search for something else.';
+
+// Set by the design screen when it changes something (keep, delete, archive), so the
+// grid reloads once on return instead of on every return.
+let galleryDirty = false;
+export const markGalleryDirty = () => { galleryDirty = true; };
+export function takeGalleryDirty() {
+  const was = galleryDirty;
+  galleryDirty = false;
+  return was;
+}

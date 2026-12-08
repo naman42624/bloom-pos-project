@@ -10,7 +10,7 @@ import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
-  GALLERY_SORTS, TAG_GROUP_LABELS, TAG_GROUP_ORDER, EMPTY_COPY, NO_MATCH_COPY,
+  GALLERY_SORTS, takeGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, EMPTY_COPY, NO_MATCH_COPY,
 } from '../utils/gallery';
 
 const PAGE = 40;
@@ -57,6 +57,8 @@ export default function GalleryScreen({ navigation }) {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [moreError, setMoreError] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState(new Set());
 
@@ -82,24 +84,36 @@ export default function GalleryScreen({ navigation }) {
     const mine = ++reqRef.current;
     if (page === 1) setLoading(true); else setLoadingMore(true);
     setError('');
+    setMoreError(false);
     try {
       const res = await api.galleryDesigns({ ...params, page });
       if (mine !== reqRef.current) return;
       const rows = res.data || [];
       pageRef.current = page;
-      setItems((prev) => (page === 1 ? rows : [...prev, ...rows]));
+      setItems((prev) => {
+        if (page === 1) return rows;
+        const seen = new Set(prev.map((d) => d.id));
+        return [...prev, ...rows.filter((d) => !seen.has(d.id))];
+      });
       setTotal(Number(res.total || 0));
       setToTagCount(Number(res.to_tag_count || 0));
     } catch (e) {
       if (mine !== reqRef.current) return;
-      setError((e && e.message) || "We couldn't load the gallery. Check the connection and tap Try again.");
+      if (page === 1) {
+        setItems([]);
+        setError((e && e.message) || "We couldn't load the gallery. Check the connection and tap Try again.");
+      } else {
+        setMoreError(true);
+      }
     } finally {
-      if (mine === reqRef.current) { setLoading(false); setLoadingMore(false); }
+      if (mine === reqRef.current) { setLoading(false); setLoadingMore(false); setRefreshing(false); }
     }
   }, [params]);
 
-  // Reload page 1 whenever a filter changes, and when coming back from a design.
-  useFocusEffect(useCallback(() => { load(1); }, [load]));
+  // Load page 1 on first mount and whenever a filter changes.
+  useEffect(() => { load(1); }, [load]);
+  // Coming back from a design keeps the list as it was, unless that screen changed something.
+  useFocusEffect(useCallback(() => { if (takeGalleryDirty()) load(1); }, [load]));
 
   useEffect(() => {
     api.galleryTypes().then((r) => setTypes((r.data || []).filter((t) => t.is_active))).catch(() => {});
@@ -113,7 +127,7 @@ export default function GalleryScreen({ navigation }) {
   const filtered = !!(typeId || tagIds.size || best || toTag || q);
 
   const onEndReached = () => {
-    if (loading || loadingMore || error || items.length >= total) return;
+    if (loading || loadingMore || error || moreError || items.length >= total) return;
     load(pageRef.current + 1);
   };
 
@@ -121,6 +135,10 @@ export default function GalleryScreen({ navigation }) {
   const startSelect = (id) => { setSelectMode(true); setSelected(new Set([id])); };
 
   const openDesign = (d) => navigation.navigate('GalleryDesign', { id: d.id, code: d.code });
+  const onLong = (d) => {
+    if (actions.length === 0) { openDesign(d); return; }
+    if (selectMode) onTile(d); else startSelect(d.id);
+  };
   const onTile = (d) => {
     if (!selectMode) { openDesign(d); return; }
     const next = toggleSelection(selected, d.id);
@@ -151,7 +169,7 @@ export default function GalleryScreen({ navigation }) {
     return (
       <TouchableOpacity
         onPress={() => onTile(item)}
-        onLongPress={() => (selectMode ? onTile(item) : startSelect(item.id))}
+        onLongPress={() => onLong(item)}
         accessibilityRole="button"
         accessibilityLabel={`Design ${item.code}${item.is_best ? ', best' : ''}`}
         style={[styles.tile, { width: colWidth, height: colWidth }, on && styles.tileOn]}
@@ -217,7 +235,7 @@ export default function GalleryScreen({ navigation }) {
       ))}
       <View style={styles.countRow}>
         <Text style={styles.countLabel}>{total} {total === 1 ? 'design' : 'designs'}</Text>
-        {selectMode ? (
+        {actions.length === 0 ? null : selectMode ? (
           <TouchableOpacity onPress={exitSelect} style={styles.selectBtn} accessibilityRole="button"><Text style={styles.selectBtnText}>Cancel</Text></TouchableOpacity>
         ) : (
           <TouchableOpacity onPress={() => setSelectMode(true)} style={styles.selectBtn} accessibilityRole="button"><Text style={styles.selectBtnText}>Select</Text></TouchableOpacity>
@@ -248,7 +266,14 @@ export default function GalleryScreen({ navigation }) {
           renderItem={renderItem}
           ListHeaderComponent={header}
           ListEmptyComponent={empty}
-          ListFooterComponent={loadingMore ? <ActivityIndicator style={{ margin: Spacing.md }} color={Colors.primary} /> : null}
+          ListFooterComponent={moreError ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyText}>Couldn't load more. Check your internet.</Text>
+              <TouchableOpacity onPress={() => load(pageRef.current + 1)} style={styles.retryBtn} accessibilityRole="button"><Text style={styles.retryText}>Try again</Text></TouchableOpacity>
+            </View>
+          ) : loadingMore ? <ActivityIndicator style={{ margin: Spacing.md }} color={Colors.primary} /> : null}
+          refreshing={refreshing}
+          onRefresh={() => { setRefreshing(true); load(1); }}
           columnWrapperStyle={{ gap: GAP, paddingHorizontal: Spacing.sm, marginBottom: GAP }}
           onEndReached={onEndReached}
           onEndReachedThreshold={0.5}
