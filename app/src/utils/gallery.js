@@ -35,6 +35,12 @@ export function askPriceUrl(whatsapp, code) {
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 }
 
+// Public link path -> token, or null. Tokens are 32 chars of base64url.
+export function galleryTokenFromPath(path) {
+  const m = /^\/+g\/([A-Za-z0-9_-]{32})\/?$/.exec(String(path || ''));
+  return m ? m[1] : null;
+}
+
 export function uploadSummary({ added = 0, duplicate = 0, failed = 0 } = {}) {
   const parts = [];
   if (added > 0) parts.push(`✓ ${added} added`);

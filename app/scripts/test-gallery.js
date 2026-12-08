@@ -56,6 +56,17 @@ test('mediaUrl joins an origin and leaves full urls alone', () => {
   assert.strictEqual(g.mediaUrl(null, 'https://x.test'), null);
 });
 
+test('galleryTokenFromPath matches 32 chars, with or without a trailing slash, and nothing else', () => {
+  const t = 'abcDEF123_-abcDEF123_-abcDEF1234';
+  assert.strictEqual(t.length, 32);
+  assert.strictEqual(g.galleryTokenFromPath('/g/' + t), t);
+  assert.strictEqual(g.galleryTokenFromPath('/g/' + t + '/'), t);
+  assert.strictEqual(g.galleryTokenFromPath('/g/' + t.slice(1)), null);
+  assert.strictEqual(g.galleryTokenFromPath('/g/' + t + 'x'), null);
+  assert.strictEqual(g.galleryTokenFromPath('/p/' + t), null);
+  assert.strictEqual(g.galleryTokenFromPath(null), null);
+});
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const asyncTests = [];
 const atest = (n, f) => asyncTests.push({ n, f });
