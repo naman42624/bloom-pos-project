@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, Image, Linking, Platform, Modal,
-  ActivityIndicator, RefreshControl, useWindowDimensions,
+  ActivityIndicator, RefreshControl, ScrollView, useWindowDimensions,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
@@ -156,7 +156,11 @@ export default function GalleryLinkPageScreen({ token }) {
     const copy = problem === 'ended' ? ENDED_COPY : problem === 'busy' ? BUSY_COPY : OFFLINE_COPY;
     const wa = ended && ended.whatsapp ? String(ended.whatsapp).replace(/\D/g, '') : '';
     return (
-      <View style={[styles.page, styles.center, { padding: Spacing.lg }]}>
+      <ScrollView
+        style={styles.page}
+        contentContainerStyle={[styles.center, { flexGrow: 1, padding: Spacing.lg }]}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+      >
         {problem === 'ended' && ended && ended.shop_name ? <Text style={styles.shop}>{ended.shop_name}</Text> : null}
         <Text style={styles.message}>{copy}</Text>
         {problem === 'ended' && wa ? (
@@ -169,7 +173,7 @@ export default function GalleryLinkPageScreen({ token }) {
             <Text style={styles.askText}>Try again</Text>
           </TouchableOpacity>
         ) : null}
-      </View>
+      </ScrollView>
     );
   }
 
@@ -221,7 +225,7 @@ export default function GalleryLinkPageScreen({ token }) {
             </TouchableOpacity>
             {whatsapp ? (
               <TouchableOpacity onPress={() => openLink(askPriceUrl(whatsapp, item.code))} accessibilityRole="button" accessibilityLabel={`Ask price for ${item.code}`} style={styles.askBtn}>
-                <Text style={styles.askText}>Ask price</Text>
+                <Text style={styles.askText} numberOfLines={2}>{`Ask price for ${item.code}`}</Text>
               </TouchableOpacity>
             ) : null}
           </View>
