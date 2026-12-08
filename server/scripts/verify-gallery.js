@@ -767,9 +767,205 @@ check('share: deleting the cover media removes its share file', async () => {
   assert(!fs.existsSync(path.join(UPLOADS, rel)), 'share file left behind');
 });
 
+// ---- Task 7: links and the public API ----
+const L = { ids: [], types: [], waBackup: null, others: null, sleptForPublic: false };
+async function linkFixtures() {
+  await editFixtures();
+  if (L.others) return;
+  const db = await getDb();
+  L.waBackup = (await db.prepare("SELECT value FROM settings WHERE key = 'gallery_whatsapp_number'").get()).value;
+  L.others = await makeUser('counter_staff', `98994${String(runTag).padStart(5, '0')}`);
+}
+const setWa = async (v) => (await getDb()).prepare("UPDATE settings SET value = ? WHERE key = 'gallery_whatsapp_number'").run(v);
+async function mkLink(token, body) {
+  const r = await send(token, 'POST', '/links', body);
+  if (r.status === 201) L.ids.push(r.data.id);
+  return r;
+}
+const pubGet = async (t) => {
+  const res = await fetch(`${process.env.API_BASE_URL}/gallery-public/${t}`);
+  let b = null;
+  try { b = await res.json(); } catch (_e) { /* not json */ }
+  return { status: res.status, body: b, data: b && b.data };
+};
+
+check('links: make from ids; url ends /g/<32 chars>; list shows it', async () => {
+  await linkFixtures();
+  await setWa('919876543210');
+  const r = await mkLink(U.staff, { title: '  Wedding picks ', expires_days: 7, design_ids: [E.b.id, E.a.id, E.b.id, 2147483000] });
+  assert(r.status === 201, `make ${r.status} ${JSON.stringify(r.body)}`);
+  assert(/\/g\/[A-Za-z0-9_-]{32}$/.test(r.data.url) && r.data.token.length === 32, `url ${r.data.url}`);
+  assert(r.data.expires_at, 'expires set');
+  const db = await getDb();
+  const rows = await db.prepare('SELECT design_id FROM gallery_link_designs WHERE link_id = ? ORDER BY sort_order').all(r.data.id);
+  assert(JSON.stringify(rows.map((x) => x.design_id)) === JSON.stringify([E.b.id, E.a.id]), `order ${JSON.stringify(rows)}`);
+  const never = await mkLink(U.staff, { title: 'No end', expires_days: 0, design_ids: [E.a.id] });
+  assert(never.status === 201 && never.data.expires_at === null, `never ${JSON.stringify(never.body)}`);
+  const l = await send(U.staff, 'GET', '/links');
+  const mine = l.data.find((x) => x.id === r.data.id);
+  assert(l.status === 200 && mine && mine.title === 'Wedding picks' && mine.design_count === 2 && mine.view_count === 0 && mine.can_switch_off === true && mine.created_by_name, `list ${JSON.stringify(mine)}`);
+  assert(l.data[0].id === never.data.id, 'newest first');
+  const t = await mkLink(U.staff, { title: '', expires_days: 7, design_ids: [E.a.id] });
+  assert(t.status === 400 && t.body.message === 'Give the link a short name.', `title ${JSON.stringify(t.body)}`);
+  const long = await mkLink(U.staff, { title: 'x'.repeat(81), expires_days: 7, design_ids: [E.a.id] });
+  assert(long.status === 400, `long ${long.status}`);
+  const bad = await mkLink(U.staff, { title: 'a', expires_days: 5, design_ids: [E.a.id] });
+  assert(bad.status === 400 && bad.body.message === 'Pick when the link ends: 7, 30 or 90 days, or never.', `days ${JSON.stringify(bad.body)}`);
+  const none = await mkLink(U.staff, { title: 'a', expires_days: 7, design_ids: [2147483000] });
+  assert(none.status === 400 && none.body.message === 'Pick at least one design.', `none ${JSON.stringify(none.body)}`);
+  const fl = await makeUser('florist_staff', `98993${String(runTag).padStart(5, '0')}`);
+  assert((await send(fl, 'POST', '/links', { title: 'a', expires_days: 7, design_ids: [E.a.id] })).status === 403, 'florist make');
+  assert((await send(fl, 'GET', '/links')).status === 403, 'florist list');
+});
+
+check('links: refused with role copy when no WhatsApp number', async () => {
+  await linkFixtures();
+  await setWa('');
+  const body = { title: 'a', expires_days: 7, design_ids: [E.a.id] };
+  const o = await mkLink(E.owner, body);
+  assert(o.status === 409 && o.body.message === "Add the shop's WhatsApp number in Settings → Gallery first.", `owner ${JSON.stringify(o.body)}`);
+  const s = await mkLink(U.staff, body);
+  assert(s.status === 409 && s.body.message === "Ask the owner to add the shop's WhatsApp number.", `staff ${JSON.stringify(s.body)}`);
+  await setWa('919876543210');
+});
+
+check('links: filter snapshot; more than 200 refused with copy', async () => {
+  await linkFixtures();
+  await setWa('919876543210');
+  const r = await mkLink(U.staff, { title: 'By type', expires_days: 30, filter: { type_id: E.type }, sort: 'newest' });
+  assert(r.status === 201, `filter ${r.status} ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  const n = await db.prepare('SELECT COUNT(*) AS n FROM gallery_link_designs WHERE link_id = ?').get(r.data.id);
+  const live = await db.prepare('SELECT COUNT(*) AS n FROM gallery_designs WHERE type_id = ? AND archived_at IS NULL AND merged_into_id IS NULL').get(E.type);
+  assert(Number(n.n) === Number(live.n) && Number(n.n) >= 3, `snapshot ${n.n} vs live ${live.n}`);
+  const t = await db.prepare('INSERT INTO gallery_types (name, code_prefix, sort_order) VALUES (?, ?, 97)').run(`Link big ${runTag}`, `L${runTag}`.slice(0, 9));
+  L.types.push(t.lastInsertRowid);
+  await db.prepare(`INSERT INTO gallery_designs (type_id, code) SELECT ?, ? || '-' || g FROM generate_series(1, 201) g`).run(t.lastInsertRowid, `LB${runTag}`);
+  const big = await mkLink(U.staff, { title: 'Big', expires_days: 30, filter: { type_id: t.lastInsertRowid } });
+  assert(big.status === 400 && big.body.message === "That's more than 200 designs. Pick fewer, or filter more.", `big ${big.status} ${JSON.stringify(big.body)}`);
+  await db.prepare("UPDATE gallery_designs SET archived_at = NOW() WHERE type_id = ? AND code = ?").run(t.lastInsertRowid, `LB${runTag}-1`);
+  const ok = await mkLink(U.staff, { title: 'Exactly 200', expires_days: 30, filter: { type_id: t.lastInsertRowid } });
+  assert(ok.status === 201, `200 ${ok.status} ${JSON.stringify(ok.body)}`);
+  const empty = await mkLink(U.staff, { title: 'Empty', expires_days: 30, filter: { q: `nothing-matches-${runTag}-zz` } });
+  assert(empty.status === 400 && empty.body.message === 'Pick at least one design.', `empty ${JSON.stringify(empty.body)}`);
+});
+
+check('links: counter staff cannot switch off another person link; owner can', async () => {
+  await linkFixtures();
+  await setWa('919876543210');
+  const r = await mkLink(U.staff, { title: 'Mine', expires_days: 7, design_ids: [E.a.id] });
+  const no = await send(L.others, 'POST', `/links/${r.data.id}/off`);
+  assert(no.status === 403 && no.body.message === 'Only the person who made this link, or the owner, can switch it off.', `others ${JSON.stringify(no.body)}`);
+  const list = await send(L.others, 'GET', '/links');
+  assert(list.data.find((x) => x.id === r.data.id).can_switch_off === false, 'can_switch_off false');
+  const own = await send(U.staff, 'POST', `/links/${r.data.id}/off`);
+  assert(own.status === 200, `own ${own.status}`);
+  const r2 = await mkLink(U.staff, { title: 'Mine 2', expires_days: 7, design_ids: [E.a.id] });
+  const mgr = await send(E.owner, 'POST', `/links/${r2.data.id}/off`);
+  assert(mgr.status === 200, `owner ${mgr.status}`);
+  const row = await (await getDb()).prepare('SELECT disabled_at FROM gallery_links WHERE id = ?').get(r2.data.id);
+  assert(row.disabled_at, 'disabled_at set');
+  assert((await send(U.staff, 'POST', '/links/2147483000/off')).status === 404, 'unknown 404');
+});
+
+// Public checks come last; the limiter test is the very last of them.
+async function publicSetup() {
+  await linkFixtures();
+  await setWa('919876543210');
+  if (!L.sleptForPublic) {
+    L.sleptForPublic = true;
+    await new Promise((r) => setTimeout(r, 65000));
+  }
+}
+const walk = (v, keys = [], at = '') => {
+  if (Array.isArray(v)) v.forEach((x) => walk(x, keys, at));
+  else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { keys.push(k); walk(x, keys, `${at}.${k}`); }
+  return keys;
+};
+
+check('public: answer keys are exactly the allowlist; no price, note, tag or id', async () => {
+  await publicSetup();
+  const db = await getDb();
+  // A design with a price guide, tags, shares and a note: none of it may leak.
+  await db.prepare("UPDATE gallery_designs SET price_min = 111, price_max = 222, price_note = 'secretnote', share_count = 7, title = 'sekrit title' WHERE id = ?").run(E.a.id);
+  await db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING design_id').run(E.a.id, E.tagA);
+  const r = await mkLink(U.staff, { title: 'Public one', expires_days: 7, design_ids: [E.a.id, E.b.id] });
+  const p = await pubGet(r.data.token);
+  assert(p.status === 200 && p.body.success === true, `pub ${p.status} ${JSON.stringify(p.body)}`);
+  const top = Object.keys(p.data).sort().join(',');
+  assert(top === 'designs,shop_name,title,whatsapp', `top ${top}`);
+  assert(p.data.whatsapp === '919876543210' && p.data.title === 'Public one' && p.data.shop_name, 'fields');
+  assert(p.data.designs.length === 2 && p.data.designs[0].code === E.a.code && p.data.designs[1].code === E.b.code, 'order');
+  const dk = Object.keys(p.data.designs[0]).sort().join(',');
+  assert(dk === 'code,display_url,kind,media,poster_url,thumb_url,video_url', `design keys ${dk}`);
+  const mk = Object.keys(p.data.designs[0].media[0]).sort().join(',');
+  assert(mk === 'display_url,kind,poster_url,thumb_url,video_url', `media keys ${mk}`);
+  const bad = walk(p.body).filter((k) => /price|note|tag|sold|cost|share_count|created_by|id$/.test(k));
+  assert(!bad.length, `leaked keys ${bad}`);
+  const text = JSON.stringify(p.body);
+  assert(!/secretnote|sekrit|111|222/.test(text.replace(/\/uploads\/[^"]*/g, '')), 'leaked value');
+  assert(!text.includes('hq'), 'hq path leaked');
+  const v = await db.prepare('SELECT view_count FROM gallery_links WHERE id = ?').get(r.data.id);
+  assert(Number(v.view_count) === 1, `views ${v.view_count}`);
+  await db.prepare('UPDATE gallery_designs SET price_min = NULL, price_max = NULL, price_note = NULL, share_count = 0, title = NULL WHERE id = ?').run(E.a.id);
+});
+
+check('public: merged design shows the kept code; archived dropped; all archived is 410 ended', async () => {
+  await publicSetup();
+  const db = await getDb();
+  const mk = async (seed) => {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + seed, 'asc'), `p${seed}.jpg`, 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `fixture ${r.status}`);
+    return r.data.design;
+  };
+  const x = await mk(701); const y = await mk(702); const z = await mk(703);
+  const r = await mkLink(U.staff, { title: 'Merge', expires_days: 7, design_ids: [y.id, x.id, z.id] });
+  const m = await send(E.manager, 'POST', '/designs/merge', { design_ids: [x.id, y.id] });
+  assert(m.status === 200, `merge ${m.status} ${JSON.stringify(m.body)}`);
+  const kept = x.id < y.id ? x : y;
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(z.id);
+  const p = await pubGet(r.data.token);
+  assert(p.status === 200 && p.data.designs.length === 1 && p.data.designs[0].code === kept.code, `merged ${JSON.stringify(p.body)}`);
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(kept.id);
+  const e = await pubGet(r.data.token);
+  assert(e.status === 410 && e.body.ended === true && e.body.success === false && e.body.whatsapp === '919876543210' && 'shop_name' in e.body, `ended ${JSON.stringify(e.body)}`);
+  assert(Object.keys(e.body).sort().join(',') === 'ended,shop_name,success,whatsapp', 'ended keys');
+  const v = await db.prepare('SELECT view_count FROM gallery_links WHERE id = ?').get(r.data.id);
+  assert(Number(v.view_count) === 1, `views ${v.view_count}`);
+});
+
+check('public: expired, switched off, unknown and malformed tokens are 410 with whatsapp; views unchanged', async () => {
+  await publicSetup();
+  const db = await getDb();
+  const a = await mkLink(U.staff, { title: 'Exp', expires_days: 7, design_ids: [E.a.id] });
+  const b = await mkLink(U.staff, { title: 'Off', expires_days: 0, design_ids: [E.a.id] });
+  await db.prepare("UPDATE gallery_links SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = ?").run(a.data.id);
+  await send(U.staff, 'POST', `/links/${b.data.id}/off`);
+  for (const t of [a.data.token, b.data.token, 'A'.repeat(32), 'short', 'x'.repeat(33), '../../etc/passwd']) {
+    const r = await pubGet(encodeURIComponent(t));
+    assert(r.status === 410 && r.body.ended === true && r.body.whatsapp === '919876543210', `${t}: ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  const rows = await db.prepare('SELECT view_count FROM gallery_links WHERE id IN (?, ?)').all(a.data.id, b.data.id);
+  assert(rows.every((x) => Number(x.view_count) === 0), 'views moved');
+});
+
+check('public: 31st call in a minute is 429', async () => {
+  await publicSetup();
+  let last;
+  for (let i = 0; i < 31; i++) last = await pubGet('A'.repeat(32));
+  assert(last.status === 429 && last.body.message === 'Too many requests — please try again in a minute.', JSON.stringify(last));
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
+    for (const id of L.ids) await db.prepare('DELETE FROM gallery_links WHERE id = ?').run(id);
+    for (const id of L.types) {
+      await db.prepare('DELETE FROM gallery_designs WHERE type_id = ?').run(id);
+      await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(id);
+    }
+    if (L.waBackup !== null) await db.prepare("UPDATE settings SET value = ? WHERE key = 'gallery_whatsapp_number'").run(L.waBackup);
+    // earlier tasks' cleanup follows
     for (const id of U.designIds) {
       const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path FROM gallery_media WHERE design_id = ?').all(id);
       for (const m of media) gm.removeFiles(Object.values(m));

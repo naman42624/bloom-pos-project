@@ -79,6 +79,22 @@ function parsePaging(query) {
   return { limit, offset: (page - 1) * limit };
 }
 
+// Ids of every live design a list filter matches, in list order, capped.
+// LEFT JOIN on the cover so designs without media are kept.
+async function filterDesignIds(db, query, cap) {
+  const sort = SORTS.includes(query.sort) ? query.sort : 'best';
+  const { where, params } = buildFilters(query);
+  const rows = await db.prepare(
+    `SELECT d.id
+       FROM gallery_designs d
+       LEFT JOIN gallery_media c ON c.id = d.cover_media_id
+      WHERE ${where}
+      ORDER BY ${orderBy(sort)}
+      LIMIT ?`
+  ).all(...params, cap);
+  return rows.map((r) => r.id);
+}
+
 async function listDesigns(db, query) {
   const sort = SORTS.includes(query.sort) ? query.sort : 'best';
   const { limit, offset } = parsePaging(query);
@@ -182,4 +198,4 @@ async function designDetail(db, design, resolvedFrom, role) {
   return out;
 }
 
-module.exports = { listDesigns, resolveDesign, designDetail, parseIds, escapeLike };
+module.exports = { url, filterDesignIds, listDesigns, resolveDesign, designDetail, parseIds, escapeLike };

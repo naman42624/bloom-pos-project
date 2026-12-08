@@ -1,12 +1,14 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
+const crypto = require('crypto');
 const fs = require('fs');
 
 const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT } = require('../utils/gallery-access');
-const { listDesigns, resolveDesign, designDetail } = require('../utils/gallery-query');
+const { listDesigns, resolveDesign, designDetail, filterDesignIds, url } = require('../utils/gallery-query');
+const { PUBLIC_APP_URL, publicUrlMissingInProduction } = require('../utils/public-url');
 const { allocateCode } = require('../utils/gallery-codes');
 const gm = require('../utils/gallery-media');
 
@@ -279,8 +281,7 @@ function parsePrice(v) {
 }
 
 // The async adapter JSON-encodes arrays, so ids go in as a Postgres array literal (ids are validated integers).
-const url = (rel) => (rel ? `/uploads/${rel}` : null);
-const pgArr =(a) => `{${a.join(',')}}`;
+const pgArr = (a) => `{${a.join(',')}}`;
 const mediaFiles = (row) => MEDIA_PATHS.map((k) => row[k]).filter(Boolean);
 
 // POST /api/gallery/designs/bulk
@@ -760,6 +761,122 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
     }
     return res.json({ success: true, data: out });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// ---- Customer links ----
+const LINK_MAX = 200;
+const LINK_DAYS = [7, 30, 90, 0];
+const LINK_TOO_MANY = "That's more than 200 designs. Pick fewer, or filter more.";
+
+// POST /api/gallery/links { title, expires_days, design_ids[] | filter }
+router.post('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const title = typeof b.title === 'string' ? b.title.trim() : '';
+    if (title.length < 1 || title.length > 80) return fail(res, 400, 'Give the link a short name.');
+    const days = Number(b.expires_days);
+    if (!LINK_DAYS.includes(days) || b.expires_days === '' || b.expires_days === null || typeof b.expires_days === 'boolean') {
+      return fail(res, 400, 'Pick when the link ends: 7, 30 or 90 days, or never.');
+    }
+    const db = await getDb();
+    const wa = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_whatsapp_number'").get();
+    if (!wa || !String(wa.value || '').trim()) {
+      return fail(res, 409, req.user.role === 'owner'
+        ? "Add the shop's WhatsApp number in Settings → Gallery first."
+        : 'Ask the owner to add the shop\'s WhatsApp number.');
+    }
+    if (publicUrlMissingInProduction()) {
+      return fail(res, 409, "Links can't be made until the shop's web address is set. Tell the owner.");
+    }
+
+    let wanted;
+    if (b.filter && typeof b.filter === 'object' && !Array.isArray(b.filter)) {
+      wanted = await filterDesignIds(db, b.filter, LINK_MAX + 1);
+      if (wanted.length > LINK_MAX) return fail(res, 400, LINK_TOO_MANY);
+    } else {
+      const ids = idList(b.design_ids, 1000);
+      if (!ids || !ids.length) return fail(res, 400, 'Pick at least one design.');
+      wanted = [];
+      for (const id of ids) {
+        const hit = await resolveDesign(db, String(id));
+        if (hit && !wanted.includes(hit.design.id)) wanted.push(hit.design.id);
+      }
+      if (wanted.length > LINK_MAX) return fail(res, 400, LINK_TOO_MANY);
+    }
+    if (!wanted.length) return fail(res, 400, 'Pick at least one design.');
+
+    const token = crypto.randomBytes(24).toString('base64url');
+    const link = await withTransaction(async (tx) => {
+      const row = await tx.prepare(
+        `INSERT INTO gallery_links (token, title, created_by, expires_at)
+         VALUES (?, ?, ?, CASE WHEN ?::int = 0 THEN NULL ELSE NOW() + ?::int * INTERVAL '1 day' END)
+         RETURNING id, expires_at`
+      ).get(token, title, req.user.id, days, days);
+      await tx.prepare(
+        `INSERT INTO gallery_link_designs (link_id, design_id, sort_order)
+         SELECT ?, x.id, x.ord - 1 FROM unnest(?::int[]) WITH ORDINALITY AS x(id, ord)
+         RETURNING link_id`
+      ).run(row.id, pgArr(wanted));
+      return row;
+    });
+    return res.status(201).json({
+      success: true,
+      data: { id: link.id, token, url: `${PUBLIC_APP_URL}/g/${token}`, expires_at: link.expires_at || null },
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/gallery/links
+router.get('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const canEdit = GALLERY_EDIT.includes(req.user.role);
+    const rows = await db.prepare(
+      `SELECT l.id, l.token, l.title, l.created_by, l.view_count, l.created_at, l.expires_at, l.disabled_at,
+              u.name AS created_by_name,
+              (SELECT COUNT(*) FROM gallery_link_designs ld WHERE ld.link_id = l.id) AS design_count
+         FROM gallery_links l
+         LEFT JOIN users u ON u.id = l.created_by
+        ORDER BY l.created_at DESC, l.id DESC`
+    ).all();
+    return res.json({
+      success: true,
+      data: rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        design_count: Number(r.design_count),
+        view_count: Number(r.view_count || 0),
+        created_by_name: r.created_by_name || null,
+        created_at: r.created_at,
+        expires_at: r.expires_at || null,
+        disabled_at: r.disabled_at || null,
+        url: `${PUBLIC_APP_URL}/g/${r.token}`,
+        can_switch_off: canEdit || r.created_by === req.user.id,
+      })),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/gallery/links/:id/off
+router.post('/links/:id/off', authorize(...GALLERY_SELL), async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!isId(id)) return fail(res, 404, 'That link was not found.');
+    const db = await getDb();
+    const link = await db.prepare('SELECT id, created_by FROM gallery_links WHERE id = ?').get(id);
+    if (!link) return fail(res, 404, 'That link was not found.');
+    if (!GALLERY_EDIT.includes(req.user.role) && link.created_by !== req.user.id) {
+      return fail(res, 403, 'Only the person who made this link, or the owner, can switch it off.');
+    }
+    const row = await db.prepare('UPDATE gallery_links SET disabled_at = COALESCE(disabled_at, NOW()) WHERE id = ? RETURNING id, disabled_at').get(id);
+    return res.json({ success: true, data: { id: row.id, disabled_at: row.disabled_at } });
   } catch (err) {
     return next(err);
   }
