@@ -1,0 +1,188 @@
+// Plain-node unit tests for utils/gallery-media.js. No server needed.
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
+const sharp = require('sharp');
+const ffmpegPath = require('ffmpeg-static');
+const gm = require('../utils/gallery-media');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gallery-units-'));
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+const abs = (rel) => path.join(__dirname, '..', 'uploads', rel);
+const created = [];
+const track = (r) => { if (r) for (const k of ['hq_path', 'display_path', 'thumb_path', 'video_path', 'poster_path']) if (r[k]) created.push(r[k]); return r; };
+
+// Deterministic pseudo random so fixtures are stable.
+function rng(seed) { let s = seed; return () => { s = (s * 1664525 + 1013904223) % 4294967296; return s / 4294967296; }; }
+// A smooth gradient plus noise. `flip` makes a clearly different picture.
+async function makePicture(w, h, seed, flip) {
+  const rnd = rng(seed);
+  const buf = Buffer.alloc(w * h * 3);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 3;
+    const g = flip ? (1 - x / w) * 255 : (x / w) * 255;
+    const n = (rnd() - 0.5) * 30;
+    buf[i] = Math.max(0, Math.min(255, g + n));
+    buf[i + 1] = Math.max(0, Math.min(255, (flip ? 1 - y / h : y / h) * 255 + n));
+    buf[i + 2] = Math.max(0, Math.min(255, 128 + n));
+  }
+  return sharp(buf, { raw: { width: w, height: h, channels: 3 } });
+}
+async function writeJpeg(file, w, h, seed, opts = {}, exif) {
+  let img = await makePicture(w, h, seed, opts.flip);
+  // withExif cannot set Orientation here (it is written as 1), so the
+  // orientation goes through withMetadata and the other tags through withExif.
+  if (exif) {
+    const { Orientation } = exif.IFD0 || {};
+    img = img.withMetadata({ orientation: Number(Orientation) }).withExif({ IFD3: exif.IFD3, IFD2: exif.IFD2 });
+  }
+  await img.jpeg({ quality: opts.quality || 85 }).toFile(file);
+  return file;
+}
+const long = (m) => Math.max(m.width, m.height);
+const filesInDir = () => (fs.existsSync(gm.GALLERY_DIR) ? fs.readdirSync(gm.GALLERY_DIR) : []).sort();
+
+test('hamming extremes', () => {
+  assert.strictEqual(gm.hamming('ffffffffffffffff', '0000000000000000'), 64);
+  assert.strictEqual(gm.hamming('0123456789abcdef', '0123456789abcdef'), 0);
+});
+
+test('dHash: same picture re-encoded is close, different picture is far', async () => {
+  const a = await writeJpeg(path.join(tmp, 'a.jpg'), 800, 600, 1);
+  const a40 = await writeJpeg(path.join(tmp, 'a40.jpg'), 800, 600, 1, { quality: 40 });
+  const b = await writeJpeg(path.join(tmp, 'b.jpg'), 800, 600, 2, { flip: true });
+  const ha = await gm.dHash(a);
+  assert.strictEqual(ha.length, 16);
+  assert.ok(gm.hamming(ha, await gm.dHash(a40)) <= 6);
+  assert.ok(gm.hamming(ha, await gm.dHash(b)) > 6);
+  assert.strictEqual(await gm.dHash(fs.readFileSync(a)), ha);
+});
+
+test('sha256File', async () => {
+  const f = path.join(tmp, 'h.txt');
+  fs.writeFileSync(f, 'abc');
+  assert.strictEqual(await gm.sha256File(f), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+});
+
+test('processPhoto: sizes, rotation, stripped metadata, taken_at', async () => {
+  const f = await writeJpeg(path.join(tmp, 'big.jpg'), 4000, 3000, 3, {}, {
+    IFD0: { Orientation: '6' },
+    IFD3: { GPSLatitudeRef: 'N', GPSLatitude: '12/1 0/1 0/1' },
+    IFD2: { DateTimeOriginal: '2024:05:01 10:00:00' },
+  });
+  const before = await sharp(f).metadata();
+  assert.ok(before.exif, 'fixture must carry EXIF');
+  assert.strictEqual(before.orientation, 6);
+  assert.ok(before.exif.toString('latin1').includes('2024:05:01'), 'fixture must carry the date');
+  const r = track(await gm.processPhoto(f));
+  assert.ok(/^gallery\/[0-9a-f]{32}\.jpg$/.test(r.hq_path));
+  const hq = await sharp(abs(r.hq_path)).metadata();
+  const dp = await sharp(abs(r.display_path)).metadata();
+  const th = await sharp(abs(r.thumb_path)).metadata();
+  assert.strictEqual(long(hq), 2560);
+  assert.strictEqual(long(dp), 1280);
+  assert.strictEqual(long(th), 320);
+  // Orientation 6 on a landscape file means the upright picture is portrait.
+  assert.ok(hq.height > hq.width, 'rotated to portrait');
+  assert.strictEqual(r.width, hq.width);
+  assert.strictEqual(r.height, hq.height);
+  assert.strictEqual(hq.exif, undefined);
+  assert.strictEqual(hq.orientation, undefined);
+  assert.strictEqual(r.bytes, fs.statSync(abs(r.hq_path)).size);
+  assert.strictEqual(r.phash.length, 16);
+  assert.ok(r.taken_at instanceof Date);
+  assert.ok(r.taken_at.toISOString().startsWith('2024-05-01'), r.taken_at.toISOString());
+  assert.ok(fs.existsSync(f), 'caller tmp file is left alone');
+});
+
+test('processPhoto does not enlarge a small photo', async () => {
+  const f = await writeJpeg(path.join(tmp, 'small.jpg'), 300, 200, 4);
+  const r = track(await gm.processPhoto(f));
+  const m = await sharp(abs(r.hq_path)).metadata();
+  assert.deepStrictEqual([m.width, m.height], [300, 200]);
+  assert.strictEqual(r.taken_at, null);
+});
+
+test('HEIC is refused with code HEIC', async () => {
+  const f = path.join(tmp, 'x.heic');
+  const b = Buffer.alloc(64);
+  b.writeUInt32BE(24, 0); b.write('ftypheic', 4, 'latin1');
+  fs.writeFileSync(f, b);
+  const before = filesInDir();
+  await assert.rejects(gm.processPhoto(f), (e) => e.code === 'HEIC');
+  assert.deepStrictEqual(filesInDir(), before);
+});
+
+test('text file renamed .jpg is BAD_IMAGE and leaves nothing behind', async () => {
+  const f = path.join(tmp, 'fake.jpg');
+  fs.writeFileSync(f, 'this is not a picture');
+  const before = filesInDir();
+  await assert.rejects(gm.processPhoto(f), (e) => e.code === 'BAD_IMAGE');
+  assert.deepStrictEqual(filesInDir(), before);
+});
+
+test('processVideo: duration, poster, thumb, location stripped', async () => {
+  const src = path.join(tmp, 'src.mp4');
+  execFileSync(ffmpegPath, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=640x360:rate=25',
+    '-pix_fmt', 'yuv420p', '-metadata', 'location=+12.3456+076.5432/', src]);
+  const probe = spawnSync(ffmpegPath, ['-i', src], { encoding: 'utf8' }).stderr;
+  assert.ok(/location/.test(probe), 'fixture must carry location');
+  const r = track(await gm.processVideo(src, '.mp4'));
+  assert.ok(r.duration_seconds >= 1.5 && r.duration_seconds <= 2.5, String(r.duration_seconds));
+  assert.ok(fs.existsSync(abs(r.poster_path)));
+  assert.ok(fs.existsSync(abs(r.thumb_path)));
+  assert.strictEqual(r.width, 640);
+  assert.strictEqual(r.height, 360);
+  assert.strictEqual(r.bytes, fs.statSync(abs(r.video_path)).size);
+  const out = spawnSync(ffmpegPath, ['-i', abs(r.video_path)], { encoding: 'utf8' }).stderr;
+  assert.ok(!/location/.test(out), 'location metadata removed');
+  assert.ok(fs.existsSync(src), 'caller tmp file is left alone');
+});
+
+test('processVideo: garbage is BAD_VIDEO and leaves nothing behind', async () => {
+  const f = path.join(tmp, 'bad.mp4');
+  fs.writeFileSync(f, 'not a video at all');
+  const before = filesInDir();
+  await assert.rejects(gm.processVideo(f, '.mp4'), (e) => e.code === 'BAD_VIDEO');
+  assert.deepStrictEqual(filesInDir(), before);
+});
+
+test('makeShareCopy stamps the bottom-right corner', async () => {
+  const f = await writeJpeg(path.join(tmp, 'share.jpg'), 1600, 1200, 5);
+  const r = track(await gm.processPhoto(f));
+  const rel = await gm.makeShareCopy(r.display_path, 'TR-142');
+  created.push(rel);
+  assert.notStrictEqual(rel, r.display_path);
+  const a = await sharp(abs(r.display_path)).metadata();
+  const b = await sharp(abs(rel)).metadata();
+  assert.strictEqual(b.format, 'jpeg');
+  assert.deepStrictEqual([b.width, b.height], [a.width, a.height]);
+  const region = { left: a.width - 200, top: a.height - 60, width: 200, height: 60 };
+  const ra = await sharp(abs(r.display_path)).extract(region).raw().toBuffer();
+  const rb = await sharp(abs(rel)).extract(region).raw().toBuffer();
+  assert.ok(!ra.equals(rb), 'corner differs');
+});
+
+test('freeDiskMb is positive', async () => assert.ok((await gm.freeDiskMb(os.tmpdir())) > 0));
+
+test('removeFiles never throws', () => {
+  gm.removeFiles(['gallery/does-not-exist.jpg', null, undefined]);
+});
+
+(async () => {
+  const startFiles = filesInDir();
+  let pass = 0;
+  for (const [name, fn] of tests) {
+    try { await fn(); pass++; console.log(`ok   ${name}`); }
+    catch (e) { console.log(`FAIL ${name}\n     ${e && e.stack ? e.stack.split('\n').slice(0, 3).join('\n     ') : e}`); }
+  }
+  gm.removeFiles(created);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  const leftover = filesInDir().filter((x) => !startFiles.includes(x));
+  if (leftover.length) { console.log(`FAIL leftover files in GALLERY_DIR: ${leftover.join(', ')}`); pass = -1; }
+  console.log(`${pass < 0 ? 0 : pass}/${tests.length} passed`);
+  process.exit(pass === tests.length ? 0 : 1);
+})();
