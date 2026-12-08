@@ -64,15 +64,30 @@ router.get('/:token', async (req, res) => {
         ORDER BY ld.sort_order, ld.design_id`
     ).all(link.id);
     const seen = new Set();
-    const designs = [];
+    const uniq = [];
     for (const r of rows) {
       if (seen.has(r.design_id)) continue;
       seen.add(r.design_id);
-      const media = await db.prepare(
-        `SELECT kind, thumb_path, display_path, poster_path, video_path FROM gallery_media
-          WHERE design_id = ?
-          ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, sort_order, id`
-      ).all(r.design_id, r.cover_media_id || 0);
+      uniq.push(r);
+    }
+    // One query for every design's media, whatever the link size.
+    const byDesign = new Map();
+    if (uniq.length) {
+      const all = await db.prepare(
+        `SELECT m.design_id, m.kind, m.thumb_path, m.display_path, m.poster_path, m.video_path
+           FROM gallery_media m
+           JOIN gallery_designs k ON k.id = m.design_id
+          WHERE m.design_id = ANY(?::int[])
+          ORDER BY m.design_id, CASE WHEN m.id = k.cover_media_id THEN 0 ELSE 1 END, m.sort_order, m.id`
+      ).all(`{${uniq.map((r) => r.design_id).join(',')}}`);
+      for (const m of all) {
+        if (!byDesign.has(m.design_id)) byDesign.set(m.design_id, []);
+        byDesign.get(m.design_id).push(m);
+      }
+    }
+    const designs = [];
+    for (const r of uniq) {
+      const media = byDesign.get(r.design_id) || [];
       if (!media.length) continue;
       const cover = mediaOut(media[0]);
       designs.push({ code: r.code, ...cover, media: media.map(mediaOut) });

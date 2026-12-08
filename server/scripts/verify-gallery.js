@@ -811,6 +811,10 @@ check('links: make from ids; url ends /g/<32 chars>; list shows it', async () =>
   assert(long.status === 400, `long ${long.status}`);
   const bad = await mkLink(U.staff, { title: 'a', expires_days: 5, design_ids: [E.a.id] });
   assert(bad.status === 400 && bad.body.message === 'Pick when the link ends: 7, 30 or 90 days, or never.', `days ${JSON.stringify(bad.body)}`);
+  for (const odd of [' ', [7], '', null, true, 7.5, '7 ', 'x']) {
+    const o = await mkLink(U.staff, { title: 'a', expires_days: odd, design_ids: [E.a.id] });
+    assert(o.status === 400 && o.body.message === 'Pick when the link ends: 7, 30 or 90 days, or never.', `odd ${JSON.stringify(odd)} ${o.status}`);
+  }
   const none = await mkLink(U.staff, { title: 'a', expires_days: 7, design_ids: [2147483000] });
   assert(none.status === 400 && none.body.message === 'Pick at least one design.', `none ${JSON.stringify(none.body)}`);
   const fl = await makeUser('florist_staff', `98993${String(runTag).padStart(5, '0')}`);
@@ -863,6 +867,9 @@ check('links: counter staff cannot switch off another person link; owner can', a
   const r2 = await mkLink(U.staff, { title: 'Mine 2', expires_days: 7, design_ids: [E.a.id] });
   const mgr = await send(E.owner, 'POST', `/links/${r2.data.id}/off`);
   assert(mgr.status === 200, `owner ${mgr.status}`);
+  const r3 = await mkLink(U.staff, { title: 'Mine 3', expires_days: 7, design_ids: [E.a.id] });
+  const mg = await send(E.manager, 'POST', `/links/${r3.data.id}/off`);
+  assert(mg.status === 200, `manager ${mg.status}`);
   const row = await (await getDb()).prepare('SELECT disabled_at FROM gallery_links WHERE id = ?').get(r2.data.id);
   assert(row.disabled_at, 'disabled_at set');
   assert((await send(U.staff, 'POST', '/links/2147483000/off')).status === 404, 'unknown 404');

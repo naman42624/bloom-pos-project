@@ -777,8 +777,10 @@ router.post('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
     const b = req.body || {};
     const title = typeof b.title === 'string' ? b.title.trim() : '';
     if (title.length < 1 || title.length > 80) return fail(res, 400, 'Give the link a short name.');
-    const days = Number(b.expires_days);
-    if (!LINK_DAYS.includes(days) || b.expires_days === '' || b.expires_days === null || typeof b.expires_days === 'boolean') {
+    const rawDays = b.expires_days;
+    const days = (typeof rawDays === 'number' && Number.isInteger(rawDays)) || (typeof rawDays === 'string' && /^\d{1,3}$/.test(rawDays))
+      ? Number(rawDays) : NaN;
+    if (!LINK_DAYS.includes(days)) {
       return fail(res, 400, 'Pick when the link ends: 7, 30 or 90 days, or never.');
     }
     const db = await getDb();
