@@ -4,9 +4,10 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { uploadSummary, markGalleryDirty } from '../utils/gallery';
+import { uploadSummary, markGalleryDirty, canEditGallery } from '../utils/gallery';
+import { useAuth } from '../context/AuthContext';
 import { runUploadQueue, retryFailed } from '../utils/uploadQueue';
-import { appAlert } from '../utils/alert';
+import { appAlert, showConfirm } from '../utils/alert';
 
 const STATUS_ICON = {
   waiting: { name: 'time-outline', color: Colors.textSecondary },
@@ -41,6 +42,8 @@ function toItem(asset, idx) {
 }
 
 export default function GalleryUploadScreen({ navigation }) {
+  const { user } = useAuth();
+  const canEdit = canEditGallery(user && user.role);
   const [types, setTypes] = useState([]);
   const [typeId, setTypeId] = useState(null); // null = Not sure (Other)
   const [rows, setRows] = useState([]); // [{ name, status, message }]
@@ -54,6 +57,29 @@ export default function GalleryUploadScreen({ navigation }) {
   useEffect(() => {
     api.galleryTypes().then((r) => setTypes((r.data || []).filter((t) => t.is_active))).catch(() => {});
   }, []);
+
+  // Leaving mid-upload would silently lose any file that then fails.
+  const runningRef = useRef(false);
+  runningRef.current = running;
+  useEffect(() => {
+    const unsub = navigation.addListener('beforeRemove', (e) => {
+      if (!runningRef.current) return;
+      e.preventDefault();
+      showConfirm(
+        'Photos are still uploading',
+        "Photos are still uploading. Leave anyway? Any that fail won't be retried.",
+        () => navigation.dispatch(e.data.action),
+        { confirmLabel: 'Leave', cancelLabel: 'Stay', destructive: true },
+      );
+    });
+    return unsub;
+  }, [navigation]);
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !running || typeof window === 'undefined') return undefined;
+    const warn = (e) => { e.preventDefault(); e.returnValue = ''; return ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [running]);
 
   const uploadOne = useCallback(async (file) => {
     const item = itemsRef.current.find((it) => it.payload === file);
@@ -152,10 +178,18 @@ export default function GalleryUploadScreen({ navigation }) {
                 <Text style={styles.secondaryText}>Retry the {summary.failed} that failed</Text>
               </TouchableOpacity>
             ) : null}
-            {summary.added > 0 ? (
+            {summary.added > 0 && canEdit ? (
               <TouchableOpacity onPress={tagNow} disabled={running} accessibilityRole="button" style={styles.secondary}>
                 <Text style={styles.secondaryText}>Tag them now</Text>
               </TouchableOpacity>
+            ) : null}
+            {summary.added > 0 && !canEdit ? (
+              <>
+                <Text style={styles.hint}>A manager will tag these.</Text>
+                <TouchableOpacity onPress={() => navigation.navigate('Gallery')} disabled={running} accessibilityRole="button" style={styles.secondary}>
+                  <Text style={styles.secondaryText}>Back to gallery</Text>
+                </TouchableOpacity>
+              </>
             ) : null}
           </View>
         ) : null}
