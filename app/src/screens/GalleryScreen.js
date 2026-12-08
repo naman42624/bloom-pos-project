@@ -1,16 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, TextInput, ScrollView,
-  ActivityIndicator, Image, useWindowDimensions,
+  ActivityIndicator, Image, useWindowDimensions, Modal,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { showConfirm, appAlert } from '../utils/alert';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
-  GALLERY_SORTS, takeGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, EMPTY_COPY, NO_MATCH_COPY,
+  GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, EMPTY_COPY, NO_MATCH_COPY,
 } from '../utils/gallery';
 
 const PAGE = 40;
@@ -31,7 +32,7 @@ function Chip({ label, active, onPress, icon }) {
   );
 }
 
-export default function GalleryScreen({ navigation }) {
+export default function GalleryScreen({ navigation, route }) {
   const { user } = useAuth();
   const role = user && user.role;
   const canEdit = canEditGallery(role);
@@ -62,8 +63,22 @@ export default function GalleryScreen({ navigation }) {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState(new Set());
 
+  const [tagSheet, setTagSheet] = useState(false);
+  const [pickedTags, setPickedTags] = useState(new Set());
+  const [newTagGroup, setNewTagGroup] = useState(null);
+  const [newTagName, setNewTagName] = useState('');
+  const [sheetError, setSheetError] = useState('');
+  const [applying, setApplying] = useState(false);
+  const busyRef = useRef(false);
+
   const pageRef = useRef(1);
   const reqRef = useRef(0);
+
+  // "Tag them now" from the Upload screen opens the To tag filter (owner and manager only).
+  const toTagParam = route && route.params && route.params.toTag;
+  useEffect(() => {
+    if (toTagParam && canEdit) setToTag(true);
+  }, [toTagParam, canEdit]);
 
   useEffect(() => {
     const t = setTimeout(() => setQ(search.trim()), 300);
@@ -146,20 +161,121 @@ export default function GalleryScreen({ navigation }) {
     if (next.size === 0) setSelectMode(false);
   };
 
-  // Stubs: Tasks 11 and 12 wire these.
+  // Stubs: Task 12 wires these.
   const onShare = () => {};
   const onMakeLink = () => {};
   const onShowCustomer = () => {};
-  const onTag = () => {};
-  const onSameDesign = () => {};
-  const onArchive = () => {};
+  const selectedIds = () => [...selected];
+
+  const afterAction = () => {
+    markGalleryDirty();
+    exitSelect();
+    load(1);
+  };
+
+  const openTagSheet = () => {
+    if (selected.size === 0) return;
+    setPickedTags(new Set());
+    setNewTagGroup(null);
+    setNewTagName('');
+    setSheetError('');
+    setTagSheet(true);
+  };
+
+  const closeTagSheet = () => { if (!applying) setTagSheet(false); };
+
+  const addNewTag = async () => {
+    const name = newTagName.trim();
+    if (!name || !newTagGroup || busyRef.current) return;
+    busyRef.current = true;
+    setSheetError('');
+    try {
+      const res = await api.galleryCreateTag({ tag_group: newTagGroup, name });
+      const tag = res.data;
+      if (tag) {
+        setTags((prev) => (prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]));
+        setPickedTags((prev) => new Set(prev).add(tag.id));
+      }
+      setNewTagGroup(null);
+      setNewTagName('');
+    } catch (e) {
+      setSheetError((e && e.message) || "Couldn't add that tag. Please try again.");
+    } finally {
+      busyRef.current = false;
+    }
+  };
+
+  const applyTags = async () => {
+    if (pickedTags.size === 0 || busyRef.current) return;
+    busyRef.current = true;
+    setApplying(true);
+    setSheetError('');
+    try {
+      await api.galleryBulk({ design_ids: selectedIds(), add_tag_ids: [...pickedTags], remove_tag_ids: [] });
+      setTagSheet(false);
+      afterAction();
+    } catch (e) {
+      setSheetError((e && e.message) || "Couldn't add the tags. Check the connection and tap Apply again.");
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
+  const onTag = () => openTagSheet();
+
+  const onSameDesign = () => {
+    if (selected.size < 2) return;
+    const rows = items.filter((d) => selected.has(d.id));
+    const kept = rows.reduce((a, b) => (b.id < a.id ? b : a), rows[0]);
+    const ids = selectedIds();
+    showConfirm(
+      'Same design?',
+      `Put these ${ids.length} photos together as one design? It keeps code ${kept ? kept.code : 'the oldest one'}.`,
+      async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        try {
+          await api.galleryMerge(ids);
+          afterAction();
+        } catch (e) {
+          appAlert("Couldn't put them together", (e && e.message) || 'Please try again.');
+        } finally {
+          busyRef.current = false;
+        }
+      },
+      { confirmLabel: 'Put together' },
+    );
+  };
+
+  const onArchive = () => {
+    const ids = selectedIds();
+    if (ids.length === 0) return;
+    showConfirm(
+      `Archive ${ids.length} ${ids.length === 1 ? 'design' : 'designs'}?`,
+      'They stop showing in the gallery and in links.',
+      async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        try {
+          await api.galleryBulk({ design_ids: ids, archive: true });
+          afterAction();
+        } catch (e) {
+          appAlert("Couldn't archive", (e && e.message) || 'Please try again.');
+        } finally {
+          busyRef.current = false;
+        }
+      },
+      { confirmLabel: 'Archive', destructive: true },
+    );
+  };
 
   const actions = [
     canSell && { key: 'share', label: 'Share', icon: 'share-outline', onPress: onShare },
     canSell && { key: 'link', label: 'Make link', icon: 'link-outline', onPress: onMakeLink },
     canSell && { key: 'show', label: 'Show customer', icon: 'tv-outline', onPress: onShowCustomer },
     canEdit && { key: 'tag', label: 'Tag', icon: 'pricetag-outline', onPress: onTag },
-    canEdit && { key: 'same', label: 'Same design', icon: 'copy-outline', onPress: onSameDesign },
+    canEdit && selected.size >= 2 && { key: 'same', label: 'Same design', icon: 'copy-outline', onPress: onSameDesign },
     canEdit && { key: 'archive', label: 'Archive', icon: 'archive-outline', onPress: onArchive },
   ].filter(Boolean);
 
@@ -194,6 +310,12 @@ export default function GalleryScreen({ navigation }) {
 
   const header = (
     <View>
+      {canSell ? (
+        <TouchableOpacity onPress={() => navigation.navigate('GalleryUpload')} accessibilityRole="button" style={styles.uploadBtn}>
+          <Ionicons name="cloud-upload-outline" size={22} color={Colors.white} />
+          <Text style={styles.uploadText}>Upload photos</Text>
+        </TouchableOpacity>
+      ) : null}
       <View style={styles.searchRow}>
         <Ionicons name="search" size={20} color={Colors.textSecondary} />
         <TextInput
@@ -296,11 +418,73 @@ export default function GalleryScreen({ navigation }) {
           </View>
         ) : null}
       </View>
+
+      <Modal visible={tagSheet} transparent animationType="slide" onRequestClose={closeTagSheet}>
+        <View style={styles.sheetBack}>
+          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={closeTagSheet} accessibilityLabel="Close" />
+          <View style={styles.sheet}>
+            <Text style={styles.sheetTitle}>Add tags to {selected.size} {selected.size === 1 ? 'design' : 'designs'}</Text>
+            <ScrollView style={{ maxHeight: 420 }} keyboardShouldPersistTaps="handled">
+              {TAG_GROUP_ORDER.map((g) => {
+                const list = tags.filter((t) => t.tag_group === g);
+                return (
+                  <View key={g} style={styles.sheetGroup}>
+                    <Text style={styles.groupLabel}>{TAG_GROUP_LABELS[g]}</Text>
+                    <View style={styles.sheetChips}>
+                      {list.map((t) => <Chip key={t.id} label={t.name} active={pickedTags.has(t.id)} onPress={() => setPickedTags(toggleSelection(pickedTags, t.id))} />)}
+                      {newTagGroup === g ? null : <Chip label="+ New tag" onPress={() => { setNewTagGroup(g); setNewTagName(''); setSheetError(''); }} />}
+                    </View>
+                    {newTagGroup === g ? (
+                      <View style={styles.newTagRow}>
+                        <TextInput
+                          value={newTagName}
+                          onChangeText={setNewTagName}
+                          placeholder={`New ${TAG_GROUP_LABELS[g].toLowerCase()} tag`}
+                          placeholderTextColor={Colors.textSecondary}
+                          style={styles.newTagInput}
+                          autoFocus
+                          maxLength={40}
+                          onSubmitEditing={addNewTag}
+                          accessibilityLabel="New tag name"
+                        />
+                        <TouchableOpacity onPress={addNewTag} disabled={!newTagName.trim()} accessibilityRole="button" style={[styles.newTagAdd, !newTagName.trim() && styles.disabled]}>
+                          <Text style={styles.newTagAddText}>Add</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </ScrollView>
+            {sheetError ? <Text style={styles.sheetError}>{sheetError}</Text> : null}
+            <TouchableOpacity onPress={applyTags} disabled={pickedTags.size === 0 || applying} accessibilityRole="button" accessibilityState={{ disabled: pickedTags.size === 0 || applying }} style={[styles.applyBtn, (pickedTags.size === 0 || applying) && styles.disabled]}>
+              {applying ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.applyText}>Apply</Text>}
+            </TouchableOpacity>
+            <TouchableOpacity onPress={closeTagSheet} accessibilityRole="button" style={styles.cancelBtn}><Text style={styles.selectBtnText}>Cancel</Text></TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  uploadBtn: { flexDirection: 'row', gap: Spacing.sm, minHeight: 52, margin: Spacing.sm, marginBottom: 0, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
+  uploadText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '700' },
+  sheetBack: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', alignItems: 'center' },
+  sheet: { width: '100%', maxWidth: MAX_WIDTH, backgroundColor: Colors.surface, borderTopLeftRadius: BorderRadius.lg, borderTopRightRadius: BorderRadius.lg, padding: Spacing.md },
+  sheetTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },
+  sheetGroup: { marginBottom: Spacing.sm },
+  sheetChips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
+  newTagRow: { flexDirection: 'row', gap: Spacing.sm, marginTop: Spacing.sm },
+  newTagInput: { flex: 1, minHeight: 48, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md, fontSize: FontSize.md, color: Colors.text },
+  newTagAdd: { minHeight: 48, minWidth: 72, borderRadius: BorderRadius.md, backgroundColor: Colors.primaryGlow, alignItems: 'center', justifyContent: 'center' },
+  newTagAddText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  sheetError: { color: Colors.danger, fontSize: FontSize.sm, marginTop: Spacing.sm },
+  applyBtn: { minHeight: 52, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', marginTop: Spacing.sm },
+  applyText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '700' },
+  cancelBtn: { minHeight: 48, alignItems: 'center', justifyContent: 'center' },
+  disabled: { opacity: 0.5 },
   page: { flex: 1, backgroundColor: Colors.background, alignItems: 'center' },
   column: { flex: 1, width: '100%', maxWidth: MAX_WIDTH },
   searchRow: {

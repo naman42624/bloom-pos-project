@@ -1989,7 +1989,9 @@ class ApiService {
         try { data = JSON.parse(xhr.responseText); } catch (e) { data = {}; }
         if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
         const failure = { status: xhr.status, message: data.message || '', errors: data.errors, code: data.code, body: data };
-        reject({ ...failure, raw_message: failure.message, message: friendlyMessage(failure) });
+        // The server's own copy for too-big (413) and disk-full (507) is already plain: keep it as is.
+        const keep = (xhr.status === 413 || xhr.status === 507) && failure.message;
+        reject({ ...failure, raw_message: failure.message, message: keep ? failure.message : friendlyMessage(failure) });
       };
       xhr.onerror = () => reject({ status: 0, raw_message: 'network', message: NETWORK_MESSAGE });
       xhr.send(formData);

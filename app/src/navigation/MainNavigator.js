@@ -138,6 +138,7 @@ import SwitchUserButton from '../components/SwitchUserButton';
 import HeaderActions from '../components/HeaderActions';
 import GalleryScreen from '../screens/GalleryScreen';
 import GalleryDesignScreen from '../screens/GalleryDesignScreen';
+import GalleryUploadScreen from '../screens/GalleryUploadScreen';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Colors, FontSize, Spacing } from '../constants/theme';
@@ -220,6 +221,7 @@ function DashboardStack() {
       <Stack.Screen name="Notifications" component={NotificationCenterScreen} options={{ title: 'Notifications' }} />
       <Stack.Screen name="Gallery" component={GalleryScreen} options={{ title: 'Design Gallery' }} />
       <Stack.Screen name="GalleryDesign" component={GalleryDesignScreen} options={{ title: 'Design' }} />
+      <Stack.Screen name="GalleryUpload" component={GalleryUploadScreen} options={{ title: 'Upload Photos' }} />
       <Stack.Screen name="SaleDrafts" component={SaleDraftsScreen} options={{ title: 'Saved Drafts' }} />
       <Stack.Screen name="SaleDetail" component={SaleDetailScreen} options={{ title: 'Sale Details' }} />
       <Stack.Screen name="AddPayment" component={AddPaymentScreen} options={{ title: 'Record Payment' }} />

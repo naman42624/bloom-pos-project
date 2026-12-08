@@ -14,6 +14,7 @@ function loadModule(file) {
 }
 
 const g = loadModule(path.join(__dirname, '../src/utils/gallery.js'));
+const q = loadModule(path.join(__dirname, '../src/utils/uploadQueue.js'));
 const tests = [];
 const test = (n, f) => tests.push({ n, f });
 
@@ -55,9 +56,53 @@ test('mediaUrl joins an origin and leaves full urls alone', () => {
   assert.strictEqual(g.mediaUrl(null, 'https://x.test'), null);
 });
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const asyncTests = [];
+const atest = (n, f) => asyncTests.push({ n, f });
+const mkFiles = (n) => Array.from({ length: n }, (_, i) => ({ name: `f${i}.jpg` }));
+
+atest('runUploadQueue never runs more than 3 at once and counts add up', async () => {
+  let live = 0; let peak = 0;
+  const uploadOne = async (f) => {
+    live++; peak = Math.max(peak, live);
+    await sleep(10);
+    live--;
+    const i = Number(f.name.slice(1, -4));
+    if (i % 5 === 4) throw new Error('bad');
+    return i % 3 === 0 ? 'duplicate' : 'added';
+  };
+  const seen = [];
+  const r = await q.runUploadQueue(mkFiles(12), uploadOne, { onChange: (i, st) => seen.push(st) });
+  assert.strictEqual(peak, 3);
+  assert.strictEqual(r.added + r.duplicate + r.failed, 12);
+  assert.strictEqual(r.failed, 2);
+  assert.strictEqual(r.results.length, 12);
+  assert.ok(seen.includes('waiting') || seen.includes('uploading'));
+  assert.ok(r.results.filter((x) => x.status === 'failed').every((x) => x.message === 'bad'));
+});
+atest('retryFailed re-runs only the failed files', async () => {
+  const calls = [];
+  const first = await q.runUploadQueue(mkFiles(5), async (f) => { if (f.name === 'f1.jpg' || f.name === 'f3.jpg') throw new Error('x'); return 'added'; });
+  assert.strictEqual(first.failed, 2);
+  const r2 = await q.retryFailed(first.results, async (f) => { calls.push(f.name); return 'added'; });
+  assert.deepStrictEqual(calls.sort(), ['f1.jpg', 'f3.jpg']);
+  assert.strictEqual(r2.failed, 0);
+  assert.strictEqual(r2.added, 5);
+  assert.strictEqual(r2.results.length, 5);
+});
+atest('an empty list resolves with zero counts', async () => {
+  const r = await q.runUploadQueue([], async () => 'added');
+  assert.deepStrictEqual([r.added, r.duplicate, r.failed], [0, 0, 0]);
+});
+
 let failed = 0;
-for (const t of tests) {
-  try { t.f(); console.log('PASS', t.n); } catch (e) { failed++; console.log('FAIL', t.n, '-', e.message); }
-}
-console.log(`${tests.length - failed}/${tests.length} passed`);
-process.exit(failed ? 1 : 0);
+(async () => {
+  for (const t of tests) {
+    try { t.f(); console.log('PASS', t.n); } catch (e) { failed++; console.log('FAIL', t.n, '-', e.message); }
+  }
+  for (const t of asyncTests) {
+    try { await t.f(); console.log('PASS', t.n); } catch (e) { failed++; console.log('FAIL', t.n, '-', e.message); }
+  }
+  console.log(`${tests.length + asyncTests.length - failed}/${tests.length + asyncTests.length} passed`);
+  process.exit(failed ? 1 : 0);
+})();
