@@ -88,7 +88,19 @@ export default function GalleryDesignScreen({ navigation, route }) {
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  const onUseInOrder = () => {}; // Task 14 wires this.
+  // Quick Checkout lives in the POS tab, which the same roles that can sell
+  // from the gallery have. Phone & online opens with this design as the line.
+  const onUseInOrder = () => {
+    if (!design) return;
+    navigation.navigate('POS', {
+      screen: 'QuickCheckout',
+      params: {
+        newOnlineOrder: Date.now(),
+        prefillDesign: { id: design.id, code: design.code, type_name: (design.type && design.type.name) || '' },
+      },
+      pop: true,
+    });
+  };
 
   const [ready, setReady] = useState(null);
   const onShare = guard(async () => {

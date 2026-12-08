@@ -218,6 +218,25 @@ atest('buildShowItems returns only code, kind, url, poster (no price leaks)', as
   assert.ok(!JSON.stringify(r).includes('price'));
 });
 
+const gline = loadModule(path.join(__dirname, '../src/utils/galleryLine.js'));
+const sal = loadModule(path.join(__dirname, '../src/utils/scanAddLine.js'));
+test('galleryLine names the line, leaves the price empty and keeps the id', () => {
+  const l = gline.galleryLine(sal.blankLine, { id: 7, code: 'TR-142', type_name: 'Tray' });
+  assert.strictEqual(l.name, 'Tray TR-142');
+  assert.strictEqual(l.price, '');
+  assert.strictEqual(l.gallery_design_id, 7);
+  assert.strictEqual(l.quantity, '1');
+  assert.ok(!sal.isBlankLine(l));
+});
+test('a draft round trip keeps gallery_design_id', () => {
+  const l = gline.galleryLine(sal.blankLine, { id: 7, code: 'TR-142', type_name: 'Tray' });
+  const saved = [{ ...l, pendingAttachments: [] }].map(({ pendingAttachments, ...rest }) => rest);
+  assert.strictEqual(JSON.parse(JSON.stringify(saved))[0].gallery_design_id, 7);
+});
+test('galleryLine without a type name is just the code', () => {
+  assert.strictEqual(gline.galleryLine(sal.blankLine, { id: 1, code: 'OT-1' }).name, 'OT-1');
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {
