@@ -1,17 +1,22 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, ScrollView, ActivityIndicator, Image,
-  Linking, Platform, useWindowDimensions,
+  Linking, Platform, useWindowDimensions, TextInput,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS } from '../utils/gallery';
+import {
+  canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS,
+  designEditForm, designEditBody,
+} from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import ShareReadySheet from '../components/ShareReadySheet';
+import GalleryTagSheet from '../components/GalleryTagSheet';
+import GalleryLinkSheet from '../components/GalleryLinkSheet';
 import { prepareWebByIds, shareNativeByIds } from '../utils/galleryShare';
 
 const MAX_WIDTH = 800;
@@ -72,11 +77,35 @@ export default function GalleryDesignScreen({ navigation, route }) {
   const [busy, setBusy] = useState(false);
   const listRef = useRef(null);
 
+  // Edit block (owner and manager). Taps (Best, type, tags, cover) save at once;
+  // the typed fields (title, price guide) save with one Save button.
+  const [form, setForm] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [savedNote, setSavedNote] = useState('');
+  const [editError, setEditError] = useState('');
+  const [types, setTypes] = useState([]);
+  const [allTags, setAllTags] = useState([]);
+  const [tagSheet, setTagSheet] = useState(false);
+  const [linkSheet, setLinkSheet] = useState(false);
+  const designRef = useRef(null);
+  const formRef = useRef(null);
+  formRef.current = form;
+
+  // A typed change not saved yet survives a reload (e.g. coming back to the screen).
+  const formDirty = (f, d) => !!(f && d && Object.keys(designEditBody(f, d)).length);
+  const showDesign = (data) => {
+    const keepTyping = formDirty(formRef.current, designRef.current);
+    designRef.current = data;
+    setDesign(data);
+    if (!keepTyping) setForm(designEditForm(data));
+  };
+
   const load = useCallback(async () => {
     setError('');
     try {
       const res = await api.galleryDesign(idOrCode);
-      setDesign(res.data);
+      showDesign(res.data);
       setIndex((i) => Math.min(i, Math.max(0, (res.data.media || []).length - 1)));
       navigation.setOptions({ title: res.data.code });
     } catch (e) {
@@ -87,6 +116,89 @@ export default function GalleryDesignScreen({ navigation, route }) {
   }, [idOrCode, navigation]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  useEffect(() => {
+    if (!canEdit) return;
+    api.galleryTypes().then((r) => setTypes((r.data || []).filter((t) => t.is_active))).catch(() => {});
+    api.galleryTags().then((r) => setAllTags(r.data || [])).catch(() => {});
+  }, [canEdit]);
+
+  const unsaved = canEdit && design && !design.archived && formDirty(form, design);
+  const unsavedRef = useRef(false);
+  unsavedRef.current = unsaved;
+  const leavingRef = useRef(false);
+  useEffect(() => {
+    const unsub = navigation.addListener('beforeRemove', (e) => {
+      if (!unsavedRef.current || leavingRef.current) return;
+      e.preventDefault();
+      showConfirm(
+        'Leave without saving?',
+        'Your changes to the title or price guide are not saved yet.',
+        () => { leavingRef.current = true; navigation.dispatch(e.data.action); },
+        { confirmLabel: 'Leave', cancelLabel: 'Stay', destructive: true },
+      );
+    });
+    return unsub;
+  }, [navigation]);
+
+  // One instant edit (Best, type, tag, cover): saves, marks the grid to reload, shows the server's copy on failure.
+  const quickEdit = (fn) => guard(async () => {
+    setBusy(true);
+    setEditError('');
+    try {
+      const res = await fn();
+      markGalleryDirty();
+      if (res && res.data && res.data.code) showDesign(res.data); else await load();
+    } catch (e) {
+      setEditError((e && e.message) || "Couldn't save that. Check the connection and tap again.");
+    } finally { setBusy(false); }
+  });
+  const toggleBest = quickEdit(() => api.galleryUpdate(design.id, { is_best: !design.is_best }));
+  const setType = (typeId) => quickEdit(() => api.galleryUpdate(design.id, { type_id: typeId }))();
+  const removeTag = (tag) => quickEdit(() => api.galleryBulk({ design_ids: [design.id], add_tag_ids: [], remove_tag_ids: [tag.id] }))();
+  const makeCover = (mediaId) => quickEdit(async () => {
+    await api.gallerySetCover(design.id, mediaId);
+    setIndex(0);
+    if (listRef.current) listRef.current.scrollToOffset({ offset: 0, animated: false });
+    return null;
+  })();
+  const addTags = async (ids) => {
+    await api.galleryBulk({ design_ids: [design.id], add_tag_ids: ids, remove_tag_ids: [] });
+    markGalleryDirty();
+    setTagSheet(false);
+    await load();
+  };
+
+  const saveForm = guard(async () => {
+    const body = designEditBody(form, design);
+    if (!Object.keys(body).length) return;
+    setSaving(true);
+    setFormError('');
+    setSavedNote('');
+    try {
+      const res = await api.galleryUpdate(design.id, body);
+      markGalleryDirty();
+      designRef.current = res.data;
+      setDesign(res.data);
+      setForm(designEditForm(res.data));
+      setSavedNote('Saved');
+    } catch (e) {
+      setFormError((e && e.message) || "Couldn't save. Check the connection and tap Save again.");
+    } finally { setSaving(false); }
+  });
+  const setField = (k) => (v) => { setSavedNote(''); setForm((f) => ({ ...f, [k]: v })); };
+
+  const bringBack = guard(async () => {
+    setBusy(true);
+    setEditError('');
+    try {
+      const res = await api.galleryUnarchive(design.id);
+      markGalleryDirty();
+      showDesign(res.data);
+    } catch (e) {
+      setEditError((e && e.message) || "Couldn't bring it back. Check the connection and tap Bring back again.");
+    } finally { setBusy(false); }
+  });
 
   // Quick Checkout lives in the POS tab, which the same roles that can sell
   // from the gallery have. Phone & online opens with this design as the line.
@@ -171,6 +283,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
     );
   }
 
+  const editable = canEdit && !design.archived;
   const guide = design.price ? formatPriceGuide({ min: design.price.min, max: design.price.max }) : '';
   const sold = design.price ? design.price.last_sold || [] : [];
   const tagGroups = Object.keys(TAG_GROUP_LABELS)
@@ -180,6 +293,15 @@ export default function GalleryDesignScreen({ navigation, route }) {
   return (
     <View style={styles.page}>
       <ShareReadySheet ready={ready} onClose={() => setReady(null)} />
+      <GalleryLinkSheet visible={linkSheet} onClose={() => setLinkSheet(false)} selectedIds={[design.id]} view={null} defaultTitle={design.code} />
+      <GalleryTagSheet
+        visible={tagSheet}
+        onClose={() => setTagSheet(false)}
+        title={`Add tags to ${design.code}`}
+        tags={allTags.filter((t) => !design.tags.some((x) => x.id === t.id))}
+        onApply={addTags}
+        onTagCreated={(tag) => setAllTags((prev) => (prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]))}
+      />
       <ScrollView style={styles.column} contentContainerStyle={{ paddingBottom: Spacing.xl }}>
         {design.resolved_from ? (
           <View style={styles.infoBanner}>
@@ -242,12 +364,41 @@ export default function GalleryDesignScreen({ navigation, route }) {
             </View>
           ) : null}
 
+          {design.archived && canEdit ? (
+            <View style={styles.nearBox}>
+              <Text style={styles.nearTitle}>This design is archived</Text>
+              <Text style={styles.nearSub}>It does not show in the gallery or in links.</Text>
+              {editError ? <Text style={styles.errorText}>{editError}</Text> : null}
+              <TouchableOpacity onPress={bringBack} disabled={busy} accessibilityRole="button" accessibilityState={{ disabled: busy }} style={[styles.primaryBtn, busy && styles.disabled]}>
+                {busy ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.primaryText}>Bring back</Text>}
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
           {tagGroups.length ? tagGroups.map((x) => (
             <View key={x.g} style={styles.tagBlock}>
               <Text style={styles.groupLabel}>{TAG_GROUP_LABELS[x.g]}</Text>
-              <View style={styles.tagWrap}>{x.list.map((t) => <View key={t.id} style={styles.tag}><Text style={styles.tagText}>{t.name}</Text></View>)}</View>
+              <View style={styles.tagWrap}>{x.list.map((t) => (editable ? (
+                <TouchableOpacity
+                  key={t.id}
+                  onPress={() => removeTag(t)}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove tag ${t.name}`}
+                  style={[styles.tag, styles.tagEdit, busy && styles.disabled]}
+                >
+                  <Text style={styles.tagText}>{t.name}</Text>
+                  <Ionicons name="close" size={18} color={Colors.primaryDark} />
+                </TouchableOpacity>
+              ) : <View key={t.id} style={styles.tag}><Text style={styles.tagText}>{t.name}</Text></View>))}</View>
             </View>
           )) : <Text style={styles.sub}>No tags yet.</Text>}
+          {editable ? (
+            <TouchableOpacity onPress={() => setTagSheet(true)} disabled={busy} accessibilityRole="button" style={[styles.addTagBtn, busy && styles.disabled]}>
+              <Ionicons name="add" size={20} color={Colors.primary} />
+              <Text style={styles.addTagText}>Add tag</Text>
+            </TouchableOpacity>
+          ) : null}
 
           {design.price ? (
             <View style={styles.priceCard}>
@@ -266,7 +417,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
             </View>
           ) : null}
 
-          {canSell ? (
+          {canSell && !design.archived ? (
             <View style={styles.actionRow}>
               <TouchableOpacity onPress={onShowCustomer} accessibilityRole="button" style={styles.actionBtn}>
                 <Ionicons name="tv-outline" size={22} color={Colors.primary} />
@@ -276,13 +427,106 @@ export default function GalleryDesignScreen({ navigation, route }) {
                 <Ionicons name="share-outline" size={22} color={Colors.primary} />
                 <Text style={styles.actionText}>Share</Text>
               </TouchableOpacity>
+              <TouchableOpacity onPress={() => setLinkSheet(true)} accessibilityRole="button" style={styles.actionBtn}>
+                <Ionicons name="link-outline" size={22} color={Colors.primary} />
+                <Text style={styles.actionText}>Make link</Text>
+              </TouchableOpacity>
             </View>
           ) : null}
 
-          {canSell ? (
+          {canSell && !design.archived ? (
             <TouchableOpacity onPress={onUseInOrder} accessibilityRole="button" style={styles.primaryBtn}>
               <Text style={styles.primaryText}>Use in an order</Text>
             </TouchableOpacity>
+          ) : null}
+
+          {editable && form ? (
+            <View style={styles.editCard}>
+              <Text style={styles.editTitle}>Edit design</Text>
+              {editError ? <Text style={styles.errorText}>{editError}</Text> : null}
+
+              <Text style={styles.fieldLabel}>Best</Text>
+              <TouchableOpacity
+                onPress={toggleBest}
+                disabled={busy}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: !!design.is_best, disabled: busy }}
+                style={[styles.bestToggle, design.is_best && styles.bestToggleOn, busy && styles.disabled]}
+              >
+                <Ionicons name={design.is_best ? 'star' : 'star-outline'} size={22} color={design.is_best ? Colors.warning : Colors.textSecondary} />
+                <Text style={styles.bestToggleText}>{design.is_best ? '★ Best: on (tap to take off)' : 'Mark as ★ Best'}</Text>
+              </TouchableOpacity>
+
+              <Text style={styles.fieldLabel}>Type</Text>
+              <View style={styles.tagWrap}>
+                {types.map((t) => {
+                  const on = design.type && design.type.id === t.id;
+                  return (
+                    <TouchableOpacity
+                      key={t.id}
+                      onPress={() => { if (!on) setType(t.id); }}
+                      disabled={busy}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: !!on, disabled: busy }}
+                      style={[styles.typeChip, on && styles.typeChipOn, busy && !on && styles.disabled]}
+                    >
+                      <Text style={[styles.typeChipText, on && styles.typeChipTextOn]}>{t.name}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              <Text style={styles.hintText}>The code stays {design.code} when the type changes.</Text>
+
+              {media.length > 1 ? (
+                <>
+                  <Text style={styles.fieldLabel}>Cover photo</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: Spacing.sm }}>
+                    {media.map((m, i) => {
+                      const isCover = i === 0;
+                      const thumb = mediaUrl(m.thumb_url || m.poster_url || m.display_url);
+                      return (
+                        <View key={m.id} style={styles.coverItem}>
+                          {thumb ? <Image source={{ uri: thumb }} style={styles.coverThumb} resizeMode="cover" /> : <View style={[styles.coverThumb, { backgroundColor: Colors.surfaceAlt }]} />}
+                          {isCover ? (
+                            <View style={styles.coverOn}><Text style={styles.coverOnText}>Cover</Text></View>
+                          ) : (
+                            <TouchableOpacity onPress={() => makeCover(m.id)} disabled={busy} accessibilityRole="button" accessibilityLabel={`Make photo ${i + 1} the cover`} style={[styles.coverBtn, busy && styles.disabled]}>
+                              <Text style={styles.coverBtnText}>Make cover</Text>
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </ScrollView>
+                </>
+              ) : null}
+
+              <Text style={styles.fieldLabel}>Title (optional)</Text>
+              <TextInput value={form.title} onChangeText={setField('title')} maxLength={120} style={styles.input} accessibilityLabel="Title" placeholder="For example: Red rose tray" placeholderTextColor={Colors.textSecondary} />
+              {design.price ? (
+                <>
+                  <Text style={styles.fieldLabel}>Usual price (staff only)</Text>
+                  <View style={styles.priceRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.smallLabel}>From ₹</Text>
+                      <TextInput value={form.min} onChangeText={setField('min')} keyboardType="numeric" style={styles.input} accessibilityLabel="Lowest price in rupees" placeholder="1200" placeholderTextColor={Colors.textSecondary} />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.smallLabel}>To ₹</Text>
+                      <TextInput value={form.max} onChangeText={setField('max')} keyboardType="numeric" style={styles.input} accessibilityLabel="Highest price in rupees" placeholder="1800" placeholderTextColor={Colors.textSecondary} />
+                    </View>
+                  </View>
+                  <Text style={styles.fieldLabel}>Price note (optional)</Text>
+                  <TextInput value={form.note} onChangeText={setField('note')} maxLength={300} style={styles.input} accessibilityLabel="Price note" placeholder="For example: depends on flowers" placeholderTextColor={Colors.textSecondary} />
+                </>
+              ) : null}
+              {formError ? <Text style={styles.errorText}>{formError}</Text> : null}
+              {savedNote && !unsaved ? <Text style={styles.savedText}>✓ {savedNote}</Text> : null}
+              <TouchableOpacity onPress={saveForm} disabled={!unsaved || saving} accessibilityRole="button" accessibilityState={{ disabled: !unsaved || saving }} style={[styles.saveBtn, (!unsaved || saving) && styles.disabled]}>
+                {saving ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.primaryText}>Save</Text>}
+              </TouchableOpacity>
+              {!unsaved && !saving ? <Text style={styles.hintText}>Type a change above, then tap Save.</Text> : null}
+            </View>
           ) : null}
         </View>
       </ScrollView>
@@ -324,9 +568,35 @@ const styles = StyleSheet.create({
   soldRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: Spacing.xs },
   soldDate: { fontSize: FontSize.md, color: Colors.textSecondary },
   soldAmt: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, fontVariant: ['tabular-nums'] },
-  actionRow: { flexDirection: 'row', gap: Spacing.sm, marginTop: Spacing.lg },
-  actionBtn: { flex: 1, minHeight: 56, flexDirection: 'row', gap: Spacing.xs, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary },
+  actionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginTop: Spacing.lg },
+  actionBtn: { flexGrow: 1, flexBasis: 100, minHeight: 56, paddingHorizontal: Spacing.sm, flexDirection: 'row', gap: Spacing.xs, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary },
   actionText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   primaryBtn: { marginTop: Spacing.lg, minHeight: 56, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.lg },
   primaryText: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.white },
+  tagEdit: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 },
+  addTagBtn: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 4, minHeight: 44, marginTop: Spacing.sm, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.primary, borderStyle: 'dashed' },
+  addTagText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  editCard: { marginTop: Spacing.xl, padding: Spacing.md, backgroundColor: Colors.surface, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border },
+  editTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text },
+  fieldLabel: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, marginTop: Spacing.md, marginBottom: Spacing.xs },
+  smallLabel: { fontSize: FontSize.sm, fontWeight: '600', color: Colors.textSecondary, marginBottom: Spacing.xs },
+  hintText: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: Spacing.xs },
+  errorText: { fontSize: FontSize.md, color: Colors.danger, marginTop: Spacing.sm },
+  savedText: { fontSize: FontSize.md, color: Colors.success, fontWeight: '600', marginTop: Spacing.sm },
+  bestToggle: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 52, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface },
+  bestToggleOn: { backgroundColor: Colors.warningLight, borderColor: Colors.warning },
+  bestToggleText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
+  typeChip: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md, borderRadius: BorderRadius.full, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface },
+  typeChipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  typeChipText: { fontSize: FontSize.md, color: Colors.text, fontWeight: '500' },
+  typeChipTextOn: { color: Colors.white, fontWeight: '700' },
+  coverItem: { width: 96, alignItems: 'center', gap: Spacing.xs },
+  coverThumb: { width: 96, height: 96, borderRadius: BorderRadius.sm },
+  coverOn: { minHeight: 44, justifyContent: 'center' },
+  coverOnText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.success },
+  coverBtn: { minHeight: 44, width: 96, borderRadius: BorderRadius.md, backgroundColor: Colors.primaryGlow, alignItems: 'center', justifyContent: 'center' },
+  coverBtnText: { fontSize: FontSize.sm, fontWeight: '600', color: Colors.primary },
+  input: { minHeight: 48, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md, fontSize: FontSize.md, color: Colors.text, backgroundColor: Colors.surface },
+  priceRow: { flexDirection: 'row', gap: Spacing.sm },
+  saveBtn: { marginTop: Spacing.md, minHeight: 52, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
 });

@@ -14,7 +14,8 @@ function Chip({ label, active, onPress }) {
 }
 
 // Props: visible, onClose, selectedIds (may be empty), view = { filter, sort, total, title } for "Everything in this view".
-export default function GalleryLinkSheet({ visible, onClose, selectedIds, view }) {
+// From a single design, pass view = null and defaultTitle (the code): only the picked designs go in.
+export default function GalleryLinkSheet({ visible, onClose, selectedIds, view, defaultTitle }) {
   const hasSel = selectedIds && selectedIds.length > 0;
   const [source, setSource] = useState('view');
   const [title, setTitle] = useState('');
@@ -25,19 +26,20 @@ export default function GalleryLinkSheet({ visible, onClose, selectedIds, view }
   const [copied, setCopied] = useState(false);
   const lock = useRef(false);
 
+  const selTitle = () => defaultTitle || `${selectedIds.length} ${selectedIds.length === 1 ? 'design' : 'designs'}`;
   useEffect(() => {
     if (!visible) return;
     setMade(null); setError(''); setCopied(false);
     const src = hasSel ? 'selected' : 'view';
     setSource(src);
-    setTitle(src === 'selected' ? `${selectedIds.length} ${selectedIds.length === 1 ? 'design' : 'designs'}` : (view && view.title) || `${(view && view.total) || 0} designs`);
+    setTitle(src === 'selected' ? selTitle() : (view && view.title) || `${(view && view.total) || 0} designs`);
     api.galleryLinkDefaults().then((r) => { if (r && r.data) setDays(r.data.default_days); }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
   const pickSource = (src) => {
     setSource(src);
-    setTitle(src === 'selected' ? `${selectedIds.length} ${selectedIds.length === 1 ? 'design' : 'designs'}` : (view && view.title) || `${(view && view.total) || 0} designs`);
+    setTitle(src === 'selected' ? selTitle() : (view && view.title) || `${(view && view.total) || 0} designs`);
   };
 
   const create = async () => {
@@ -79,7 +81,9 @@ export default function GalleryLinkSheet({ visible, onClose, selectedIds, view }
           ) : (
             <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 560 }}>
               <Text style={styles.title}>Make a link for customers</Text>
-              {hasSel ? (
+              {hasSel && !view ? (
+                <Text style={styles.note}>{defaultTitle || `${selectedIds.length} ${selectedIds.length === 1 ? 'design' : 'designs'}`}</Text>
+              ) : hasSel ? (
                 <View style={styles.row}>
                   <Chip label={`These ${selectedIds.length} selected`} active={source === 'selected'} onPress={() => pickSource('selected')} />
                   <Chip label="Everything in this view" active={source === 'view'} onPress={() => pickSource('view')} />
