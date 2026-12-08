@@ -423,6 +423,266 @@ check('browse: a design with no media still lists; a rider is refused', async ()
   assert(x.status === 403, `rider ${x.status}`);
 });
 
+// ---- Task 5: editing, merge, types, tags, settings ----
+async function send(token, method, p, body) {
+  const res = await fetch(`${process.env.API_BASE_URL}/gallery${p}`, {
+    method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let b = null;
+  try { b = await res.json(); } catch (_e) { /* not json */ }
+  return { status: res.status, body: b, data: b && b.data };
+}
+const E = { tags: [], types: [], settingsBackup: null, ready: false };
+async function editFixtures() {
+  if (E.ready) return;
+  E.ready = true;
+  await browseFixtures();
+  E.owner = await ownerToken();
+  E.manager = await makeUser('manager', `98996${String(runTag).padStart(5, '0')}`);
+  const db = await getDb();
+  const t = await db.prepare('INSERT INTO gallery_types (name, code_prefix, sort_order) VALUES (?, ?, 98)').run(`Edit test ${runTag}`, `E${runTag}`.slice(0, 9));
+  E.type = t.lastInsertRowid;
+  E.types.push(E.type);
+  const mk = async (seed, mode) => {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + seed, mode), `e${seed}.jpg`, 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `edit fixture ${seed}: ${r.status} ${JSON.stringify(r.body)}`);
+    return r.data.design;
+  };
+  E.a = await mk(201, 'asc'); E.b = await mk(202, 'vert'); E.c = await mk(203, 'flip');
+  E.tagA = (await db.prepare("INSERT INTO gallery_tags (tag_group, name) VALUES ('other', ?)").run(`et-a-${runTag}`)).lastInsertRowid;
+  E.tagB = (await db.prepare("INSERT INTO gallery_tags (tag_group, name) VALUES ('other', ?)").run(`et-b-${runTag}`)).lastInsertRowid;
+  E.tags.push(E.tagA, E.tagB);
+}
+const designRow = async (id) => (await getDb()).prepare('SELECT * FROM gallery_designs WHERE id = ?').get(id);
+const tagsOf = async (id) => (await (await getDb()).prepare('SELECT tag_id FROM gallery_design_tags WHERE design_id = ? ORDER BY tag_id').all(id)).map((r) => r.tag_id);
+
+check('bulk: add and remove tags on 3 designs; counter staff gets 403', async () => {
+  await editFixtures();
+  const ids = [E.a.id, E.b.id, E.c.id];
+  const r1 = await send(E.manager, 'POST', '/designs/bulk', { design_ids: ids, add_tag_ids: [E.tagA, E.tagB] });
+  assert(r1.status === 200 && r1.data.updated === 3, `add ${r1.status} ${JSON.stringify(r1.body)}`);
+  const again = await send(E.manager, 'POST', '/designs/bulk', { design_ids: ids, add_tag_ids: [E.tagA] });
+  assert(again.status === 200, `add again ${again.status}`);
+  for (const id of ids) assert((await tagsOf(id)).length === 2, `tags on ${id}`);
+  const r2 = await send(E.manager, 'POST', '/designs/bulk', { design_ids: ids, remove_tag_ids: [E.tagB], is_best: true });
+  assert(r2.status === 200 && r2.data.updated === 3, `remove ${JSON.stringify(r2.body)}`);
+  for (const id of ids) {
+    assert(JSON.stringify(await tagsOf(id)) === JSON.stringify([E.tagA]), `after remove ${id}`);
+    assert(Number((await designRow(id)).is_best) === 1, 'is_best set');
+  }
+  const bad = await send(E.manager, 'POST', '/designs/bulk', { design_ids: ids, type_id: 999999999 });
+  assert(bad.status === 400 && bad.body.message === 'Pick a type from the list.', `bad type ${JSON.stringify(bad.body)}`);
+  const skip = await send(E.manager, 'POST', '/designs/bulk', { design_ids: [E.a.id, 999999999], is_best: false });
+  assert(skip.data.updated === 1, `skip unknown ${JSON.stringify(skip.body)}`);
+  const f = await send(U.staff, 'POST', '/designs/bulk', { design_ids: ids, add_tag_ids: [E.tagA] });
+  assert(f.status === 403, `counter ${f.status}`);
+  const big = await send(E.manager, 'POST', '/designs/bulk', { design_ids: Array.from({ length: 501 }, (_, i) => i + 1) });
+  assert(big.status === 400, `501 ids ${big.status}`);
+});
+
+check('edit: min > max refused with copy; note, title and price limits', async () => {
+  await editFixtures();
+  const r = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { price_min: 900, price_max: 500 });
+  assert(r.status === 400 && r.body.message === "The lowest price can't be more than the highest.", `${r.status} ${JSON.stringify(r.body)}`);
+  const ok = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { title: '  Red tray ', price_min: 500, price_max: 900, price_note: 'per piece' });
+  assert(ok.status === 200, `ok ${JSON.stringify(ok.body)}`);
+  const row = await designRow(E.a.id);
+  assert(row.title === 'Red tray' && Number(row.price_min) === 500 && Number(row.price_max) === 900 && row.price_note === 'per piece', `row ${JSON.stringify(row)}`);
+  const t = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { title: 'x'.repeat(121) });
+  assert(t.status === 400 && t.body.message === 'Keep the title under 120 letters.', `title ${JSON.stringify(t.body)}`);
+  const p = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { price_min: -1 });
+  assert(p.status === 400 && p.body.message === 'Type a price in rupees, like 1500.', `price ${JSON.stringify(p.body)}`);
+  const n = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { price_note: 'n'.repeat(301) });
+  assert(n.status === 400, `note ${n.status}`);
+  const code = row.code;
+  const ty = await send(E.manager, 'PUT', `/designs/${E.a.id}`, { type_id: B.type });
+  assert(ty.status === 200 && (await designRow(E.a.id)).code === code, 'type change keeps the code');
+  await send(E.manager, 'PUT', `/designs/${E.a.id}`, { type_id: E.type });
+  const f = await send(U.staff, 'PUT', `/designs/${E.a.id}`, { title: 'no' });
+  assert(f.status === 403, `counter ${f.status}`);
+});
+
+check('types: duplicate prefix refused; prefix change refused once used', async () => {
+  await editFixtures();
+  const dup = await send(E.owner, 'POST', '/types', { name: 'Dup', code_prefix: 'tr' });
+  assert(dup.status === 400, `dup ${dup.status} ${JSON.stringify(dup.body)}`);
+  const badp = await send(E.owner, 'POST', '/types', { name: 'Bad', code_prefix: 'T1' });
+  assert(badp.status === 400, `badp ${badp.status}`);
+  const pre = `Y${runTag % 1000}`.toUpperCase().replace(/[0-9]/g, 'K').slice(0, 3) + 'Z';
+  const mk = await send(E.owner, 'POST', '/types', { name: `New type ${runTag}`, code_prefix: pre.toLowerCase() });
+  assert(mk.status === 201 || mk.status === 200, `make ${mk.status} ${JSON.stringify(mk.body)}`);
+  E.types.push(mk.data.id);
+  assert(mk.data.code_prefix === pre.toUpperCase(), `normalised ${JSON.stringify(mk.data)}`);
+  const change = await send(E.owner, 'PUT', `/types/${mk.data.id}`, { code_prefix: 'QQQQ' });
+  assert(change.status === 200 && change.data.code_prefix === 'QQQQ', `unused change ${JSON.stringify(change.body)}`);
+  const used = await send(E.owner, 'PUT', `/types/${E.type}`, { code_prefix: 'QQQQ' });
+  assert(used.status === 400 && used.body.message === 'This prefix is already on designs, so it can\'t change.', `used ${JSON.stringify(used.body)}`);
+  const rename = await send(E.owner, 'PUT', `/types/${E.type}`, { name: `Renamed ${runTag}` });
+  assert(rename.status === 200, `rename ${rename.status}`);
+  const f = await send(E.manager, 'POST', '/types', { name: 'Nope', code_prefix: 'NOPE' });
+  assert(f.status === 403, `manager ${f.status}`);
+  const l = await send(U.staff, 'GET', '/types');
+  assert(l.status === 200 && l.data.some((t) => t.code_prefix === 'TR'), 'types list');
+});
+
+check('tags: add, same name any case returns existing, rename, delete clears designs', async () => {
+  await editFixtures();
+  const name = `Tg${runTag}`;
+  const a = await send(E.manager, 'POST', '/tags', { tag_group: 'colour', name });
+  assert(a.status === 201 || a.status === 200, `add ${a.status} ${JSON.stringify(a.body)}`);
+  E.tags.push(a.data.id);
+  const b = await send(E.manager, 'POST', '/tags', { tag_group: 'colour', name: name.toLowerCase() });
+  assert(b.status === 200 && b.data.id === a.data.id, `same ${JSON.stringify(b.body)}`);
+  const g = await send(E.manager, 'POST', '/tags', { tag_group: 'nope', name: 'x' });
+  assert(g.status === 400 && g.body.message === 'Pick a tag group from the list.', `group ${JSON.stringify(g.body)}`);
+  const n = await send(E.manager, 'POST', '/tags', { tag_group: 'colour', name: '' });
+  assert(n.status === 400 && n.body.message === 'Type a tag name (up to 40 letters).', `name ${JSON.stringify(n.body)}`);
+  const rn = await send(E.owner, 'PUT', `/tags/${a.data.id}`, { name: `${name}b` });
+  assert(rn.status === 200, `rename ${rn.status} ${JSON.stringify(rn.body)}`);
+  await send(E.manager, 'POST', '/designs/bulk', { design_ids: [E.a.id], add_tag_ids: [a.data.id] });
+  const mf = await send(E.manager, 'DELETE', `/tags/${a.data.id}`);
+  assert(mf.status === 403, `manager delete ${mf.status}`);
+  const del = await send(E.owner, 'DELETE', `/tags/${a.data.id}`);
+  assert(del.status === 200, `delete ${del.status}`);
+  assert(!(await tagsOf(E.a.id)).includes(a.data.id), 'tag link gone');
+  const list = await send(U.staff, 'GET', '/tags');
+  assert(list.status === 200 && Array.isArray(list.data), 'tags list');
+});
+
+check('merge: keeps the lowest id, moves media and tags, sums share_count, fills an empty price, archives the others with merged_into_id', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const mk = async (seed, mode) => {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + seed, mode), `m${seed}.jpg`, 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `merge fixture ${r.status}`);
+    return r.data.design;
+  };
+  const k = await mk(301, 'asc'); const x = await mk(302, 'vert'); const y = await mk(303, 'flip');
+  await db.prepare('UPDATE gallery_designs SET share_count = 2, is_best = 0 WHERE id = ?').run(k.id);
+  await db.prepare('UPDATE gallery_designs SET share_count = 3, is_best = 1, price_min = 700, price_max = 800, price_note = ? WHERE id = ?').run('from x', x.id);
+  await db.prepare('UPDATE gallery_designs SET share_count = 4, price_min = 1 WHERE id = ?').run(y.id);
+  await db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) RETURNING design_id').run(k.id, E.tagA);
+  await db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) RETURNING design_id').run(x.id, E.tagA);
+  await db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) RETURNING design_id').run(x.id, E.tagB);
+  const coverBefore = (await designRow(k.id)).cover_media_id;
+  const r = await send(E.manager, 'POST', '/designs/merge', { design_ids: [y.id, x.id, k.id] });
+  assert(r.status === 200 && r.data.kept.id === k.id && r.data.kept.code === k.code, `merge ${JSON.stringify(r.body)}`);
+  assert(JSON.stringify([...r.data.merged_codes].sort()) === JSON.stringify([x.code, y.code].sort()), 'merged_codes');
+  const kept = await designRow(k.id);
+  assert(Number(kept.share_count) === 9 && Number(kept.is_best) === 1, `sum ${kept.share_count} best ${kept.is_best}`);
+  assert(Number(kept.price_min) === 700 && Number(kept.price_max) === 800 && kept.price_note === 'from x', `price ${JSON.stringify(kept)}`);
+  assert(kept.cover_media_id === coverBefore, 'kept cover unchanged');
+  const media = await db.prepare('SELECT id, sort_order FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id').all(k.id);
+  assert(media.length === 3 && JSON.stringify(media.map((m) => Number(m.sort_order))) === '[0,1,2]', `media ${JSON.stringify(media)}`);
+  assert(JSON.stringify(await tagsOf(k.id)) === JSON.stringify([E.tagA, E.tagB].sort((p, q) => p - q)), 'tag union');
+  for (const o of [x, y]) {
+    const row = await designRow(o.id);
+    assert(row.merged_into_id === k.id && row.archived_at, `archived ${o.id}`);
+    assert((await tagsOf(o.id)).length === 0, 'other tags moved');
+  }
+  const bad = await send(E.manager, 'POST', '/designs/merge', { design_ids: [k.id] });
+  assert(bad.status === 400 && bad.body.message === 'Pick at least two designs to put together.', `one ${JSON.stringify(bad.body)}`);
+  const merged = await send(E.manager, 'POST', '/designs/merge', { design_ids: [x.id, y.id] });
+  assert(merged.status === 400, `already merged ${merged.status}`);
+  const f = await send(U.staff, 'POST', '/designs/merge', { design_ids: [k.id, E.c.id] });
+  assert(f.status === 403, `counter ${f.status}`);
+  E.keptA = k; E.mergedX = x;
+});
+
+check('merge: merging the kept design later re-points the earlier merged design (one hop)', async () => {
+  await editFixtures();
+  const k = E.keptA, x = E.mergedX;
+  assert(k && x, 'needs the earlier merge');
+  const older = await mkLow();
+  async function mkLow() {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + 401, 'asc'), 'z401.jpg', 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `fixture ${r.status}`);
+    return r.data.design;
+  }
+  const r = await send(E.manager, 'POST', '/designs/merge', { design_ids: [k.id, older.id] });
+  assert(r.status === 200 && r.data.kept.id === k.id, `merge ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  // Force the other direction: a later design absorbs k via a lower id is not possible, so merge k into a lower one.
+  const low = await db.prepare('SELECT id FROM gallery_designs WHERE id < ? AND archived_at IS NULL AND type_id = ? ORDER BY id LIMIT 1').get(k.id, E.type);
+  if (low) {
+    const r2 = await send(E.manager, 'POST', '/designs/merge', { design_ids: [low.id, k.id] });
+    assert(r2.status === 200 && r2.data.kept.id === low.id, `second ${JSON.stringify(r2.body)}`);
+    assert((await designRow(x.id)).merged_into_id === low.id, 'earlier merged design points at the new kept one');
+    assert((await designRow(k.id)).merged_into_id === low.id, 'k points at new kept one');
+  } else {
+    // E.a is the lowest live design of this type
+    const r2 = await send(E.manager, 'POST', '/designs/merge', { design_ids: [E.a.id, k.id] });
+    assert(r2.status === 200 && r2.data.kept.id === E.a.id, `second ${JSON.stringify(r2.body)}`);
+    assert((await designRow(x.id)).merged_into_id === E.a.id, 'one hop');
+    assert((await designRow(k.id)).merged_into_id === E.a.id, 'k one hop');
+  }
+  const det = await get(U.staff, `/designs/${x.code}`);
+  assert(det.status === 200 && det.data.resolved_from === x.code, `merged code resolves ${det.status}`);
+});
+
+check('cover and media: change cover, refuse another design, keep, delete cover, delete last archives and removes files', async () => {
+  await editFixtures();
+  const db = await getDb();
+  // Design with 3 photos: use E.c as kept by merging two more into it is awkward; build by direct media move.
+  const mk = async (seed, mode) => {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + seed, mode), `c${seed}.jpg`, 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `fixture ${r.status}`);
+    return r.data.design;
+  };
+  const d1 = await mk(501, 'asc'); const d2 = await mk(502, 'vert'); const d3 = await mk(503, 'flip');
+  await send(E.manager, 'POST', '/designs/merge', { design_ids: [d1.id, d2.id, d3.id] });
+  const media = await db.prepare('SELECT * FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id').all(d1.id);
+  assert(media.length === 3, `3 media ${media.length}`);
+  const other = await db.prepare('SELECT id FROM gallery_media WHERE design_id = ?').get(E.b.id);
+  const bad = await send(E.manager, 'PUT', `/designs/${d1.id}/cover`, { media_id: other.id });
+  assert(bad.status === 400 && bad.body.message === "That photo isn't part of this design.", `cover other ${JSON.stringify(bad.body)}`);
+  const ok = await send(E.manager, 'PUT', `/designs/${d1.id}/cover`, { media_id: media[2].id });
+  assert(ok.status === 200 && (await designRow(d1.id)).cover_media_id === media[2].id, 'cover changed');
+  await db.prepare('UPDATE gallery_media SET near_duplicate_of = ? WHERE id = ?').run(media[0].id, media[1].id);
+  const keep = await send(E.manager, 'POST', `/media/${media[1].id}/keep`);
+  assert(keep.status === 200, `keep ${keep.status}`);
+  assert((await db.prepare('SELECT near_duplicate_of FROM gallery_media WHERE id = ?').get(media[1].id)).near_duplicate_of === null, 'near cleared');
+  const paths = (m) => [m.hq_path, m.display_path, m.thumb_path, m.poster_path, m.video_path, m.share_path].filter(Boolean);
+  const del1 = await send(E.manager, 'DELETE', `/media/${media[2].id}`);
+  assert(del1.status === 200, `delete cover ${del1.status} ${JSON.stringify(del1.body)}`);
+  assert((await designRow(d1.id)).cover_media_id === media[0].id, 'next media by sort_order becomes cover');
+  for (const p of paths(media[2])) assert(!fs.existsSync(path.join(UPLOADS, p)), `file left: ${p}`);
+  await send(E.manager, 'DELETE', `/media/${media[1].id}`);
+  const last = await send(E.manager, 'DELETE', `/media/${media[0].id}`);
+  assert(last.status === 200, `delete last ${last.status}`);
+  const row = await designRow(d1.id);
+  assert(row.archived_at && row.cover_media_id === null, `archived ${JSON.stringify(row)}`);
+  for (const m of media) for (const p of paths(m)) assert(!fs.existsSync(path.join(UPLOADS, p)), `file left: ${p}`);
+  const f = await send(U.staff, 'DELETE', `/media/${other.id}`);
+  assert(f.status === 403, `counter ${f.status}`);
+});
+
+check('settings: bad WhatsApp number refused, good one stored normalized; link days limited', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const keys = ['gallery_whatsapp_number', 'gallery_link_default_days'];
+  const saved = {};
+  for (const k of keys) saved[k] = (await db.prepare('SELECT value FROM settings WHERE key = ?').get(k)).value;
+  const put = (settings) => h.api('PUT', '/settings', E.owner, { settings });
+  try {
+    const bad = await put({ gallery_whatsapp_number: '123' });
+    assert(bad.status === 400 && bad.body.message === "Type the shop's WhatsApp number with 10 digits, or with the country code.", `bad ${JSON.stringify(bad.body)}`);
+    const ok = await put({ gallery_whatsapp_number: '98765 43210' });
+    assert(ok.status === 200, `ok ${ok.status} ${JSON.stringify(ok.body)}`);
+    assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_whatsapp_number'").get()).value === '919876543210', 'stored normalized');
+    const clear = await put({ gallery_whatsapp_number: '' });
+    assert(clear.status === 200, `clear ${clear.status}`);
+    assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_whatsapp_number'").get()).value === '', 'cleared');
+    const d = await put({ gallery_link_default_days: '5' });
+    assert(d.status === 400, `days ${d.status}`);
+    const d0 = await put({ gallery_link_default_days: 0 });
+    assert(d0.status === 200, `never ${d0.status}`);
+    assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_link_default_days'").get()).value === '0', 'days stored');
+  } finally {
+    for (const k of keys) await db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(saved[k], k);
+  }
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
@@ -431,7 +691,9 @@ h.run({
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }
+    for (const id of E.tags) await db.prepare('DELETE FROM gallery_tags WHERE id = ?').run(id);
     for (const t of B.tags) await db.prepare('DELETE FROM gallery_tags WHERE id = ?').run(t.id);
+    for (const id of E.types) await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(id);
     if (B.type) await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(B.type);
     for (const id of U.userIds) await db.prepare('DELETE FROM users WHERE id = ?').run(id);
     fs.rmSync(U.tmp, { recursive: true, force: true });

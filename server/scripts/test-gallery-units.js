@@ -171,6 +171,15 @@ test('removeFiles never throws', () => {
   gm.removeFiles(['gallery/does-not-exist.jpg', null, undefined]);
 });
 
+test('normalizeWhatsapp: 10 digits get 91, longer kept, junk is null', () => {
+  const { normalizeWhatsapp } = require('../utils/gallery-phone');
+  assert.strictEqual(normalizeWhatsapp('98765 43210'), '919876543210');
+  assert.strictEqual(normalizeWhatsapp('+44 7700 900123'), '447700900123');
+  assert.strictEqual(normalizeWhatsapp('123'), null);
+  assert.strictEqual(normalizeWhatsapp(''), null);
+  assert.strictEqual(normalizeWhatsapp('1234567890123456'), null);
+});
+
 (async () => {
   const startFiles = filesInDir();
   let pass = 0;
