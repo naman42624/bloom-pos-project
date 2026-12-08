@@ -24,6 +24,7 @@ import HelperJoinQRScreen from '../screens/HelperJoinQRScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import QuickSaleTilesScreen from '../screens/QuickSaleTilesScreen';
+import GallerySettingsScreen from '../screens/GallerySettingsScreen';
 import BillSettingsScreen from '../screens/BillSettingsScreen';
 import ReminderSettingsScreen from '../screens/ReminderSettingsScreen';
 import DataManagementScreen from '../screens/DataManagementScreen';
@@ -394,6 +395,7 @@ function ProfileStack() {
       />
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
+      <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="ExpenseItem" component={ExpenseItemScreen} options={{ title: 'Expense item' }} />
@@ -634,6 +636,7 @@ function MoreStack() {
       <Stack.Screen name="SortExpenses" component={SortExpensesScreen} options={{ title: 'Sort older entries' }} />
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
+      <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="DataManagement" component={DataManagementScreen} options={{ title: 'Data Management' }} />

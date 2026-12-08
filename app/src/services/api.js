@@ -2024,6 +2024,12 @@ class ApiService {
   galleryCreateTag(body) {
     return this.request('/gallery/tags', { method: 'POST', body: JSON.stringify(body) });
   }
+  galleryRenameTag(id, name) {
+    return this.request(`/gallery/tags/${id}`, { method: 'PUT', body: JSON.stringify({ name }) });
+  }
+  galleryDeleteTag(id) {
+    return this.request(`/gallery/tags/${id}`, { method: 'DELETE' });
+  }
   // body with an id edits that type (PUT), without one creates it (POST). Owner only.
   gallerySaveType(body) {
     const { id, ...rest } = body || {};

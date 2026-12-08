@@ -202,11 +202,13 @@ export default function SettingsScreen() {
 
   const hasChanges = Object.keys(editedValues).length > 0;
   const sortedKeys = Object.keys(settings)
-    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'rider_km_required' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !REMINDER_KEYS.includes(k) && !LIMIT_KEYS.includes(k))
+    .filter((k) => !PREFERENCE_SETTINGS.some((p) => p.key === k) && k !== 'helper_cash_mode' && k !== 'rider_km_required' && k !== 'discount_limits_v2' && !BILL_KEYS.includes(k) && !REMINDER_KEYS.includes(k) && !LIMIT_KEYS.includes(k) && !k.startsWith('gallery_'))
     // One "Bill and GST" row stands for every bill setting
     .concat(settings.bill_round_off ? ['bill_round_off'] : [])
     // One "Customer reminders" row stands for every reminder setting
     .concat(['customer_reminders'])
+    // One "Gallery" row stands for every gallery setting (owner only)
+    .concat(isOwner ? ['gallery_settings'] : [])
     .sort();
 
   const handlePrefToggle = async (key, currentValue) => {
@@ -549,6 +551,25 @@ export default function SettingsScreen() {
                   <View style={{ flex: 1 }}>
                     <Text style={styles.settingLabel}>Customer reminders</Text>
                     <Text style={styles.settingDesc}>When birthday and festival reminders show, the WhatsApp wording, and festival dates</Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              );
+            }
+
+            if (key === 'gallery_settings') {
+              if (!isOwner) return null;
+              return (
+                <TouchableOpacity
+                  key={key}
+                  style={[styles.settingRow, { flexDirection: 'row', alignItems: 'center', minHeight: 56 }]}
+                  onPress={() => navigation.navigate('GallerySettings')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Gallery"
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.settingLabel}>Gallery</Text>
+                    <Text style={styles.settingDesc}>Design types, tags, the shop WhatsApp number, link expiry and photo backup</Text>
                   </View>
                   <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
                 </TouchableOpacity>
