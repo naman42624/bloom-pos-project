@@ -1084,6 +1084,78 @@ check('orders: sort=ordered puts the design with 2 counted lines above one with 
   assert(top[0] === O.designs[2].id || top[0] === a.id, `top ${top}`);
 });
 
+// ---- Task 9: uploads backup ----
+const BK = { tmp: null, realOk: undefined };
+const bkScript = path.join(__dirname, '..', 'scripts', 'backup-uploads.sh');
+function bkSetup() {
+  if (BK.tmp) return;
+  BK.tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'petal-bk-'));
+  fs.mkdirSync(path.join(BK.tmp, 'uploads', 'gallery'), { recursive: true });
+  fs.writeFileSync(path.join(BK.tmp, 'uploads', 'gallery', 'a.txt'), 'photo');
+  fs.mkdirSync(path.join(BK.tmp, 'bin-ok'));
+  fs.mkdirSync(path.join(BK.tmp, 'bin-fail'));
+  // stub: rclone sync SRC DEST ... -> cp -R SRC/. DEST
+  fs.writeFileSync(path.join(BK.tmp, 'bin-ok', 'rclone'), '#!/bin/bash\nmkdir -p "$3" && cp -R "$2/." "$3"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(BK.tmp, 'bin-fail', 'rclone'), '#!/bin/bash\nexit 1\n', { mode: 0o755 });
+}
+function bkRun(bin, remote) {
+  const env = { ...process.env, UPLOADS_DIR: path.join(BK.tmp, 'uploads'), PATH: `${path.join(BK.tmp, bin)}:${process.env.PATH}` };
+  delete env.RCLONE_REMOTE;
+  if (remote) env.RCLONE_REMOTE = remote;
+  return require('child_process').spawnSync('bash', [bkScript], { env, encoding: 'utf8' });
+}
+
+check('backup: script refuses without RCLONE_REMOTE', async () => {
+  bkSetup();
+  const r = bkRun('bin-ok', null);
+  assert(r.status === 1, `exit ${r.status}`);
+  assert(!fs.existsSync(path.join(BK.tmp, 'uploads', '.backup-ok')), 'stamp written');
+});
+
+check('backup: with RCLONE_REMOTE and a stub rclone on PATH, it writes .backup-ok', async () => {
+  bkSetup();
+  const dest = path.join(BK.tmp, 'dest');
+  const r = bkRun('bin-ok', dest);
+  assert(r.status === 0, `exit ${r.status} ${r.stderr}`);
+  assert(fs.existsSync(path.join(dest, 'gallery', 'a.txt')), 'files not copied');
+  const stamp = fs.readFileSync(path.join(BK.tmp, 'uploads', '.backup-ok'), 'utf8').trim();
+  assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(stamp), `stamp ${stamp}`);
+});
+
+check('backup: when rclone fails, .backup-ok is not written or updated', async () => {
+  bkSetup();
+  const f = path.join(BK.tmp, 'uploads', '.backup-ok');
+  fs.writeFileSync(f, '2020-01-01T00:00:00Z\n');
+  const r = bkRun('bin-fail', path.join(BK.tmp, 'dest2'));
+  assert(r.status !== 0, 'exit 0 on failure');
+  assert(fs.readFileSync(f, 'utf8').trim() === '2020-01-01T00:00:00Z', 'stamp changed');
+  fs.rmSync(f);
+  const r2 = bkRun('bin-fail', path.join(BK.tmp, 'dest2'));
+  assert(r2.status !== 0 && !fs.existsSync(f), 'stamp created on failure');
+});
+
+check('backup: status returns the stamp to the owner, 403 for manager, and /uploads/.backup-ok is not served', async () => {
+  const real = path.join(__dirname, '..', 'uploads', '.backup-ok');
+  BK.realOk = fs.existsSync(real) ? fs.readFileSync(real) : null;
+  const owner = await ownerToken();
+  const manager = await makeUser('manager', `98996${String(runTag).padStart(5, '0')}`);
+  fs.rmSync(real, { force: true });
+  const none = await get(owner, '/backup-status');
+  assert(none.status === 200 && none.body.data.last_ok === null, `none ${JSON.stringify(none.body)}`);
+  fs.writeFileSync(real, '2026-12-08T02:30:01Z\n');
+  const ok = await get(owner, '/backup-status');
+  assert(ok.status === 200 && ok.body.success === true && ok.body.data.last_ok === '2026-12-08T02:30:01Z', `ok ${JSON.stringify(ok.body)}`);
+  fs.writeFileSync(real, 'not a date');
+  const junk = await get(owner, '/backup-status');
+  assert(junk.body.data.last_ok === null, `junk ${JSON.stringify(junk.body)}`);
+  fs.writeFileSync(real, '2026-12-08T02:30:01Z\n');
+  const m = await get(manager, '/backup-status');
+  assert(m.status === 403, `manager ${m.status}`);
+  const base = (process.env.API_BASE_URL || 'http://localhost:3001/api').replace(/\/api$/, '');
+  const pub = await fetch(`${base}/uploads/.backup-ok`);
+  assert(pub.status === 404, `static served it: ${pub.status}`);
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
@@ -1097,6 +1169,11 @@ h.run({
       await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(id);
     }
     if (L.waBackup !== null) await db.prepare("UPDATE settings SET value = ? WHERE key = 'gallery_whatsapp_number'").run(L.waBackup);
+    if (BK.tmp) fs.rmSync(BK.tmp, { recursive: true, force: true });
+    if (BK.realOk !== undefined) {
+      const real = path.join(__dirname, '..', 'uploads', '.backup-ok');
+      if (BK.realOk === null) fs.rmSync(real, { force: true }); else fs.writeFileSync(real, BK.realOk);
+    }
     // earlier tasks' cleanup follows
     for (const id of U.designIds) {
       const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path FROM gallery_media WHERE design_id = ?').all(id);

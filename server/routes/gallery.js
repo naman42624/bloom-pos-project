@@ -884,4 +884,19 @@ router.post('/links/:id/off', authorize(...GALLERY_SELL), async (req, res, next)
   }
 });
 
+// GET /api/gallery/backup-status (owner): when the uploads were last copied off the server
+router.get('/backup-status', authorize('owner'), async (_req, res, next) => {
+  try {
+    const dir = process.env.UPLOADS_DIR || path.join(__dirname, '..', 'uploads');
+    let last = null;
+    try {
+      const text = fs.readFileSync(path.join(dir, '.backup-ok'), 'utf8').trim();
+      if (text && !Number.isNaN(Date.parse(text))) last = text;
+    } catch (_e) { /* never backed up */ }
+    return res.json({ success: true, data: { last_ok: last } });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 module.exports = router;
