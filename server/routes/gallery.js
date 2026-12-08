@@ -20,6 +20,11 @@ const PHOTO_MAX = 30 * MB;
 const VIDEO_MAX = 100 * MB;
 const NEAR_DISTANCE = 6;
 const TMP_DIR = path.join(gm.GALLERY_DIR, 'tmp');
+// At boot, clear raw uploads left over from a crash or restart mid-upload.
+setImmediate(() => {
+  const n = gm.cleanStaleTmp(TMP_DIR);
+  if (n) console.log(`[gallery] removed ${n} stale upload file(s) from tmp`);
+});
 
 const MSG = {
   disk: 'The shop server is almost full. Tell the owner.',
@@ -109,18 +114,22 @@ async function wallClock(iso) {
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
 
+// The design that already holds these bytes (after one merge hop), with
+// archived_at so an archived match can be told apart.
 async function findDuplicate(db, sha) {
   return db.prepare(
-    `SELECT k.id, k.code FROM gallery_media m
+    `SELECT k.id, k.code, k.archived_at FROM gallery_media m
        JOIN gallery_designs d ON d.id = m.design_id
        JOIN gallery_designs k ON k.id = COALESCE(d.merged_into_id, d.id)
       WHERE m.sha256 = ?`
   ).get(sha);
 }
 
+// An archived match is not "already in gallery": it shows nowhere until an
+// editor brings it back, so it gets its own status.
 const duplicateReply = (res, d) => res.status(200).json({
   success: true,
-  data: { status: 'duplicate', design: { id: d.id, code: d.code } },
+  data: { status: d.archived_at ? 'archived_duplicate' : 'duplicate', design: { id: d.id, code: d.code } },
 });
 
 // POST /api/gallery/upload
@@ -225,8 +234,12 @@ router.post('/upload', authorize(...GALLERY_SELL), diskGuard, runMulter, async (
 // GET /api/gallery/designs
 router.get('/designs', authorize(...GALLERY_BROWSE), async (req, res, next) => {
   try {
+    const archived = String(req.query.archived) === '1';
+    if (archived && !GALLERY_EDIT.includes(req.user.role)) {
+      return fail(res, 403, 'Only the owner or a manager can see archived designs.');
+    }
     const db = await getDb();
-    const out = await listDesigns(db, req.query);
+    const out = await listDesigns(db, req.query, { archived });
     return res.json({ success: true, data: out.data, total: out.total, to_tag_count: out.to_tag_count });
   } catch (err) {
     return next(err);
@@ -237,7 +250,8 @@ router.get('/designs', authorize(...GALLERY_BROWSE), async (req, res, next) => {
 router.get('/designs/:idOrCode', authorize(...GALLERY_BROWSE), async (req, res, next) => {
   try {
     const db = await getDb();
-    const found = await resolveDesign(db, req.params.idOrCode);
+    // Editors can open an archived design, so they can bring it back.
+    const found = await resolveDesign(db, req.params.idOrCode, { allowArchived: GALLERY_EDIT.includes(req.user.role) });
     if (!found) return fail(res, 404, "We couldn't find that design.");
     const data = await designDetail(db, found.design, found.resolvedFrom, req.user.role);
     return res.json({ success: true, data });
@@ -406,46 +420,83 @@ router.post('/designs/merge', authorize(...GALLERY_EDIT), async (req, res, next)
 });
 
 // PUT /api/gallery/designs/:id
+// One transaction with the row locked, so two price edits at once cannot
+// leave the lowest price above the highest.
+const NOT_FOUND = "We couldn't find that design.";
 router.put('/designs/:id', authorize(...GALLERY_EDIT), async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     const b = req.body || {};
+    if (!isId(id)) return fail(res, 404, NOT_FOUND);
+    const bad = await withTransaction(async (tx) => {
+      const design = await tx.prepare('SELECT * FROM gallery_designs WHERE id = ? FOR UPDATE').get(id);
+      if (!design || design.archived_at) return { status: 404, message: NOT_FOUND };
+      const sets = [];
+      const params = [];
+      if (has(b, 'title')) {
+        if (b.title !== null && typeof b.title !== 'string') return { status: 400, message: 'Type a title for this design.' };
+        const t = (b.title || '').trim();
+        if (t.length > 120) return { status: 400, message: 'Keep the title under 120 letters.' };
+        sets.push('title = ?'); params.push(t || null);
+      }
+      if (has(b, 'type_id')) {
+        const t = isId(b.type_id) ? await tx.prepare('SELECT id FROM gallery_types WHERE id = ? AND is_active = 1').get(b.type_id) : null;
+        if (!t) return { status: 400, message: 'Pick a type from the list.' };
+        sets.push('type_id = ?'); params.push(t.id);
+      }
+      if (has(b, 'is_best')) { sets.push('is_best = ?'); params.push(b.is_best === true || b.is_best === 1 ? 1 : 0); }
+      let min = design.price_min === null ? null : Number(design.price_min);
+      let max = design.price_max === null ? null : Number(design.price_max);
+      for (const [key, col] of [['price_min', 'min'], ['price_max', 'max']]) {
+        if (!has(b, key)) continue;
+        const p = parsePrice(b[key]);
+        if (p.bad) return { status: 400, message: PRICE_MSG };
+        if (col === 'min') min = p.value; else max = p.value;
+        sets.push(`${key} = ?`); params.push(p.value);
+      }
+      if (min !== null && max !== null && min > max) return { status: 400, message: "The lowest price can't be more than the highest." };
+      if (has(b, 'price_note')) {
+        if (b.price_note !== null && typeof b.price_note !== 'string') return { status: 400, message: 'Keep the note under 300 letters.' };
+        const n = (b.price_note || '').trim();
+        if (n.length > 300) return { status: 400, message: 'Keep the note under 300 letters.' };
+        sets.push('price_note = ?'); params.push(n || null);
+      }
+      if (sets.length) {
+        await tx.prepare(`UPDATE gallery_designs SET ${sets.join(', ')}, updated_at = NOW() WHERE id = ?`).run(...params, id);
+      }
+      return null;
+    });
+    if (bad) return fail(res, bad.status, bad.message);
     const db = await getDb();
-    const design = isId(id) ? await db.prepare('SELECT * FROM gallery_designs WHERE id = ?').get(id) : null;
-    if (!design || design.archived_at) return fail(res, 404, "We couldn't find that design.");
-    const sets = [];
-    const params = [];
-    if (has(b, 'title')) {
-      if (b.title !== null && typeof b.title !== 'string') return fail(res, 400, 'Type a title for this design.');
-      const t = (b.title || '').trim();
-      if (t.length > 120) return fail(res, 400, 'Keep the title under 120 letters.');
-      sets.push('title = ?'); params.push(t || null);
-    }
-    if (has(b, 'type_id')) {
-      const t = isId(b.type_id) ? await db.prepare('SELECT id FROM gallery_types WHERE id = ? AND is_active = 1').get(b.type_id) : null;
-      if (!t) return fail(res, 400, 'Pick a type from the list.');
-      sets.push('type_id = ?'); params.push(t.id);
-    }
-    if (has(b, 'is_best')) { sets.push('is_best = ?'); params.push(b.is_best === true || b.is_best === 1 ? 1 : 0); }
-    let min = design.price_min === null ? null : Number(design.price_min);
-    let max = design.price_max === null ? null : Number(design.price_max);
-    for (const [key, col] of [['price_min', 'min'], ['price_max', 'max']]) {
-      if (!has(b, key)) continue;
-      const p = parsePrice(b[key]);
-      if (p.bad) return fail(res, 400, PRICE_MSG);
-      if (col === 'min') min = p.value; else max = p.value;
-      sets.push(`${key} = ?`); params.push(p.value);
-    }
-    if (min !== null && max !== null && min > max) return fail(res, 400, "The lowest price can't be more than the highest.");
-    if (has(b, 'price_note')) {
-      if (b.price_note !== null && typeof b.price_note !== 'string') return fail(res, 400, 'Keep the note under 300 letters.');
-      const n = (b.price_note || '').trim();
-      if (n.length > 300) return fail(res, 400, 'Keep the note under 300 letters.');
-      sets.push('price_note = ?'); params.push(n || null);
-    }
-    if (sets.length) {
-      await db.prepare(`UPDATE gallery_designs SET ${sets.join(', ')}, updated_at = NOW() WHERE id = ?`).run(...params, id);
-    }
+    const found = await resolveDesign(db, id);
+    if (!found) return fail(res, 404, NOT_FOUND);
+    const data = await designDetail(db, found.design, null, req.user.role);
+    return res.json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/gallery/designs/:id/unarchive  (bring an archived design back)
+// A merged-away design cannot come back: its photos now belong to another design.
+router.post('/designs/:id/unarchive', authorize(...GALLERY_EDIT), async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!isId(id)) return fail(res, 404, NOT_FOUND);
+    const out = await withTransaction(async (tx) => {
+      const d = await tx.prepare('SELECT * FROM gallery_designs WHERE id = ? FOR UPDATE').get(id);
+      if (!d || d.merged_into_id) return { status: 404, message: NOT_FOUND };
+      const first = await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(id);
+      if (!first) return { status: 400, message: 'This design has no photos left, so it cannot come back.' };
+      const coverOk = d.cover_media_id
+        ? await tx.prepare('SELECT id FROM gallery_media WHERE id = ? AND design_id = ?').get(d.cover_media_id, id)
+        : null;
+      await tx.prepare('UPDATE gallery_designs SET archived_at = NULL, cover_media_id = ?, updated_at = NOW() WHERE id = ?')
+        .run(coverOk ? coverOk.id : first.id, id);
+      return null;
+    });
+    if (out) return fail(res, out.status, out.message);
+    const db = await getDb();
     const found = await resolveDesign(db, id);
     const data = await designDetail(db, found.design, null, req.user.role);
     return res.json({ success: true, data });
@@ -547,6 +598,13 @@ const serializeType = (r) => ({ id: r.id, name: r.name, code_prefix: r.code_pref
 const TYPE_NAME_MSG = 'Type a name for this type (up to 40 letters).';
 const PREFIX_MSG = 'Type 2 to 4 capital letters for the code, like TR.';
 
+// A prefix that an old type once used still has designs with codes like
+// PREFIX-12, so new codes would clash. The prefix is A-Z only, so LIKE is safe.
+async function prefixOnDesigns(db, prefix) {
+  return !!(await db.prepare('SELECT 1 AS x FROM gallery_designs WHERE code LIKE ? LIMIT 1').get(`${prefix}-%`));
+}
+const prefixUsedMsg = (prefix) => `Designs already use the code ${prefix}. Pick another.`;
+
 function cleanSort(v) {
   if (v === undefined || v === null || v === '') return { value: undefined };
   const n = Number(v);
@@ -566,6 +624,7 @@ router.post('/types', authorize('owner'), async (req, res, next) => {
     const db = await getDb();
     const clash = await db.prepare('SELECT id FROM gallery_types WHERE code_prefix = ?').get(prefix);
     if (clash) return fail(res, 400, 'That prefix is taken. Pick other letters.');
+    if (await prefixOnDesigns(db, prefix)) return fail(res, 400, prefixUsedMsg(prefix));
     let order = sort.value;
     if (order === undefined) order = Number((await db.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM gallery_types').get()).n);
     try {
@@ -605,6 +664,7 @@ router.put('/types/:id', authorize('owner'), async (req, res, next) => {
         if (Number(used.n) > 0) return fail(res, 400, "This prefix is already on designs, so it can't change.");
         const clash = await db.prepare('SELECT id FROM gallery_types WHERE code_prefix = ? AND id <> ?').get(prefix, id);
         if (clash) return fail(res, 400, 'That prefix is taken. Pick other letters.');
+        if (await prefixOnDesigns(db, prefix)) return fail(res, 400, prefixUsedMsg(prefix));
         sets.push('code_prefix = ?'); params.push(prefix);
       }
     }

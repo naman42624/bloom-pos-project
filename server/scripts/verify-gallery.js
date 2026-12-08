@@ -230,7 +230,13 @@ check('upload: a 101 MB .mp4 answers 413 with the video copy', async () => {
   const before = listDir(path.join(gm.GALLERY_DIR, 'tmp'));
   const r = await upload(U.staff, Buffer.alloc(101 * 1024 * 1024), 'big.mp4', 'video/mp4');
   assert(r.status === 413 && r.body.message === 'This video is over 100 MB. Trim it on the phone and try again.', `got ${r.status} ${JSON.stringify(r.body)}`);
-  assert(JSON.stringify(before) === JSON.stringify(listDir(path.join(gm.GALLERY_DIR, 'tmp'))), 'tmp file left behind');
+  // The raw file is unlinked in the route's finally, just after the answer is sent; allow it a moment.
+  let same = false;
+  for (let i = 0; i < 20 && !same; i++) {
+    same = JSON.stringify(before) === JSON.stringify(listDir(path.join(gm.GALLERY_DIR, 'tmp')));
+    if (!same) await new Promise((r) => setTimeout(r, 100));
+  }
+  assert(same, 'tmp file left behind');
 });
 
 check('upload: owner can upload, florist, rider and helper get 403', async () => {
@@ -1178,6 +1184,144 @@ check('link-defaults: counter staff get one of 7/30/90/0, florist gets 403', asy
   const r = await get(t, '/link-defaults');
   assert(r.status === 200 && r.body.success === true, `status ${r.status} ${JSON.stringify(r.body)}`);
   assert([7, 30, 90, 0].includes(r.data.default_days), `days ${JSON.stringify(r.data)}`);
+});
+
+// ---- Final review fixes ----
+const F = { ready: false };
+async function finalFixtures() {
+  if (F.ready) return;
+  F.ready = true;
+  await editFixtures();
+  F.florist = await makeUser('florist_staff', `98991${String(runTag).padStart(5, '0')}`);
+  F.buf = await jpeg(700, 500, runTag + 901, 'flip', 70);
+  const r = track(await upload(U.staff, F.buf, 'arch.jpg', 'image/jpeg', { type_id: String(E.type) }));
+  assert(r.status === 201, `fixture ${r.status} ${JSON.stringify(r.body)}`);
+  F.design = r.data.design;
+}
+
+check('archive: re-uploading an archived photo answers archived_duplicate with the code; nothing added', async () => {
+  await finalFixtures();
+  const db = await getDb();
+  const a = await send(E.manager, 'POST', '/designs/bulk', { design_ids: [F.design.id], archive: true });
+  assert(a.status === 200 && a.data.updated === 1, `archive ${JSON.stringify(a.body)}`);
+  const before = Number((await db.prepare('SELECT COUNT(*) AS n FROM gallery_media').get()).n);
+  const r = await upload(U.staff, F.buf, 'again.jpg', 'image/jpeg');
+  assert(r.status === 200 && r.data.status === 'archived_duplicate', `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(r.data.design.id === F.design.id && r.data.design.code === F.design.code, `design ${JSON.stringify(r.data)}`);
+  const after = Number((await db.prepare('SELECT COUNT(*) AS n FROM gallery_media').get()).n);
+  assert(after === before, 'a media row was added');
+});
+
+check('archive: archived=1 lists archived designs to editors only (florist and counter staff 403)', async () => {
+  await finalFixtures();
+  const f = await get(F.florist, '/designs?archived=1');
+  assert(f.status === 403 && f.body.message === 'Only the owner or a manager can see archived designs.', `florist ${f.status} ${JSON.stringify(f.body)}`);
+  const c = await get(U.staff, '/designs?archived=1');
+  assert(c.status === 403, `counter ${c.status}`);
+  const m = await get(E.manager, `/designs?archived=1&type_id=${E.type}&limit=100`);
+  assert(m.status === 200, `manager ${m.status}`);
+  const ids = m.data.map((d) => d.id);
+  assert(ids.includes(F.design.id), 'archived design not listed');
+  assert(!ids.includes(E.b.id), 'a live design listed as archived');
+  const merged = await get(E.manager, `/designs?archived=1&q=${B.ids.d.code}`);
+  assert(!merged.data.some((d) => d.id === B.ids.d.id), 'a merged-away design listed as archived');
+  const live = await get(E.manager, `/designs?type_id=${E.type}&limit=100`);
+  assert(!live.data.some((d) => d.id === F.design.id), 'archived design in the normal list');
+});
+
+check('archive: an editor can open an archived design (archived true); counter staff get 404', async () => {
+  await finalFixtures();
+  const m = await get(E.manager, `/designs/${F.design.id}`);
+  assert(m.status === 200 && m.data.archived === true, `manager ${m.status} ${JSON.stringify(m.data && m.data.archived)}`);
+  const c = await get(U.staff, `/designs/${F.design.id}`);
+  assert(c.status === 404, `counter ${c.status}`);
+});
+
+check('unarchive: counter staff and florist 403; manager brings it back and it lists again; re-upload is a plain duplicate', async () => {
+  await finalFixtures();
+  const c = await send(U.staff, 'POST', `/designs/${F.design.id}/unarchive`);
+  assert(c.status === 403, `counter ${c.status}`);
+  const f = await send(F.florist, 'POST', `/designs/${F.design.id}/unarchive`);
+  assert(f.status === 403, `florist ${f.status}`);
+  const m = await send(E.manager, 'POST', `/designs/${F.design.id}/unarchive`);
+  assert(m.status === 200 && m.data.archived === false && m.data.id === F.design.id, `manager ${m.status} ${JSON.stringify(m.body)}`);
+  const row = await designRow(F.design.id);
+  assert(row.archived_at === null && row.cover_media_id, `row ${JSON.stringify(row)}`);
+  const l = await get(U.staff, `/designs?q=${encodeURIComponent(F.design.code)}`);
+  assert(l.data.some((d) => d.id === F.design.id), 'not listed after unarchive');
+  const d = await get(U.staff, `/designs/${F.design.id}`);
+  assert(d.status === 200 && d.data.archived === false, `detail ${d.status}`);
+  const r = await upload(U.staff, F.buf, 'again2.jpg', 'image/jpeg');
+  assert(r.status === 200 && r.data.status === 'duplicate', `reupload ${JSON.stringify(r.body)}`);
+});
+
+check('unarchive: a merged-away design 404s; a design with no photos is refused with copy', async () => {
+  await finalFixtures();
+  const db = await getDb();
+  const merged = await send(E.manager, 'POST', `/designs/${B.ids.d.id}/unarchive`);
+  assert(merged.status === 404, `merged ${merged.status}`);
+  const empty = await db.prepare('INSERT INTO gallery_designs (type_id, code, archived_at) VALUES (?, ?, NOW())').run(E.type, `ZU-${runTag}`);
+  U.designIds.add(empty.lastInsertRowid);
+  const e = await send(E.manager, 'POST', `/designs/${empty.lastInsertRowid}/unarchive`);
+  assert(e.status === 400 && e.body.message === 'This design has no photos left, so it cannot come back.', `empty ${e.status} ${JSON.stringify(e.body)}`);
+  assert((await designRow(empty.lastInsertRowid)).archived_at, 'empty design came back');
+});
+
+check('edit: PUT still refuses an archived design (404) and sets is_best, type and title in one call', async () => {
+  await finalFixtures();
+  const db = await getDb();
+  const ok = await send(E.manager, 'PUT', `/designs/${E.c.id}`, { is_best: true, title: 'Both', type_id: E.type });
+  assert(ok.status === 200 && ok.data.is_best === true && ok.data.title === 'Both', `ok ${JSON.stringify(ok.body)}`);
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(E.c.id);
+  const r = await send(E.manager, 'PUT', `/designs/${E.c.id}`, { title: 'x' });
+  await db.prepare('UPDATE gallery_designs SET archived_at = NULL WHERE id = ?').run(E.c.id);
+  assert(r.status === 404, `archived ${r.status}`);
+});
+
+check('types: a prefix that old designs still use is refused on create and rename', async () => {
+  await finalFixtures();
+  const db = await getDb();
+  const P = `X${String(runTag % 1000).padStart(3, '0').replace(/\d/g, (d) => 'ABCDEFGHIJ'[d])}`;
+  const clash = await db.prepare('SELECT id FROM gallery_types WHERE code_prefix = ?').get(P);
+  assert(!clash, `fixture prefix ${P} already a type`);
+  const d = await db.prepare('INSERT INTO gallery_designs (type_id, code, archived_at) VALUES (?, ?, NOW())').run(E.type, `${P}-1`);
+  U.designIds.add(d.lastInsertRowid);
+  const mk = await send(E.owner, 'POST', '/types', { name: `Clash ${runTag}`, code_prefix: P });
+  assert(mk.status === 400 && mk.body.message === `Designs already use the code ${P}. Pick another.`, `create ${mk.status} ${JSON.stringify(mk.body)}`);
+  const P2 = `W${P.slice(1)}`;
+  assert(!(await db.prepare('SELECT id FROM gallery_types WHERE code_prefix = ?').get(P2)), `fixture prefix ${P2} already a type`);
+  const fresh = await send(E.owner, 'POST', '/types', { name: `Fresh ${runTag}`, code_prefix: P2 });
+  assert(fresh.status === 201, `fresh ${fresh.status} ${JSON.stringify(fresh.body)}`);
+  E.types.push(fresh.data.id);
+  const rn = await send(E.owner, 'PUT', `/types/${fresh.data.id}`, { code_prefix: P });
+  assert(rn.status === 400 && rn.body.message === `Designs already use the code ${P}. Pick another.`, `rename ${rn.status} ${JSON.stringify(rn.body)}`);
+});
+
+check('orders: sort=ordered counts a merged-away design\'s lines for the kept design, skips cancelled, exact order', async () => {
+  await orderFixtures();
+  const db = await getDb();
+  const t = await db.prepare('INSERT INTO gallery_types (name, code_prefix, sort_order) VALUES (?, ?, 96)').run(`Ordered test ${runTag}`, `OM${runTag}`.slice(0, 9));
+  L.types.push(t.lastInsertRowid);
+  const mk = async (suffix, created) => {
+    const r = await db.prepare("INSERT INTO gallery_designs (type_id, code, created_at) VALUES (?, ?, NOW() - (? * INTERVAL '1 day'))").run(t.lastInsertRowid, `ZM${runTag}-${suffix}`, created);
+    return r.lastInsertRowid;
+  };
+  // created_at: kept is the oldest, so on a count tie it would sort last.
+  const kept = await mk('k', 3);
+  const one = await mk('a', 2);
+  const none = await mk('n', 1);
+  const away = await mk('m', 4);
+  for (const id of [away, away]) assert((await orderSale(id)).status === 201, 'sale on away');
+  const cx = await orderSale(away);
+  await db.prepare("UPDATE sales SET status = 'cancelled' WHERE id = ?").run(cx.body.data.id);
+  assert((await orderSale(one)).status === 201, 'sale on one');
+  await db.prepare('UPDATE gallery_designs SET merged_into_id = ?, archived_at = NOW() WHERE id = ?').run(kept, away);
+  const r = await get(O.manager, `/designs?type_id=${t.lastInsertRowid}&sort=ordered&limit=100`);
+  const order = r.body.data.map((x) => x.id);
+  assert(JSON.stringify(order) === JSON.stringify([kept, one, none]), `order ${order} want ${[kept, one, none]}`);
+  // ties keep the date order (newest first): with no sales at all the list is the newest order
+  const n = await get(O.manager, `/designs?type_id=${t.lastInsertRowid}&sort=newest&limit=100`);
+  assert(JSON.stringify(n.body.data.map((x) => x.id)) === JSON.stringify([none, one, kept]), 'newest order');
 });
 
 h.run({

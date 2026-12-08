@@ -171,6 +171,22 @@ test('removeFiles never throws', () => {
   gm.removeFiles(['gallery/does-not-exist.jpg', null, undefined]);
 });
 
+test('cleanStaleTmp removes only files older than the limit and never throws', () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'stale-'));
+  const old = path.join(dir, 'old');
+  const fresh = path.join(dir, 'fresh');
+  fs.writeFileSync(old, 'x');
+  fs.writeFileSync(fresh, 'y');
+  const twoHoursAgo = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+  fs.utimesSync(old, twoHoursAgo, twoHoursAgo);
+  fs.mkdirSync(path.join(dir, 'sub'));
+  assert.strictEqual(gm.cleanStaleTmp(dir), 1);
+  assert.ok(!fs.existsSync(old), 'old file kept');
+  assert.ok(fs.existsSync(fresh), 'fresh file removed');
+  assert.ok(fs.existsSync(path.join(dir, 'sub')), 'folder removed');
+  assert.strictEqual(gm.cleanStaleTmp(path.join(dir, 'missing')), 0);
+});
+
 test('normalizeWhatsapp: 10 digits get 91, longer kept, junk is null', () => {
   const { normalizeWhatsapp } = require('../utils/gallery-phone');
   assert.strictEqual(normalizeWhatsapp('98765 43210'), '919876543210');

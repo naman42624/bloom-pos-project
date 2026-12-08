@@ -28,9 +28,10 @@ if [ -z "$(find "$UPLOADS_DIR" -type f ! -name .backup-ok -print -quit)" ]; then
 fi
 
 log "Backing up '$UPLOADS_DIR' to '$RCLONE_REMOTE'..."
+# gallery/tmp/ holds raw uploads mid-processing; they are never worth a copy.
 # --max-delete is a second guard: if a sync would remove more than 1000 remote
 # files, rclone stops with an error, so no stamp is written.
-rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --max-delete 1000
+rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --exclude "gallery/tmp/**" --max-delete 1000
 
 date -u +%Y-%m-%dT%H:%M:%SZ > "$UPLOADS_DIR/.backup-ok"
 log "Backup finished. Stamp written."

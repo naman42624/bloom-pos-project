@@ -299,8 +299,26 @@ async function makeShareCopy(displayPath, code) {
   return out.rel;
 }
 
+// Raw uploads land in tmp/ and are deleted after each request. A crash or a
+// restart mid-upload can leave one behind; this clears any older than maxAgeMs.
+// Returns how many files it removed. Never throws.
+function cleanStaleTmp(dir = path.join(GALLERY_DIR, 'tmp'), maxAgeMs = 60 * 60 * 1000, now = Date.now()) {
+  let removed = 0;
+  let names;
+  try { names = fs.readdirSync(dir); } catch (_e) { return 0; }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile() && now - st.mtimeMs > maxAgeMs) { fs.unlinkSync(file); removed += 1; }
+    } catch (_e) { /* gone or unreadable */ }
+  }
+  return removed;
+}
+
 module.exports = {
   GALLERY_DIR,
+  cleanStaleTmp,
   GalleryMediaError,
   randomName,
   sha256File,
