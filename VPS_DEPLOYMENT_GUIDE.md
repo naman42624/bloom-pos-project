@@ -622,6 +622,7 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
          proxy_set_header X-Forwarded-Proto $scheme;
      }
      ```
+     This makes everything under server/uploads (expense bills, voice notes) reachable on this domain too, as it already is on the API domain.
      Check: open any photo URL from the gallery (`https://<domain>/uploads/gallery/<file>.jpg`) and it must show the picture, not the app.
    - **`PUBLIC_APP_URL` must be set** to the public web origin. Without it the app refuses to make gallery links ("Links can't be made until the shop's web address is set").
    - **Deploy order: server first, then the app.** A newer app against an older server has no `/api/gallery` routes.

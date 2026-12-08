@@ -11,7 +11,7 @@ const tally = (results) => ({
 });
 
 async function runSome(files, indexes, results, uploadOne, concurrency, onChange) {
-  const emit = (i, status, message) => { if (onChange) onChange(i, status, message); };
+  const emit = (i, status, message, design) => { if (onChange) onChange(i, status, message, design); };
   indexes.forEach((i) => emit(i, 'waiting'));
   let next = 0;
   const worker = async () => {

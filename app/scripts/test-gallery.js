@@ -276,6 +276,14 @@ atest('runUploadQueue: an archived match is its own status and keeps the design'
   assert.deepStrictEqual(r.results[1].design, { id: 9, code: 'TR-9' });
   assert.strictEqual(r.results[1].status, 'archived');
 });
+atest('runUploadQueue: onChange gets the design for an archived match', async () => {
+  const seen = [];
+  await q.runUploadQueue(mkFiles(1), async () => ({ status: 'archived', design: { id: 9, code: 'TR-9' } }),
+    { onChange: (i, st, msg, design) => seen.push({ st, design }) });
+  const last = seen.filter((x) => x.st === 'archived');
+  assert.strictEqual(last.length, 1);
+  assert.deepStrictEqual(last[0].design, { id: 9, code: 'TR-9' });
+});
 
 let failed = 0;
 (async () => {
