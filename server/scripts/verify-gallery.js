@@ -1170,6 +1170,16 @@ check('backup: status returns the stamp to the owner, 403 for manager, and /uplo
   assert(pub.status === 404, `static served it: ${pub.status}`);
 });
 
+check('link-defaults: counter staff get one of 7/30/90/0, florist gets 403', async () => {
+  const f = await makeUser('florist_staff', `98993${String(runTag).padStart(5, '0')}`);
+  const bad = await get(f, '/link-defaults');
+  assert(bad.status === 403, `florist ${bad.status}`);
+  const t = await makeUser('counter_staff', `98992${String(runTag).padStart(5, '0')}`);
+  const r = await get(t, '/link-defaults');
+  assert(r.status === 200 && r.body.success === true, `status ${r.status} ${JSON.stringify(r.body)}`);
+  assert([7, 30, 90, 0].includes(r.data.default_days), `days ${JSON.stringify(r.data)}`);
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();

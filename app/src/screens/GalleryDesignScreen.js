@@ -5,12 +5,13 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
-import api from '../services/api';
+import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
+import { shareByIds } from '../utils/galleryShare';
 
 const MAX_WIDTH = 800;
 
@@ -87,6 +88,28 @@ export default function GalleryDesignScreen({ navigation, route }) {
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const onUseInOrder = () => {}; // Task 14 wires this.
+
+  const onShare = guard(async () => {
+    setBusy(true);
+    try {
+      const r = await shareByIds(api, [design.id], { Platform, origin: getApiOrigin() });
+      if (r.empty) showAlert('Nothing to share', 'This design has no photo yet.');
+      else if (r.downloaded > 0) showAlert('Photo saved', 'The photo was saved to this device. Attach it in WhatsApp.');
+    } catch (e) {
+      showAlert("Couldn't share", (e && e.message) || 'Check the connection and try again.');
+    } finally { setBusy(false); }
+  });
+
+  // Only code, kind, address and poster go to the customer screen, never the design object.
+  const onShowCustomer = () => {
+    const shown = (design.media || [])
+      .map((m) => (m.kind === 'video'
+        ? { code: design.code, kind: 'video', url: m.video_url, poster: m.poster_url || m.display_url || null }
+        : { code: design.code, kind: 'photo', url: m.display_url, poster: null }))
+      .filter((m) => m.url);
+    if (shown.length === 0) { showAlert('Nothing to show', 'This design has no photo yet.'); return; }
+    navigation.navigate('GalleryShow', { items: shown });
+  };
 
   const media = design ? (design.media || []) : [];
   const current = media[index];
@@ -224,6 +247,19 @@ export default function GalleryDesignScreen({ navigation, route }) {
           ) : null}
 
           {canSell ? (
+            <View style={styles.actionRow}>
+              <TouchableOpacity onPress={onShowCustomer} accessibilityRole="button" style={styles.actionBtn}>
+                <Ionicons name="tv-outline" size={22} color={Colors.primary} />
+                <Text style={styles.actionText}>Show customer</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={onShare} disabled={busy} accessibilityRole="button" accessibilityState={{ disabled: busy }} style={[styles.actionBtn, busy && styles.disabled]}>
+                <Ionicons name="share-outline" size={22} color={Colors.primary} />
+                <Text style={styles.actionText}>Share</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
+          {canSell ? (
             <TouchableOpacity onPress={onUseInOrder} accessibilityRole="button" style={styles.primaryBtn}>
               <Text style={styles.primaryText}>Use in an order</Text>
             </TouchableOpacity>
@@ -268,6 +304,9 @@ const styles = StyleSheet.create({
   soldRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: Spacing.xs },
   soldDate: { fontSize: FontSize.md, color: Colors.textSecondary },
   soldAmt: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text, fontVariant: ['tabular-nums'] },
+  actionRow: { flexDirection: 'row', gap: Spacing.sm, marginTop: Spacing.lg },
+  actionBtn: { flex: 1, minHeight: 56, flexDirection: 'row', gap: Spacing.xs, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary },
+  actionText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   primaryBtn: { marginTop: Spacing.lg, minHeight: 56, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.lg },
   primaryText: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.white },
 });

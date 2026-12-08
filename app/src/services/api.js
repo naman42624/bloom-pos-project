@@ -2037,6 +2037,9 @@ class ApiService {
   galleryCreateLink(body) {
     return this.request('/gallery/links', { method: 'POST', body: JSON.stringify(body) });
   }
+  galleryLinkDefaults() {
+    return this.request('/gallery/link-defaults');
+  }
   galleryLinks() {
     return this.request('/gallery/links');
   }

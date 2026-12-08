@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, TextInput, ScrollView,
-  ActivityIndicator, Image, useWindowDimensions, Modal,
+  ActivityIndicator, Image, useWindowDimensions, Modal, Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
-import api from '../services/api';
+import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { showConfirm, appAlert } from '../utils/alert';
+import { showConfirm, appAlert, showAlert } from '../utils/alert';
+import GalleryLinkSheet from '../components/GalleryLinkSheet';
+import { shareByIds, buildShowItems } from '../utils/galleryShare';
+import { titleFromView } from '../utils/galleryLinks';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
@@ -161,10 +164,59 @@ export default function GalleryScreen({ navigation, route }) {
     if (next.size === 0) setSelectMode(false);
   };
 
-  // Stubs: Task 12 wires these.
-  const onShare = () => {};
-  const onMakeLink = () => {};
-  const onShowCustomer = () => {};
+  const [linkSheet, setLinkSheet] = useState(false);
+  const [working, setWorking] = useState('');
+
+  const onShare = async () => {
+    if (busyRef.current || selected.size === 0) return;
+    busyRef.current = true;
+    setWorking('Getting ready to share...');
+    try {
+      const r = await shareByIds(api, [...selected], { Platform, origin: getApiOrigin() }, (i, n) => setWorking(`Share ${i} of ${n}`));
+      if (r.empty) showAlert('Nothing to share', 'These designs have no photo yet.');
+      else if (r.downloaded > 0) showAlert('Photos saved', `${r.downloaded} ${r.downloaded === 1 ? 'photo was' : 'photos were'} saved to this device. Attach ${r.downloaded === 1 ? 'it' : 'them'} in WhatsApp.`);
+      if (!r.empty) exitSelect();
+    } catch (e) {
+      showAlert("Couldn't share", (e && e.message) || 'Check the connection and try again.');
+    } finally {
+      busyRef.current = false;
+      setWorking('');
+    }
+  };
+
+  const onMakeLink = () => setLinkSheet(true);
+
+  const onShowCustomer = async () => {
+    if (busyRef.current || selected.size === 0) return;
+    busyRef.current = true;
+    setWorking('Opening...');
+    try {
+      const rows = items.filter((d) => selected.has(d.id));
+      const shown = await buildShowItems(api, rows);
+      if (shown.length === 0) { showAlert('Nothing to show', 'These designs have no photo yet.'); return; }
+      navigation.navigate('GalleryShow', { items: shown });
+    } catch (e) {
+      showAlert("Couldn't open", (e && e.message) || 'Check the connection and try again.');
+    } finally {
+      busyRef.current = false;
+      setWorking('');
+    }
+  };
+
+  const typeName = (types.find((t) => t.id === typeId) || {}).name;
+  const tagNames = tags.filter((t) => tagIds.has(t.id)).map((t) => t.name);
+  const linkView = {
+    filter: {
+      type_id: typeId || undefined,
+      tag_ids: tagIds.size ? [...tagIds].join(',') : undefined,
+      best: best ? 1 : undefined,
+      to_tag: toTag ? 1 : undefined,
+      q: q || undefined,
+    },
+    sort,
+    total,
+    title: filtered ? titleFromView(typeName, tagNames, total) : `${total} designs`,
+  };
   const selectedIds = () => [...selected];
 
   const afterAction = () => {
@@ -316,6 +368,18 @@ export default function GalleryScreen({ navigation, route }) {
           <Text style={styles.uploadText}>Upload photos</Text>
         </TouchableOpacity>
       ) : null}
+      {canSell ? (
+        <View style={styles.linkRow}>
+          <TouchableOpacity onPress={() => navigation.navigate('GalleryLinks')} accessibilityRole="button" style={styles.linkBtn}>
+            <Ionicons name="link-outline" size={20} color={Colors.primary} />
+            <Text style={styles.linkBtnText}>Links</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => { if (total > 0) { setSelected(new Set()); setSelectMode(false); setLinkSheet(true); } }} disabled={total === 0} accessibilityRole="button" style={[styles.linkBtn, total === 0 && styles.disabled]}>
+            <Ionicons name="add-circle-outline" size={20} color={Colors.primary} />
+            <Text style={styles.linkBtnText}>New link for this view</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
       <View style={styles.searchRow}>
         <Ionicons name="search" size={20} color={Colors.textSecondary} />
         <TextInput
@@ -419,6 +483,11 @@ export default function GalleryScreen({ navigation, route }) {
         ) : null}
       </View>
 
+      <GalleryLinkSheet visible={linkSheet} onClose={() => setLinkSheet(false)} selectedIds={[...selected]} view={linkView} />
+      {working ? (
+        <View style={styles.working} pointerEvents="none"><ActivityIndicator color={Colors.white} /><Text style={styles.workingText}>{working}</Text></View>
+      ) : null}
+
       <Modal visible={tagSheet} transparent animationType="slide" onRequestClose={closeTagSheet}>
         <View style={styles.sheetBack}>
           <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={closeTagSheet} accessibilityLabel="Close" />
@@ -471,6 +540,11 @@ export default function GalleryScreen({ navigation, route }) {
 const styles = StyleSheet.create({
   uploadBtn: { flexDirection: 'row', gap: Spacing.sm, minHeight: 52, margin: Spacing.sm, marginBottom: 0, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   uploadText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '700' },
+  linkRow: { flexDirection: 'row', gap: Spacing.sm, paddingHorizontal: Spacing.sm, marginBottom: Spacing.sm, flexWrap: 'wrap' },
+  linkBtn: { flex: 1, minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.xs, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, paddingHorizontal: Spacing.sm },
+  linkBtnText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  working: { position: 'absolute', bottom: Spacing.xl, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: 'rgba(0,0,0,0.8)', paddingHorizontal: Spacing.lg, paddingVertical: Spacing.md, borderRadius: BorderRadius.full },
+  workingText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '600' },
   sheetBack: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', alignItems: 'center' },
   sheet: { width: '100%', maxWidth: MAX_WIDTH, backgroundColor: Colors.surface, borderTopLeftRadius: BorderRadius.lg, borderTopRightRadius: BorderRadius.lg, padding: Spacing.md },
   sheetTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },

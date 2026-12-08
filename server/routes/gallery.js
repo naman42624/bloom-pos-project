@@ -771,6 +771,18 @@ const LINK_MAX = 200;
 const LINK_DAYS = [7, 30, 90, 0];
 const LINK_TOO_MANY = "That's more than 200 designs. Pick fewer, or filter more.";
 
+// GET /api/gallery/link-defaults: the shop's usual link length (counter staff cannot read settings)
+router.get('/link-defaults', authorize(...GALLERY_SELL), async (_req, res, next) => {
+  try {
+    const db = await getDb();
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_link_default_days'").get();
+    const n = row && /^\d{1,3}$/.test(String(row.value || '').trim()) ? Number(String(row.value).trim()) : NaN;
+    return res.json({ success: true, data: { default_days: LINK_DAYS.includes(n) ? n : 30 } });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // POST /api/gallery/links { title, expires_days, design_ids[] | filter }
 router.post('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
   try {

@@ -101,6 +101,92 @@ test('shouldBlockLeave blocks only while running and not already leaving', () =>
   assert.strictEqual(q.shouldBlockLeave({ running: false, leaving: false }), false);
 });
 
+const sh = loadModule(path.join(__dirname, '../src/utils/galleryShare.js'));
+const shareItems = [
+  { code: 'TR-1', kind: 'photo', url: 'http://x/a.jpg', filename: 'TR-1.jpg', mime: 'image/jpeg' },
+  { code: 'BL-2', kind: 'photo', url: 'http://x/b.jpg', filename: 'BL-2.jpg', mime: 'image/jpeg' },
+  { code: 'CR-3', kind: 'video', url: 'http://x/c.mp4', filename: 'CR-3.mp4', mime: 'video/mp4' },
+];
+const fakeFetch = async (it) => ({ name: it.filename, from: it.url });
+atest('web: canShare true makes one share call holding every file', async () => {
+  const calls = []; const dl = [];
+  const nav = { canShare: () => true, share: async (a) => { calls.push(a); } };
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: (f) => dl.push(f) });
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].files.length, 3);
+  assert.strictEqual(dl.length, 0);
+  assert.deepStrictEqual([r.shared, r.downloaded], [3, 0]);
+});
+atest('web: canShare false downloads each file and never shares', async () => {
+  const dl = []; let shared = 0;
+  const nav = { canShare: () => false, share: async () => { shared++; } };
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: (f) => dl.push(f) });
+  assert.strictEqual(shared, 0);
+  assert.strictEqual(dl.length, 3);
+  assert.deepStrictEqual([r.shared, r.downloaded], [0, 3]);
+});
+atest('web: no navigator.share at all downloads', async () => {
+  const dl = [];
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav: {}, fetchFile: fakeFetch, download: (f) => dl.push(f) });
+  assert.strictEqual(dl.length, 3);
+  assert.strictEqual(r.downloaded, 3);
+});
+atest('web: cancelling the share sheet (AbortError) is quiet', async () => {
+  const nav = { canShare: () => true, share: async () => { const e = new Error('x'); e.name = 'AbortError'; throw e; } };
+  const r = await sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: () => {} });
+  assert.deepStrictEqual([r.shared, r.downloaded, r.cancelled], [0, 0, true]);
+});
+atest('web: a real share error is thrown', async () => {
+  const nav = { canShare: () => true, share: async () => { throw new Error('boom'); } };
+  await assert.rejects(() => sh.shareDesigns(shareItems, { platform: 'web', nav, fetchFile: fakeFetch, download: () => {} }), /boom/);
+});
+atest('native: one share call per item, with progress', async () => {
+  const calls = []; const prog = [];
+  const r = await sh.shareDesigns(shareItems, { platform: 'ios', share: async (it) => { calls.push(it.code); }, onProgress: (i, n) => prog.push([i, n]) });
+  assert.deepStrictEqual(calls, ['TR-1', 'BL-2', 'CR-3']);
+  assert.deepStrictEqual(prog, [[1, 3], [2, 3], [3, 3]]);
+  assert.strictEqual(r.shared, 3);
+});
+atest('native: cancelling stops the rest quietly', async () => {
+  const calls = [];
+  const r = await sh.shareDesigns(shareItems, { platform: 'android', share: async (it) => { calls.push(it.code); if (calls.length === 2) { const e = new Error('c'); e.name = 'AbortError'; throw e; } } });
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(r.cancelled, true);
+  assert.strictEqual(r.shared, 1);
+});
+
+const gl = loadModule(path.join(__dirname, '../src/utils/galleryLinks.js'));
+test('endsLabel covers never, date, ended and switched off', () => {
+  const now = new Date('2026-12-08T10:00:00Z');
+  assert.strictEqual(gl.endsLabel({ expires_at: null, disabled_at: null }, now), 'Never ends');
+  assert.strictEqual(gl.endsLabel({ expires_at: '2026-12-01T00:00:00Z' }, now), 'Ended');
+  assert.strictEqual(gl.endsLabel({ expires_at: '2026-12-08T10:00:00Z' }, now), 'Ended');
+  assert.strictEqual(gl.endsLabel({ expires_at: '2027-01-12T12:00:00Z' }, now), 'Ends 12 Jan');
+  assert.strictEqual(gl.endsLabel({ expires_at: null, disabled_at: '2026-12-02T00:00:00Z' }, now), 'Switched off');
+  assert.strictEqual(gl.linkIsActive({ expires_at: null }, now), true);
+  assert.strictEqual(gl.linkIsActive({ expires_at: '2026-12-01T00:00:00Z' }, now), false);
+  assert.strictEqual(gl.linkIsActive({ disabled_at: 'x' }, now), false);
+});
+test('titleFromView and whatsappLinkUrl', () => {
+  assert.strictEqual(gl.titleFromView('Tray', ['Red', 'Wedding'], 9), 'Tray Red Wedding');
+  assert.strictEqual(gl.titleFromView(undefined, [], 9), '9 designs');
+  assert.strictEqual(gl.whatsappLinkUrl('https://a.b/g/x'), 'https://wa.me/?text=https%3A%2F%2Fa.b%2Fg%2Fx');
+});
+atest('buildShowItems returns only code, kind, url, poster (no price leaks)', async () => {
+  const rows = [
+    { id: 1, code: 'TR-1', price_min: 500, cover: { kind: 'photo', thumb_url: '/t.jpg', display_url: '/d.jpg' } },
+    { id: 2, code: 'CR-2', cover: { kind: 'video', display_url: '/p.jpg' } },
+    { id: 3, code: 'OT-3', cover: null },
+  ];
+  const api = { galleryDesign: async () => ({ data: { price: { min: 1 }, media: [{ kind: 'video', video_url: '/v.mp4', poster_url: '/p2.jpg' }] } }) };
+  const r = await sh.buildShowItems(api, rows);
+  assert.deepStrictEqual(r, [
+    { code: 'TR-1', kind: 'photo', url: '/d.jpg', poster: null },
+    { code: 'CR-2', kind: 'video', url: '/v.mp4', poster: '/p2.jpg' },
+  ]);
+  assert.ok(!JSON.stringify(r).includes('price'));
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {
