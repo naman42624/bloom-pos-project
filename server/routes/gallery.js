@@ -794,7 +794,7 @@ router.post('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
 
     let wanted;
     if (b.filter && typeof b.filter === 'object' && !Array.isArray(b.filter)) {
-      wanted = await filterDesignIds(db, b.filter, LINK_MAX + 1);
+      wanted = await filterDesignIds(db, { sort: b.sort, ...b.filter }, LINK_MAX + 1);
       if (wanted.length > LINK_MAX) return fail(res, 400, LINK_TOO_MANY);
     } else {
       const ids = idList(b.design_ids, 1000);
