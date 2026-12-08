@@ -1134,6 +1134,20 @@ check('backup: when rclone fails, .backup-ok is not written or updated', async (
   assert(r2.status !== 0 && !fs.existsSync(f), 'stamp created on failure');
 });
 
+check('backup: an empty uploads folder is refused, rclone is never called, no stamp', async () => {
+  bkSetup();
+  const empty = path.join(BK.tmp, 'empty');
+  fs.mkdirSync(empty, { recursive: true });
+  const marker = path.join(BK.tmp, 'called');
+  fs.mkdirSync(path.join(BK.tmp, 'bin-mark'), { recursive: true });
+  fs.writeFileSync(path.join(BK.tmp, 'bin-mark', 'rclone'), `#!/bin/bash\ntouch "${marker}"\nmkdir -p "$3" && cp -R "$2/." "$3"\n`, { mode: 0o755 });
+  const env = { ...process.env, UPLOADS_DIR: empty, RCLONE_REMOTE: path.join(BK.tmp, 'dest3'), PATH: `${path.join(BK.tmp, 'bin-mark')}:${process.env.PATH}` };
+  const r = require('child_process').spawnSync('bash', [bkScript], { env, encoding: 'utf8' });
+  assert(r.status === 1, `exit ${r.status}`);
+  assert(!fs.existsSync(marker), 'rclone was called');
+  assert(!fs.existsSync(path.join(empty, '.backup-ok')), 'stamp written');
+});
+
 check('backup: status returns the stamp to the owner, 403 for manager, and /uploads/.backup-ok is not served', async () => {
   const real = path.join(__dirname, '..', 'uploads', '.backup-ok');
   BK.realOk = fs.existsSync(real) ? fs.readFileSync(real) : null;

@@ -575,7 +575,7 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
    Small files work without this block. Time one big import on the VPS before the owner's first real file, or split files to about 3,000 rows. Deploy the server before the app.
 
 2e. **Photo gallery (added 2026-12-08).** Staff open `<PUBLIC_APP_URL>/g/<token>` links, so the gallery needs the following on the VPS.
-   - **`/g/` SPA fallback**, the same shape as `/track/` (the catch-all `location /` above already covers it; add this only if you list prefixes explicitly). Do not proxy `/g/` to port 3001. Express only has `/api/gallery-public/*`:
+   - **`/g/` SPA fallback.** `/g/` needs the same SPA fallback as `/track/` and `/slip/`. Put this block in the step 2 server block (the one serving the web build). Do not leave `/g/` to a catch-all that proxies to Express: that 404s it, exactly as it does `/track/`. Express only has `/api/gallery-public/*`:
      ```nginx
      location /g/ { try_files $uri /index.html; }   # customer gallery link page
      ```

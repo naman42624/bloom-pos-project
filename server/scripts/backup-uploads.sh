@@ -20,8 +20,17 @@ if [ ! -d "$UPLOADS_DIR" ]; then
   exit 1
 fi
 
+# Sync makes the remote an exact mirror, so an empty or wrong source (new server
+# before restore, failed mount, typo in UPLOADS_DIR) would delete the whole backup.
+if [ -z "$(find "$UPLOADS_DIR" -type f ! -name .backup-ok -print -quit)" ]; then
+  log "Backup not started: '$UPLOADS_DIR' has no files in it. Refusing, so the copy already off the server is not wiped." >&2
+  exit 1
+fi
+
 log "Backing up '$UPLOADS_DIR' to '$RCLONE_REMOTE'..."
-rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok"
+# --max-delete is a second guard: if a sync would remove more than 1000 remote
+# files, rclone stops with an error, so no stamp is written.
+rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --max-delete 1000
 
 date -u +%Y-%m-%dT%H:%M:%SZ > "$UPLOADS_DIR/.backup-ok"
 log "Backup finished. Stamp written."
