@@ -279,7 +279,8 @@ function parsePrice(v) {
 }
 
 // The async adapter JSON-encodes arrays, so ids go in as a Postgres array literal (ids are validated integers).
-const pgArr = (a) => `{${a.join(',')}}`;
+const url = (rel) => (rel ? `/uploads/${rel}` : null);
+const pgArr =(a) => `{${a.join(',')}}`;
 const mediaFiles = (row) => MEDIA_PATHS.map((k) => row[k]).filter(Boolean);
 
 // POST /api/gallery/designs/bulk
@@ -711,6 +712,54 @@ router.delete('/tags/:id', authorize('owner'), async (req, res, next) => {
     });
     if (!found) return fail(res, 404, "We couldn't find that tag.");
     return res.json({ success: true, data: { deleted: true } });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/gallery/share  { design_ids: [1..30] }
+router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
+  try {
+    const raw = req.body && req.body.design_ids;
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 30 || !raw.every(isId)) {
+      return fail(res, 400, 'Pick 1 to 30 designs to share.');
+    }
+    const db = await getDb();
+    const out = [];
+    const seen = new Set();
+    for (const id of raw) {
+      const hit = await resolveDesign(db, String(id));
+      if (!hit || seen.has(hit.design.id)) continue;
+      const d = hit.design;
+      const cover = (d.cover_media_id
+        ? await db.prepare('SELECT * FROM gallery_media WHERE id = ? AND design_id = ?').get(d.cover_media_id, d.id)
+        : null)
+        || await db.prepare('SELECT * FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(d.id);
+      if (!cover) continue;
+      seen.add(d.id);
+      if (cover.kind === 'video') {
+        out.push({ design_id: d.id, code: d.code, kind: 'video', url: url(cover.video_path), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
+        continue;
+      }
+      let rel = cover.share_path;
+      if (!rel) {
+        const fresh = await gm.makeShareCopy(cover.display_path, d.code);
+        const won = await db.prepare('UPDATE gallery_media SET share_path = ? WHERE id = ? AND share_path IS NULL RETURNING share_path').get(fresh, cover.id);
+        if (won) {
+          rel = won.share_path;
+        } else {
+          gm.removeFiles([fresh]);
+          const cur = await db.prepare('SELECT share_path FROM gallery_media WHERE id = ?').get(cover.id);
+          if (!cur || !cur.share_path) { seen.delete(d.id); continue; }
+          rel = cur.share_path;
+        }
+      }
+      out.push({ design_id: d.id, code: d.code, kind: 'photo', url: url(rel), filename: `${d.code}.jpg`, mime: 'image/jpeg', text: d.code });
+    }
+    if (out.length) {
+      await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
+    }
+    return res.json({ success: true, data: out });
   } catch (err) {
     return next(err);
   }

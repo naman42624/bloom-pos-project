@@ -702,6 +702,71 @@ check('settings: bad WhatsApp number refused, good one stored normalized; link d
   }
 });
 
+// ---- Task 6: sharing ----
+check('share: photo gets a stamped copy, cached on second call (same url); share_count +1 per call; no EXIF', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const before = Number((await db.prepare('SELECT share_count FROM gallery_designs WHERE id = ?').get(E.a.id)).share_count);
+  const r1 = await send(U.staff, 'POST', '/share', { design_ids: [E.a.id, E.b.id] });
+  assert(r1.status === 200 && r1.body.success === true, `share ${r1.status} ${JSON.stringify(r1.body)}`);
+  assert(r1.data.length === 2 && r1.data[0].design_id === E.a.id && r1.data[1].design_id === E.b.id, 'order kept');
+  const x = r1.data[0];
+  assert(x.code === E.a.code && x.text === E.a.code && x.kind === 'photo' && x.filename === `${E.a.code}.jpg` && x.mime === 'image/jpeg', `entry ${JSON.stringify(x)}`);
+  assert(/^\/uploads\//.test(x.url), 'url form');
+  const file = path.join(UPLOADS, x.url.replace(/^\/uploads\//, ''));
+  assert(fs.existsSync(file), 'share file on disk');
+  const meta = await sharp(file).metadata();
+  assert(!meta.exif, 'stamped copy has EXIF');
+  const r2 = await send(U.staff, 'POST', '/share', { design_ids: [E.a.id] });
+  assert(r2.data[0].url === x.url, 'second call reuses the copy');
+  const stored = await db.prepare('SELECT m.share_path FROM gallery_media m JOIN gallery_designs d ON d.cover_media_id = m.id WHERE d.id = ?').get(E.a.id);
+  assert(`/uploads/${stored.share_path}` === x.url, 'cached in share_path');
+  const after = Number((await db.prepare('SELECT share_count FROM gallery_designs WHERE id = ?').get(E.a.id)).share_count);
+  assert(after === before + 2, `share_count ${before} -> ${after}`);
+});
+
+check('share: concurrent calls leave one copy; merged ids resolve once; archived skipped; bad lists 400', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const dir = path.join(UPLOADS, 'gallery');
+  const nBefore = listDir(dir).length;
+  const rs = await Promise.all([1, 2, 3].map(() => send(U.staff, 'POST', '/share', { design_ids: [E.c.id] })));
+  const urls = new Set(rs.map((r) => r.data[0].url));
+  assert(urls.size === 1, `urls ${[...urls]}`);
+  assert(listDir(dir).length === nBefore + 1, 'exactly one new file');
+  const empty = await send(U.staff, 'POST', '/share', { design_ids: [] });
+  assert(empty.status === 400 && empty.body.message === 'Pick 1 to 30 designs to share.', `empty ${JSON.stringify(empty.body)}`);
+  const many = await send(U.staff, 'POST', '/share', { design_ids: Array.from({ length: 31 }, (_, i) => i + 1) });
+  assert(many.status === 400, `31 ${many.status}`);
+  const unk = await send(U.staff, 'POST', '/share', { design_ids: [2147483000, E.c.id] });
+  assert(unk.status === 200 && unk.data.length === 1, 'unknown skipped');
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(E.c.id);
+  const arch = await send(U.staff, 'POST', '/share', { design_ids: [E.c.id] });
+  await db.prepare('UPDATE gallery_designs SET archived_at = NULL WHERE id = ?').run(E.c.id);
+  assert(arch.status === 200 && arch.data.length === 0, 'archived skipped');
+});
+
+check('share: florist and rider get 403', async () => {
+  const f = await makeUser('florist_staff', `98995${String(runTag).padStart(5, '0')}`);
+  const r = await send(f, 'POST', '/share', { design_ids: [1] });
+  assert(r.status === 403, `florist ${r.status}`);
+});
+
+check('share: deleting the cover media removes its share file', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const up = track(await upload(U.staff, await jpeg(800, 600, runTag + 391, 'diag'), 's301.jpg', 'image/jpeg', { type_id: String(E.type) }));
+  assert(up.status === 201, `up ${up.status} ${JSON.stringify(up.body)}`);
+  const d = up.data.design;
+  const r = await send(U.staff, 'POST', '/share', { design_ids: [d.id] });
+  const rel = r.data[0].url.replace(/^\/uploads\//, '');
+  assert(fs.existsSync(path.join(UPLOADS, rel)), 'share file exists');
+  const m = await db.prepare('SELECT id FROM gallery_media WHERE design_id = ?').get(d.id);
+  const del = await send(E.manager, 'DELETE', `/media/${m.id}`);
+  assert(del.status === 200, `del ${del.status}`);
+  assert(!fs.existsSync(path.join(UPLOADS, rel)), 'share file left behind');
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
