@@ -382,10 +382,13 @@ router.post('/designs/merge', authorize(...GALLERY_EDIT), async (req, res, next)
       const shares = rows.reduce((n, r) => n + Number(r.share_count || 0), 0);
       const best = rows.some((r) => Number(r.is_best) === 1) ? 1 : 0;
       const cover = kept.cover_media_id || (await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(kept.id) || {}).id || null;
+      // The price pair moves as one unit so min can never end up above max.
+      const hasPrice = (r) => r.price_min !== null && r.price_min !== undefined || r.price_max !== null && r.price_max !== undefined;
+      const priceSrc = hasPrice(kept) ? kept : (others.find(hasPrice) || kept);
       await tx.prepare(
         `UPDATE gallery_designs SET share_count = ?, is_best = ?, price_min = ?, price_max = ?, price_note = ?, title = ?,
                 cover_media_id = ?, updated_at = NOW() WHERE id = ?`
-      ).run(shares, best, pick('price_min'), pick('price_max'), pick('price_note'), pick('title'), cover, kept.id);
+      ).run(shares, best, priceSrc.price_min, priceSrc.price_max, pick('price_note'), pick('title'), cover, kept.id);
       // One hop: anything already merged into a merged-away design now points at kept.
       await tx.prepare('UPDATE gallery_designs SET merged_into_id = ? WHERE merged_into_id = ANY(?::int[])').run(kept.id, pgArr(otherIds));
       await tx.prepare(
@@ -485,11 +488,20 @@ router.delete('/media/:id', authorize(...GALLERY_EDIT), async (req, res, next) =
     const id = Number(req.params.id);
     if (!isId(id)) return fail(res, 404, "We couldn't find that photo.");
     const out = await withTransaction(async (tx) => {
-      const m = await tx.prepare('SELECT * FROM gallery_media WHERE id = ?').get(id);
+      // Lock the design first, then re-check the media still belongs to it
+      // (a merge may have moved it). Retry once with the new design.
+      let m = null;
+      let d = null;
+      for (let attempt = 0; attempt < 2 && !m; attempt += 1) {
+        const peek = await tx.prepare('SELECT design_id FROM gallery_media WHERE id = ?').get(id);
+        if (!peek) return null;
+        d = await tx.prepare('SELECT * FROM gallery_designs WHERE id = ? FOR UPDATE').get(peek.design_id);
+        m = await tx.prepare('SELECT * FROM gallery_media WHERE id = ? AND design_id = ?').get(id, peek.design_id) || null;
+      }
       if (!m) return null;
-      const d = await tx.prepare('SELECT * FROM gallery_designs WHERE id = ? FOR UPDATE').get(m.design_id);
       await tx.prepare('UPDATE gallery_media SET near_duplicate_of = NULL WHERE near_duplicate_of = ?').run(id);
-      await tx.prepare('DELETE FROM gallery_media WHERE id = ?').run(id);
+      const gone = await tx.prepare('DELETE FROM gallery_media WHERE id = ? RETURNING id').get(id);
+      if (!gone) return null;
       const next = await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(m.design_id);
       let archived = false;
       if (!next) {

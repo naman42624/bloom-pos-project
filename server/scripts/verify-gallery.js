@@ -618,6 +618,25 @@ check('merge: merging the kept design later re-points the earlier merged design 
   }
   const det = await get(U.staff, `/designs/${x.code}`);
   assert(det.status === 200 && det.data.resolved_from === x.code, `merged code resolves ${det.status}`);
+  const newKept = low ? low.id : E.a.id;
+  assert(det.data.id === newKept, `resolves to new kept ${det.data.id} vs ${newKept}`);
+});
+
+check('merge: the price pair moves as one unit (500 max + 700 min never ends min above max)', async () => {
+  await editFixtures();
+  const db = await getDb();
+  const mk = async (seed) => {
+    const r = track(await upload(U.staff, await jpeg(800, 600, runTag + seed, 'asc'), `p${seed}.jpg`, 'image/jpeg', { type_id: String(E.type) }));
+    assert(r.status === 201, `fixture ${r.status}`);
+    return r.data.design;
+  };
+  const k = await mk(601); const o = await mk(602);
+  await db.prepare('UPDATE gallery_designs SET price_max = 500 WHERE id = ?').run(k.id);
+  await db.prepare('UPDATE gallery_designs SET price_min = 700 WHERE id = ?').run(o.id);
+  const r = await send(E.manager, 'POST', '/designs/merge', { design_ids: [k.id, o.id] });
+  assert(r.status === 200 && r.data.kept.id === k.id, `merge ${JSON.stringify(r.body)}`);
+  const row = await designRow(k.id);
+  assert(row.price_min === null && Number(row.price_max) === 500, `pair ${row.price_min}/${row.price_max}`);
 });
 
 check('cover and media: change cover, refuse another design, keep, delete cover, delete last archives and removes files', async () => {
