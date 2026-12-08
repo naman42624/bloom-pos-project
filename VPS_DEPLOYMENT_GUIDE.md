@@ -603,6 +603,26 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
      ```bash
      cd server && node -e "require('sharp'); console.log('sharp ok')"
      ```
+   - **Node 20.9.0 or newer.** `sharp` 0.35 needs it; on an older Node, `require('sharp')` fails and every upload breaks. Check:
+     ```bash
+     node -v    # must print v20.9.0 or higher
+     ```
+   - **`ffmpeg` binary (videos and voice notes).** `ffmpeg-static` fetches it in an install script (see the note in §6.2). Without it, video uploads fail. Check the file is really there:
+     ```bash
+     cd server && node -e "const p=require('ffmpeg-static');require('fs').accessSync(p);console.log(p)"
+     ```
+     It must print a path. An error means the binary is missing: run `npm install-scripts approve ffmpeg-static` (npm 11+) and install again.
+   - **`/uploads/` must reach Express.** Every gallery photo, thumbnail, video and stamped share copy is served by Express at `/uploads/...` on the API's origin. If the app and the API share one domain, the web-build server block's SPA catch-all would answer `/uploads/...` with `index.html` and every photo would show blank. Add, next to the `/api/` block:
+     ```nginx
+     location /uploads/ {
+         client_max_body_size 1m;
+         proxy_pass http://127.0.0.1:3001;
+         proxy_set_header Host $host;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+         proxy_set_header X-Forwarded-Proto $scheme;
+     }
+     ```
+     Check: open any photo URL from the gallery (`https://<domain>/uploads/gallery/<file>.jpg`) and it must show the picture, not the app.
    - **`PUBLIC_APP_URL` must be set** to the public web origin. Without it the app refuses to make gallery links ("Links can't be made until the shop's web address is set").
    - **Deploy order: server first, then the app.** A newer app against an older server has no `/api/gallery` routes.
    - **Back up the uploads** (§12.2, "Uploads backup"). The gallery's photos exist nowhere else.
