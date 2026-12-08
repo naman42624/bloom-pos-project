@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, TextInput, ScrollView,
-  ActivityIndicator, Image, useWindowDimensions, Modal, Platform,
+  ActivityIndicator, Image, useWindowDimensions, Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
@@ -9,13 +9,16 @@ import api, { getApiOrigin } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { showConfirm, appAlert, showAlert } from '../utils/alert';
 import GalleryLinkSheet from '../components/GalleryLinkSheet';
+import GalleryTagSheet from '../components/GalleryTagSheet';
+import GalleryChoiceSheet from '../components/GalleryChoiceSheet';
 import ShareReadySheet from '../components/ShareReadySheet';
 import { prepareWebByIds, shareNativeByIds, buildShowItems } from '../utils/galleryShare';
 import { titleFromView } from '../utils/galleryLinks';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
-  GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, EMPTY_COPY, NO_MATCH_COPY,
+  GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, NO_MATCH_COPY,
+  emptyCopy, viewLinkHint, archiveConfirm,
 } from '../utils/gallery';
 
 const PAGE = 40;
@@ -51,6 +54,7 @@ export default function GalleryScreen({ navigation, route }) {
   const [tagIds, setTagIds] = useState(new Set());
   const [best, setBest] = useState(false);
   const [toTag, setToTag] = useState(false);
+  const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState('');
   const [q, setQ] = useState('');
   const [sort, setSort] = useState('best');
@@ -67,12 +71,8 @@ export default function GalleryScreen({ navigation, route }) {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState(new Set());
 
-  const [tagSheet, setTagSheet] = useState(false);
-  const [pickedTags, setPickedTags] = useState(new Set());
-  const [newTagGroup, setNewTagGroup] = useState(null);
-  const [newTagName, setNewTagName] = useState('');
-  const [sheetError, setSheetError] = useState('');
-  const [applying, setApplying] = useState(false);
+  const [tagMode, setTagMode] = useState(null); // 'add' | 'remove' | null
+  const [choice, setChoice] = useState(null); // 'best' | 'type' | null
   const busyRef = useRef(false);
 
   const pageRef = useRef(1);
@@ -94,10 +94,11 @@ export default function GalleryScreen({ navigation, route }) {
     tag_ids: tagIds.size ? [...tagIds].join(',') : undefined,
     best: best ? 1 : undefined,
     to_tag: toTag ? 1 : undefined,
+    archived: archived ? 1 : undefined,
     q: q || undefined,
     sort,
     limit: PAGE,
-  }), [typeId, tagIds, best, toTag, q, sort]);
+  }), [typeId, tagIds, best, toTag, archived, q, sort]);
 
   const load = useCallback(async (page) => {
     const mine = ++reqRef.current;
@@ -143,7 +144,7 @@ export default function GalleryScreen({ navigation, route }) {
     .map((g) => ({ group: g, list: tags.filter((t) => t.tag_group === g) }))
     .filter((g) => g.list.length), [tags]);
 
-  const filtered = !!(typeId || tagIds.size || best || toTag || q);
+  const filtered = !!(typeId || tagIds.size || best || toTag || archived || q);
 
   const onEndReached = () => {
     if (loading || loadingMore || error || moreError || items.length >= total) return;
@@ -226,6 +227,8 @@ export default function GalleryScreen({ navigation, route }) {
     title: filtered ? titleFromView(typeName, tagNames, total) : `${total} designs`,
   };
   const selectedIds = () => [...selected];
+  const linkHint = viewLinkHint(total);
+  const viewLinkOff = total === 0 || !!linkHint;
 
   const afterAction = () => {
     markGalleryDirty();
@@ -233,56 +236,32 @@ export default function GalleryScreen({ navigation, route }) {
     load(1);
   };
 
-  const openTagSheet = () => {
-    if (selected.size === 0) return;
-    setPickedTags(new Set());
-    setNewTagGroup(null);
-    setNewTagName('');
-    setSheetError('');
-    setTagSheet(true);
+  const onTag = () => { if (selected.size) setTagMode('add'); };
+  const onRemoveTag = () => { if (selected.size) setTagMode('remove'); };
+
+  const applyTags = async (ids) => {
+    const body = tagMode === 'remove'
+      ? { design_ids: selectedIds(), add_tag_ids: [], remove_tag_ids: ids }
+      : { design_ids: selectedIds(), add_tag_ids: ids, remove_tag_ids: [] };
+    await api.galleryBulk(body);
+    setTagMode(null);
+    afterAction();
   };
 
-  const closeTagSheet = () => { if (!applying) setTagSheet(false); };
-
-  const addNewTag = async () => {
-    const name = newTagName.trim();
-    if (!name || !newTagGroup || busyRef.current) return;
-    busyRef.current = true;
-    setSheetError('');
-    try {
-      const res = await api.galleryCreateTag({ tag_group: newTagGroup, name });
-      const tag = res.data;
-      if (tag) {
-        setTags((prev) => (prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]));
-        setPickedTags((prev) => new Set(prev).add(tag.id));
-      }
-      setNewTagGroup(null);
-      setNewTagName('');
-    } catch (e) {
-      setSheetError((e && e.message) || "Couldn't add that tag. Please try again.");
-    } finally {
-      busyRef.current = false;
-    }
+  // ★ Best on/off and Change type: one tap on a row, saved for every selected design.
+  const applyChoice = async (key) => {
+    const body = choice === 'best'
+      ? { design_ids: selectedIds(), is_best: key === 'on' }
+      : { design_ids: selectedIds(), type_id: Number(key) };
+    await api.galleryBulk(body);
+    setChoice(null);
+    afterAction();
   };
+  const choiceOptions = choice === 'best'
+    ? [{ key: 'on', label: 'Mark as ★ Best', icon: 'star' }, { key: 'off', label: 'Take off ★ Best', icon: 'star-outline' }]
+    : types.map((t) => ({ key: String(t.id), label: t.name }));
 
-  const applyTags = async () => {
-    if (pickedTags.size === 0 || busyRef.current) return;
-    busyRef.current = true;
-    setApplying(true);
-    setSheetError('');
-    try {
-      await api.galleryBulk({ design_ids: selectedIds(), add_tag_ids: [...pickedTags], remove_tag_ids: [] });
-      setTagSheet(false);
-      afterAction();
-    } catch (e) {
-      setSheetError((e && e.message) || "Couldn't add the tags. Check the connection and tap Apply again.");
-    } finally {
-      busyRef.current = false;
-      setApplying(false);
-    }
-  };
-
-  const onTag = () => openTagSheet();
+  const toggleArchived = () => { exitSelect(); setArchived(!archived); };
 
   const onSameDesign = () => {
     if (selected.size < 2) return;
@@ -311,9 +290,10 @@ export default function GalleryScreen({ navigation, route }) {
   const onArchive = () => {
     const ids = selectedIds();
     if (ids.length === 0) return;
+    const copy = archiveConfirm(ids.length);
     showConfirm(
-      `Archive ${ids.length} ${ids.length === 1 ? 'design' : 'designs'}?`,
-      'They stop showing in the gallery and in links.',
+      copy.title,
+      copy.message,
       async () => {
         if (busyRef.current) return;
         busyRef.current = true;
@@ -330,11 +310,15 @@ export default function GalleryScreen({ navigation, route }) {
     );
   };
 
-  const actions = [
+  // Archived designs are opened one at a time to bring them back; no bulk actions there.
+  const actions = archived ? [] : [
     canSell && { key: 'share', label: 'Share', icon: 'share-outline', onPress: onShare },
     canSell && { key: 'link', label: 'Make link', icon: 'link-outline', onPress: onMakeLink },
     canSell && { key: 'show', label: 'Show customer', icon: 'tv-outline', onPress: onShowCustomer },
     canEdit && { key: 'tag', label: 'Tag', icon: 'pricetag-outline', onPress: onTag },
+    canEdit && { key: 'best', label: '★ Best', icon: 'star-outline', onPress: () => selected.size && setChoice('best') },
+    canEdit && { key: 'type', label: 'Change type', icon: 'swap-horizontal-outline', onPress: () => selected.size && setChoice('type') },
+    canEdit && { key: 'untag', label: 'Remove tag', icon: 'close-circle-outline', onPress: onRemoveTag },
     canEdit && selected.size >= 2 && { key: 'same', label: 'Same design', icon: 'copy-outline', onPress: onSameDesign },
     canEdit && { key: 'archive', label: 'Archive', icon: 'archive-outline', onPress: onArchive },
   ].filter(Boolean);
@@ -382,12 +366,15 @@ export default function GalleryScreen({ navigation, route }) {
             <Ionicons name="link-outline" size={20} color={Colors.primary} />
             <Text style={styles.linkBtnText}>Links</Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => { if (total > 0) { setSelected(new Set()); setSelectMode(false); setLinkSheet(true); } }} disabled={total === 0} accessibilityRole="button" style={[styles.linkBtn, total === 0 && styles.disabled]}>
-            <Ionicons name="add-circle-outline" size={20} color={Colors.primary} />
-            <Text style={styles.linkBtnText}>New link for this view</Text>
-          </TouchableOpacity>
+          {archived ? null : (
+            <TouchableOpacity onPress={() => { if (!viewLinkOff) { setSelected(new Set()); setSelectMode(false); setLinkSheet(true); } }} disabled={viewLinkOff} accessibilityRole="button" accessibilityState={{ disabled: viewLinkOff }} style={[styles.linkBtn, viewLinkOff && styles.disabled]}>
+              <Ionicons name="add-circle-outline" size={20} color={Colors.primary} />
+              <Text style={styles.linkBtnText}>New link for this view</Text>
+            </TouchableOpacity>
+          )}
         </View>
       ) : null}
+      {canSell && !archived && linkHint ? <Text style={styles.linkHint}>{linkHint}</Text> : null}
       <View style={styles.searchRow}>
         <Ionicons name="search" size={20} color={Colors.textSecondary} />
         <TextInput
@@ -412,6 +399,7 @@ export default function GalleryScreen({ navigation, route }) {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
         <Chip label="Best" icon="star" active={best} onPress={() => setBest(!best)} />
         {canEdit ? <Chip label={`To tag (${toTagCount})`} active={toTag} onPress={() => setToTag(!toTag)} /> : null}
+        {canEdit ? <Chip label="Archived" icon="archive-outline" active={archived} onPress={toggleArchived} /> : null}
         <Chip label={`Sort: ${(GALLERY_SORTS.find((s) => s.key === sort) || {}).label}`} icon="swap-vertical" active={showSort} onPress={() => setShowSort(!showSort)} />
       </ScrollView>
       {showSort ? (
@@ -427,8 +415,9 @@ export default function GalleryScreen({ navigation, route }) {
           </ScrollView>
         </View>
       ))}
+      {archived ? <Text style={styles.archivedNote}>Archived designs. Open one and tap Bring back to show it again.</Text> : null}
       <View style={styles.countRow}>
-        <Text style={styles.countLabel}>{total} {total === 1 ? 'design' : 'designs'}</Text>
+        <Text style={styles.countLabel}>{`${total} ${archived ? 'archived ' : ''}${total === 1 ? 'design' : 'designs'}`}</Text>
         {actions.length === 0 ? null : selectMode ? (
           <TouchableOpacity onPress={exitSelect} style={styles.selectBtn} accessibilityRole="button"><Text style={styles.selectBtnText}>Cancel</Text></TouchableOpacity>
         ) : (
@@ -446,7 +435,7 @@ export default function GalleryScreen({ navigation, route }) {
       <TouchableOpacity onPress={() => load(1)} style={styles.retryBtn} accessibilityRole="button"><Text style={styles.retryText}>Try again</Text></TouchableOpacity>
     </View>
   ) : (
-    <View style={styles.emptyBox}><Text style={styles.emptyText}>{filtered ? NO_MATCH_COPY : EMPTY_COPY}</Text></View>
+    <View style={styles.emptyBox}><Text style={styles.emptyText}>{archived && !(typeId || tagIds.size || best || toTag || q) ? 'No archived designs.' : filtered ? NO_MATCH_COPY : emptyCopy(canSell)}</Text></View>
   );
 
   return (
@@ -497,51 +486,23 @@ export default function GalleryScreen({ navigation, route }) {
         <View style={styles.working} pointerEvents="none"><ActivityIndicator color={Colors.white} /><Text style={styles.workingText}>{working}</Text></View>
       ) : null}
 
-      <Modal visible={tagSheet} transparent animationType="slide" onRequestClose={closeTagSheet}>
-        <View style={styles.sheetBack}>
-          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={closeTagSheet} accessibilityLabel="Close" />
-          <View style={styles.sheet}>
-            <Text style={styles.sheetTitle}>Add tags to {selected.size} {selected.size === 1 ? 'design' : 'designs'}</Text>
-            <ScrollView style={{ maxHeight: 420 }} keyboardShouldPersistTaps="handled">
-              {TAG_GROUP_ORDER.map((g) => {
-                const list = tags.filter((t) => t.tag_group === g);
-                return (
-                  <View key={g} style={styles.sheetGroup}>
-                    <Text style={styles.groupLabel}>{TAG_GROUP_LABELS[g]}</Text>
-                    <View style={styles.sheetChips}>
-                      {list.map((t) => <Chip key={t.id} label={t.name} active={pickedTags.has(t.id)} onPress={() => setPickedTags(toggleSelection(pickedTags, t.id))} />)}
-                      {newTagGroup === g ? null : <Chip label="+ New tag" onPress={() => { setNewTagGroup(g); setNewTagName(''); setSheetError(''); }} />}
-                    </View>
-                    {newTagGroup === g ? (
-                      <View style={styles.newTagRow}>
-                        <TextInput
-                          value={newTagName}
-                          onChangeText={setNewTagName}
-                          placeholder={`New ${TAG_GROUP_LABELS[g].toLowerCase()} tag`}
-                          placeholderTextColor={Colors.textSecondary}
-                          style={styles.newTagInput}
-                          autoFocus
-                          maxLength={40}
-                          onSubmitEditing={addNewTag}
-                          accessibilityLabel="New tag name"
-                        />
-                        <TouchableOpacity onPress={addNewTag} disabled={!newTagName.trim()} accessibilityRole="button" style={[styles.newTagAdd, !newTagName.trim() && styles.disabled]}>
-                          <Text style={styles.newTagAddText}>Add</Text>
-                        </TouchableOpacity>
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </ScrollView>
-            {sheetError ? <Text style={styles.sheetError}>{sheetError}</Text> : null}
-            <TouchableOpacity onPress={applyTags} disabled={pickedTags.size === 0 || applying} accessibilityRole="button" accessibilityState={{ disabled: pickedTags.size === 0 || applying }} style={[styles.applyBtn, (pickedTags.size === 0 || applying) && styles.disabled]}>
-              {applying ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.applyText}>Apply</Text>}
-            </TouchableOpacity>
-            <TouchableOpacity onPress={closeTagSheet} accessibilityRole="button" style={styles.cancelBtn}><Text style={styles.selectBtnText}>Cancel</Text></TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+      <GalleryTagSheet
+        visible={!!tagMode}
+        onClose={() => setTagMode(null)}
+        title={`${tagMode === 'remove' ? 'Remove tags from' : 'Add tags to'} ${selected.size} ${selected.size === 1 ? 'design' : 'designs'}`}
+        tags={tags}
+        applyLabel={tagMode === 'remove' ? 'Remove' : 'Apply'}
+        allowNew={tagMode !== 'remove'}
+        onApply={applyTags}
+        onTagCreated={(tag) => setTags((prev) => (prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]))}
+      />
+      <GalleryChoiceSheet
+        visible={!!choice}
+        onClose={() => setChoice(null)}
+        title={`${choice === 'best' ? '★ Best for' : 'Change type of'} ${selected.size} ${selected.size === 1 ? 'design' : 'designs'}`}
+        options={choiceOptions}
+        onPick={applyChoice}
+      />
     </View>
   );
 }
@@ -552,21 +513,10 @@ const styles = StyleSheet.create({
   linkRow: { flexDirection: 'row', gap: Spacing.sm, paddingHorizontal: Spacing.sm, marginBottom: Spacing.sm, flexWrap: 'wrap' },
   linkBtn: { flex: 1, minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.xs, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, paddingHorizontal: Spacing.sm },
   linkBtnText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  linkHint: { fontSize: FontSize.md, color: Colors.textSecondary, paddingHorizontal: Spacing.md, marginBottom: Spacing.sm },
+  archivedNote: { fontSize: FontSize.md, color: Colors.text, backgroundColor: Colors.warningLight, padding: Spacing.md, marginHorizontal: Spacing.sm, marginTop: Spacing.xs, borderRadius: BorderRadius.md },
   working: { position: 'absolute', bottom: Spacing.xl, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: 'rgba(0,0,0,0.8)', paddingHorizontal: Spacing.lg, paddingVertical: Spacing.md, borderRadius: BorderRadius.full },
   workingText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '600' },
-  sheetBack: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', alignItems: 'center' },
-  sheet: { width: '100%', maxWidth: MAX_WIDTH, backgroundColor: Colors.surface, borderTopLeftRadius: BorderRadius.lg, borderTopRightRadius: BorderRadius.lg, padding: Spacing.md },
-  sheetTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text, marginBottom: Spacing.sm },
-  sheetGroup: { marginBottom: Spacing.sm },
-  sheetChips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
-  newTagRow: { flexDirection: 'row', gap: Spacing.sm, marginTop: Spacing.sm },
-  newTagInput: { flex: 1, minHeight: 48, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, paddingHorizontal: Spacing.md, fontSize: FontSize.md, color: Colors.text },
-  newTagAdd: { minHeight: 48, minWidth: 72, borderRadius: BorderRadius.md, backgroundColor: Colors.primaryGlow, alignItems: 'center', justifyContent: 'center' },
-  newTagAddText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
-  sheetError: { color: Colors.danger, fontSize: FontSize.sm, marginTop: Spacing.sm },
-  applyBtn: { minHeight: 52, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', marginTop: Spacing.sm },
-  applyText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '700' },
-  cancelBtn: { minHeight: 48, alignItems: 'center', justifyContent: 'center' },
   disabled: { opacity: 0.5 },
   page: { flex: 1, backgroundColor: Colors.background, alignItems: 'center' },
   column: { flex: 1, width: '100%', maxWidth: MAX_WIDTH },

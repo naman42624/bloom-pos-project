@@ -237,6 +237,46 @@ test('galleryLine without a type name is just the code', () => {
   assert.strictEqual(gline.galleryLine(sal.blankLine, { id: 1, code: 'OT-1' }).name, 'OT-1');
 });
 
+// ---- final review fixes ----
+test('emptyCopy: uploaders are told to tap Upload, others are not', () => {
+  assert.strictEqual(g.emptyCopy(true), 'No designs yet. Tap Upload to add photos.');
+  assert.strictEqual(g.emptyCopy(false), 'No designs yet.');
+});
+test('viewLinkHint: over 200 explains, 200 or fewer says nothing', () => {
+  assert.strictEqual(g.viewLinkHint(201), 'Too many to send. Filter down to 200 or fewer.');
+  assert.strictEqual(g.viewLinkHint(200), '');
+  assert.strictEqual(g.viewLinkHint(0), '');
+});
+test('archivedUploadCopy and archiveConfirm copy', () => {
+  assert.strictEqual(g.archivedUploadCopy('TR-142'), 'TR-142 was archived. Ask a manager to bring it back.');
+  assert.deepStrictEqual(g.archiveConfirm(3), {
+    title: 'Archive 3 designs?',
+    message: 'They stop showing in the gallery and in links. You can bring them back from the Archived filter.',
+  });
+  assert.strictEqual(g.archiveConfirm(1).title, 'Archive 1 design?');
+});
+test('designEditBody sends only changed fields; blank price is null; rupee signs and commas are dropped', () => {
+  const d = { title: 'Red tray', price: { min: 500, max: null, note: null } };
+  assert.deepStrictEqual(g.designEditBody({ title: 'Red tray', min: '500', max: '', note: '' }, d), {});
+  assert.deepStrictEqual(g.designEditBody({ title: ' Blue ', min: '₹1,200', max: '1500', note: 'per piece' }, d),
+    { title: 'Blue', price_min: '1200', price_max: '1500', price_note: 'per piece' });
+  assert.deepStrictEqual(g.designEditBody({ title: '', min: '', max: '', note: '' }, d), { title: null, price_min: null });
+  // no price key (a role that cannot see price) never sends price fields
+  assert.deepStrictEqual(g.designEditBody({ title: 'X', min: '9', max: '9', note: 'n' }, { title: null }), { title: 'X' });
+});
+test('designEditForm fills the fields from a design', () => {
+  assert.deepStrictEqual(g.designEditForm({ title: null, price: { min: 500, max: 900, note: 'n' } }), { title: '', min: '500', max: '900', note: 'n' });
+  assert.deepStrictEqual(g.designEditForm({ title: 'T' }), { title: 'T', min: '', max: '', note: '' });
+});
+atest('runUploadQueue: an archived match is its own status and keeps the design', async () => {
+  const r = await q.runUploadQueue(mkFiles(3), async (f) => (f.name === 'f1.jpg'
+    ? { status: 'archived', design: { id: 9, code: 'TR-9' } }
+    : f.name === 'f2.jpg' ? { status: 'duplicate', design: { id: 2, code: 'TR-2' } } : 'added'));
+  assert.deepStrictEqual([r.added, r.duplicate, r.archived, r.failed], [1, 1, 1, 0]);
+  assert.deepStrictEqual(r.results[1].design, { id: 9, code: 'TR-9' });
+  assert.strictEqual(r.results[1].status, 'archived');
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {

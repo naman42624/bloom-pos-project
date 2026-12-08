@@ -82,6 +82,44 @@ export const TAG_GROUP_LABELS = { colour: 'Colour', flowers: 'Flowers', occasion
 export const TAG_GROUP_ORDER = ['colour', 'flowers', 'occasion', 'size', 'other'];
 
 export const EMPTY_COPY = 'No designs yet. Tap Upload to add photos.';
+// Florists cannot upload, so they are not told to tap a button they do not have.
+export const emptyCopy = (canUpload) => (canUpload ? EMPTY_COPY : 'No designs yet.');
+
+// Same cap as the server (a link holds at most 200 designs).
+export const LINK_MAX = 200;
+export const viewLinkHint = (total) => (Number(total) > LINK_MAX ? 'Too many to send. Filter down to 200 or fewer.' : '');
+
+export const archivedUploadCopy = (code) => `${code} was archived. Ask a manager to bring it back.`;
+export const archiveConfirm = (n) => ({
+  title: `Archive ${n} ${n === 1 ? 'design' : 'designs'}?`,
+  message: 'They stop showing in the gallery and in links. You can bring them back from the Archived filter.',
+});
+
+// Typed fields of the design Edit block, filled from the design.
+const asText = (v) => (v === null || v === undefined ? '' : String(v));
+export function designEditForm(design) {
+  const p = (design && design.price) || {};
+  return { title: asText(design && design.title), min: asText(p.min), max: asText(p.max), note: asText(p.note) };
+}
+// What PUT /gallery/designs/:id gets: only the fields that changed. A blank
+// field clears it (null). Price fields are sent only when the design came with
+// a price (roles that may see it); the server checks the numbers.
+const cleanRupees = (v) => String(v || '').replace(/[₹,\s]/g, '');
+export function designEditBody(form, design) {
+  const before = designEditForm(design);
+  const body = {};
+  const title = String(form.title || '').trim();
+  if (title !== before.title.trim()) body.title = title || null;
+  if (design && design.price) {
+    const min = cleanRupees(form.min);
+    const max = cleanRupees(form.max);
+    const note = String(form.note || '').trim();
+    if (min !== cleanRupees(before.min)) body.price_min = min || null;
+    if (max !== cleanRupees(before.max)) body.price_max = max || null;
+    if (note !== before.note.trim()) body.price_note = note || null;
+  }
+  return body;
+}
 export const NO_MATCH_COPY = 'Nothing matches. Clear a filter or search for something else.';
 
 // Set by the design screen when it changes something (keep, delete, archive), so the

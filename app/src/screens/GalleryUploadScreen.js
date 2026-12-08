@@ -4,7 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { uploadSummary, markGalleryDirty, canEditGallery } from '../utils/gallery';
+import { uploadSummary, markGalleryDirty, canEditGallery, archivedUploadCopy } from '../utils/gallery';
 import { useAuth } from '../context/AuthContext';
 import { runUploadQueue, retryFailed, shouldBlockLeave } from '../utils/uploadQueue';
 import { appAlert, showConfirm } from '../utils/alert';
@@ -14,9 +14,11 @@ const STATUS_ICON = {
   uploading: { name: 'cloud-upload-outline', color: Colors.primary },
   added: { name: 'checkmark-circle', color: Colors.success },
   duplicate: { name: 'repeat', color: Colors.textSecondary },
+  archived: { name: 'archive-outline', color: Colors.warning },
+  restored: { name: 'checkmark-circle', color: Colors.success },
   failed: { name: 'close-circle', color: Colors.danger },
 };
-const STATUS_TEXT = { waiting: 'Waiting', uploading: 'Uploading…', added: 'Added', duplicate: 'Already in gallery', failed: 'Failed' };
+const STATUS_TEXT = { waiting: 'Waiting', uploading: 'Uploading…', added: 'Added', duplicate: 'Already in gallery', archived: 'Archived', restored: 'Brought back', failed: 'Failed' };
 
 // "2026:12:08 10:30:00" (EXIF) -> ISO, best effort.
 function exifToIso(s) {
@@ -46,7 +48,8 @@ export default function GalleryUploadScreen({ navigation }) {
   const canEdit = canEditGallery(user && user.role);
   const [types, setTypes] = useState([]);
   const [typeId, setTypeId] = useState(null); // null = Not sure (Other)
-  const [rows, setRows] = useState([]); // [{ name, status, message }]
+  const [rows, setRows] = useState([]); // [{ name, status, message, design }]
+  const [restoring, setRestoring] = useState(null); // design id being brought back
   const [running, setRunning] = useState(false);
   const [summary, setSummary] = useState(null);
   const itemsRef = useRef([]);
@@ -85,17 +88,40 @@ export default function GalleryUploadScreen({ navigation }) {
   const uploadOne = useCallback(async (file) => {
     const item = itemsRef.current.find((it) => it.payload === file);
     const res = await api.galleryUpload(file, { type_id: typeRef.current || '', taken_at: item && item.takenAt });
-    const status = res && res.data && res.data.status;
-    return status === 'duplicate' ? 'duplicate' : 'added';
+    const data = (res && res.data) || {};
+    if (data.status === 'archived_duplicate') return { status: 'archived', design: data.design };
+    return { status: data.status === 'duplicate' ? 'duplicate' : 'added', design: data.design };
   }, []);
 
-  const onChange = useCallback((i, status, message) => {
-    setRows((prev) => prev.map((r, k) => (k === i ? { ...r, status, message: status === 'failed' ? message : '' } : r)));
+  const onChange = useCallback((i, status, message, design) => {
+    setRows((prev) => prev.map((r, k) => (k === i ? {
+      ...r,
+      status,
+      message: status === 'failed' ? message : status === 'archived' && design ? archivedUploadCopy(design.code) : '',
+      design: design || r.design,
+    } : r)));
   }, []);
+
+  // Owner/manager: bring an archived design back from the upload list.
+  const unarchive = async (design) => {
+    if (restoring) return;
+    setRestoring(design.id);
+    try {
+      await api.galleryUnarchive(design.id);
+      markGalleryDirty();
+      setRows((prev) => prev.map((r) => (r.status === 'archived' && r.design && r.design.id === design.id
+        ? { ...r, status: 'restored', message: `${design.code} is back in the gallery.` } : r)));
+    } catch (e) {
+      appAlert("Couldn't bring it back", (e && e.message) || 'Check the connection and tap Unarchive again.');
+    } finally {
+      setRestoring(null);
+    }
+  };
 
   const finish = (out) => {
     resultsRef.current = out.results;
-    setSummary({ added: out.added, duplicate: out.duplicate, failed: out.failed });
+    // An archived match was skipped too; its row says it was archived.
+    setSummary({ added: out.added, duplicate: out.duplicate + (out.archived || 0), failed: out.failed });
     if (out.added > 0) markGalleryDirty();
   };
 
@@ -204,10 +230,21 @@ export default function GalleryUploadScreen({ navigation }) {
                 : <Ionicons name={icon.name} size={24} color={icon.color} style={styles.rowIcon} />}
               <View style={{ flex: 1 }}>
                 <Text style={styles.rowName} numberOfLines={1}>{r.name}</Text>
-                <Text style={[styles.rowStatus, r.status === 'failed' && { color: Colors.danger }]}>
-                  {r.status === 'failed' && r.message ? r.message : STATUS_TEXT[r.status]}
+                <Text style={[styles.rowStatus, r.status === 'failed' && { color: Colors.danger }, r.status === 'archived' && { color: Colors.text, fontSize: FontSize.md }]}>
+                  {(r.status === 'failed' || r.status === 'archived' || r.status === 'restored') && r.message ? r.message : STATUS_TEXT[r.status]}
                 </Text>
               </View>
+              {r.status === 'archived' && canEdit && r.design ? (
+                <TouchableOpacity
+                  onPress={() => unarchive(r.design)}
+                  disabled={!!restoring}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Unarchive ${r.design.code}`}
+                  style={[styles.unarchiveBtn, restoring && styles.disabled]}
+                >
+                  {restoring === r.design.id ? <ActivityIndicator size="small" color={Colors.primary} /> : <Text style={styles.secondaryText}>Unarchive</Text>}
+                </TouchableOpacity>
+              ) : null}
             </View>
           );
         })}
@@ -238,4 +275,5 @@ const styles = StyleSheet.create({
   rowIcon: { width: 28, marginRight: Spacing.sm },
   rowName: { fontSize: FontSize.md, color: Colors.text },
   rowStatus: { fontSize: FontSize.sm, color: Colors.textSecondary },
+  unarchiveBtn: { minHeight: 44, minWidth: 104, marginLeft: Spacing.sm, paddingHorizontal: Spacing.md, borderRadius: BorderRadius.md, backgroundColor: Colors.primaryGlow, alignItems: 'center', justifyContent: 'center' },
 });

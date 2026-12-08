@@ -2003,6 +2003,9 @@ class ApiService {
   galleryUpdate(id, body) {
     return this.request(`/gallery/designs/${id}`, { method: 'PUT', body: JSON.stringify(body) });
   }
+  galleryUnarchive(id) {
+    return this.request(`/gallery/designs/${id}/unarchive`, { method: 'POST' });
+  }
   galleryMerge(ids) {
     return this.request('/gallery/designs/merge', { method: 'POST', body: JSON.stringify({ design_ids: ids }) });
   }

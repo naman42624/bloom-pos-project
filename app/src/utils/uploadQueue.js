@@ -1,9 +1,11 @@
 // Runs uploads a few at a time. Pure: no React, no api import. The screen passes uploadOne.
-// Each result: { file, status: 'added'|'duplicate'|'failed', message? }.
+// Each result: { file, status: 'added'|'duplicate'|'archived'|'failed', message?, design? }.
+// uploadOne returns a status string, or { status, design } (design = { id, code }).
 
 const tally = (results) => ({
   added: results.filter((r) => r.status === 'added').length,
   duplicate: results.filter((r) => r.status === 'duplicate').length,
+  archived: results.filter((r) => r.status === 'archived').length,
   failed: results.filter((r) => r.status === 'failed').length,
   results,
 });
@@ -18,9 +20,11 @@ async function runSome(files, indexes, results, uploadOne, concurrency, onChange
       emit(i, 'uploading');
       try {
         const out = await uploadOne(files[i]);
-        const status = out === 'duplicate' ? 'duplicate' : 'added';
-        results[i] = { file: files[i], status };
-        emit(i, status);
+        const st = typeof out === 'string' ? out : out && out.status;
+        const status = st === 'duplicate' || st === 'archived' ? st : 'added';
+        const design = out && typeof out === 'object' && out.design ? out.design : undefined;
+        results[i] = design ? { file: files[i], status, design } : { file: files[i], status };
+        emit(i, status, undefined, design);
       } catch (e) {
         const message = (e && e.message) || 'This file could not be uploaded. Tap Retry.';
         results[i] = { file: files[i], status: 'failed', message };
