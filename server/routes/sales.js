@@ -34,6 +34,7 @@ const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
 const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
 const { assertMonthOpen } = require('../utils/bill-locks');
+const { resolveGalleryDesignId } = require('../utils/gallery-sale');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -2292,7 +2293,7 @@ router.post(
             ? Math.round(Number(unitPrice || 0) * (100 + rate)) / 100
             : Math.round(Number(unitPrice || 0) * 100) / 100;
 
-          return { product_id: productId, material_id: materialId, product_name: name, quantity: qty, shelf_price: shelfPrice, tax_rate: rate, hsn_code: hsn || gstCfg.defaultHsn || null, special_instructions: item.special_instructions || null, image_url: item.image_url || null, custom_materials: item.custom_materials || null, fulfill_from_stock: item.fulfill_from_stock };
+          return { product_id: productId, material_id: materialId, product_name: name, quantity: qty, shelf_price: shelfPrice, tax_rate: rate, hsn_code: hsn || gstCfg.defaultHsn || null, special_instructions: item.special_instructions || null, image_url: item.image_url || null, custom_materials: item.custom_materials || null, fulfill_from_stock: item.fulfill_from_stock, gallery_design_id: item.gallery_design_id };
         })());
 
         // GST bill maths (utils/gst.js, shared with the app): discount off the
@@ -2614,6 +2615,10 @@ router.post(
             item.custom_materials ? JSON.stringify(item.custom_materials) : null,
             item.hsn_code || null, item.gross_amount, item.discount_amount, item.taxable_value, item.cgst_amount, item.sgst_amount
           );
+          if (item.gallery_design_id != null) {
+            const galleryId = await resolveGalleryDesignId(db, item.gallery_design_id);
+            if (galleryId) await db.prepare('UPDATE sale_items SET gallery_design_id = ? WHERE id = ?').run(galleryId, res.lastInsertRowid);
+          }
           saleItemIds.push({ ...item, sale_item_id: res.lastInsertRowid });
         }
 

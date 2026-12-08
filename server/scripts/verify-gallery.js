@@ -963,9 +963,116 @@ check('public: 31st call in a minute is 429', async () => {
   assert(last.status === 429 && last.body.message === 'Too many requests — please try again in a minute.', JSON.stringify(last));
 });
 
+// ---- Task 8: order lines, Last sold, Most ordered ----
+const O = { saleIds: [], designs: [], type: null };
+async function orderFixtures() {
+  if (O.type) return;
+  const db = await getDb();
+  const t = await db.prepare('INSERT INTO gallery_types (name, code_prefix, sort_order) VALUES (?, ?, 97)').run(`Order test ${runTag}`, `O${runTag}`.slice(0, 9));
+  O.type = t.lastInsertRowid;
+  L.types.push(O.type);
+  O.owner = await ownerToken();
+  O.manager = await makeUser('manager', `98995${String(runTag).padStart(5, '0')}`);
+  for (let i = 1; i <= 4; i++) {
+    const r = await db.prepare('INSERT INTO gallery_designs (type_id, code, price_min, price_max) VALUES (?, ?, 100, 200)').run(O.type, `ZO${runTag}-${i}`);
+    O.designs.push({ id: r.lastInsertRowid, code: `ZO${runTag}-${i}` });
+  }
+}
+async function orderSale(designId, extra = {}, price = 500, qty = 1) {
+  const r = await h.api('POST', '/sales', O.owner, {
+    location_id: h.TEST_LOCATION_ID, order_type: 'pickup', skip_assignment: true,
+    items: [{ product_name: 'Gallery order line', quantity: qty, unit_price: price, tax_rate: 0, gallery_design_id: designId }], ...extra,
+  });
+  if (r.status === 201) O.saleIds.push(r.body.data.id);
+  return r;
+}
+const lineDesign = async (saleId) => (await (await getDb()).prepare('SELECT gallery_design_id AS g FROM sale_items WHERE sale_id = ?').get(saleId)).g;
+
+check('orders: a sale line with gallery_design_id stores it; an unknown id stores NULL and the sale still saves (201)', async () => {
+  await orderFixtures();
+  const a = await orderSale(O.designs[0].id);
+  assert(a.status === 201, `sale ${a.status} ${JSON.stringify(a.body)}`);
+  assert(Number(await lineDesign(a.body.data.id)) === Number(O.designs[0].id), 'stored id');
+  for (const bad of [999999999, 'abc', -4, 0, 1.5, {}, [], true, null]) {
+    const r = await orderSale(bad);
+    assert(r.status === 201, `bad ${JSON.stringify(bad)}: ${r.status} ${JSON.stringify(r.body)}`);
+    assert((await lineDesign(r.body.data.id)) === null, `bad ${JSON.stringify(bad)} stored`);
+  }
+  const arch = await (await getDb()).prepare('INSERT INTO gallery_designs (type_id, code, archived_at) VALUES (?, ?, NOW())').run(O.type, `ZO${runTag}-arch`);
+  const r = await orderSale(arch.lastInsertRowid);
+  assert(r.status === 201 && (await lineDesign(r.body.data.id)) === null, 'archived design stored');
+});
+
+check('orders: a merged-away id is stored as the kept id', async () => {
+  await orderFixtures();
+  const db = await getDb();
+  const r0 = await db.prepare('INSERT INTO gallery_designs (type_id, code) VALUES (?, ?)').run(O.type, `ZO${runTag}-m`);
+  await db.prepare('UPDATE gallery_designs SET merged_into_id = ?, archived_at = NOW() WHERE id = ?').run(O.designs[1].id, r0.lastInsertRowid);
+  const r = await orderSale(r0.lastInsertRowid);
+  assert(r.status === 201, `sale ${r.status}`);
+  assert(Number(await lineDesign(r.body.data.id)) === Number(O.designs[1].id), 'kept id not stored');
+});
+
+check('orders: last_sold shows the 5 newest, skips a cancelled sale and an undone quick sale', async () => {
+  await orderFixtures();
+  const db = await getDb();
+  const d = O.designs[2];
+  const ids = [];
+  for (let i = 0; i < 7; i++) {
+    const r = await orderSale(d.id, {}, 100 + i, i === 6 ? 2 : 1);
+    assert(r.status === 201, `sale ${i} ${r.status}`);
+    ids.push(r.body.data.id);
+    await db.prepare("UPDATE sales SET created_at = NOW() - (? * INTERVAL '1 hour') WHERE id = ?").run(10 - i, r.body.data.id);
+  }
+  // newest-looking sale is cancelled, another is an undone quick sale
+  const cx = await orderSale(d.id, {}, 900);
+  const un = await orderSale(d.id, {}, 901);
+  await db.prepare("UPDATE sales SET status = 'cancelled' WHERE id = ?").run(cx.body.data.id);
+  await db.prepare("UPDATE sales SET status = 'cancelled', undone_at = NOW() WHERE id = ?").run(un.body.data.id);
+  const r = await get(O.manager, `/designs/${d.id}`);
+  assert(r.status === 200, `detail ${r.status}`);
+  const ls = r.data.price.last_sold;
+  assert(ls.length === 5, `count ${ls.length}`);
+  assert(JSON.stringify(ls.map((x) => x.unit_price)) === JSON.stringify([106, 105, 104, 103, 102]), `prices ${ls.map((x) => x.unit_price)}`);
+  assert(ls[0].quantity === 2 && typeof ls[0].quantity === 'number' && typeof ls[0].unit_price === 'number' && ls[0].date, `shape ${JSON.stringify(ls[0])}`);
+  assert(Object.keys(ls[0]).sort().join(',') === 'date,quantity,unit_price', 'keys');
+  // a merged-away design's line counts for the kept design
+  const m = await db.prepare('INSERT INTO gallery_designs (type_id, code) VALUES (?, ?)').run(O.type, `ZO${runTag}-lm`);
+  const ms = await orderSale(m.lastInsertRowid, {}, 777);
+  await db.prepare('UPDATE gallery_designs SET merged_into_id = ?, archived_at = NOW() WHERE id = ?').run(d.id, m.lastInsertRowid);
+  const r2 = await get(O.manager, `/designs/${d.id}`);
+  assert(r2.data.price.last_sold.some((x) => x.unit_price === 777), 'merged line missing');
+  // florists never see it
+  const fl = await makeUser('florist_staff', `98994${String(runTag).padStart(5, '0')}`);
+  const f = await get(fl, `/designs/${d.id}`);
+  assert(f.status === 200 && !('price' in f.data), 'florist saw price');
+  assert(ms.status === 201, 'merged sale');
+});
+
+check('orders: sort=ordered puts the design with 2 counted lines above one with 1', async () => {
+  await orderFixtures();
+  const db = await getDb();
+  const a = O.designs[3], b = O.designs[0];
+  // b already has 1 counted line from the first check; give a 2 counted and 1 cancelled
+  const s1 = await orderSale(a.id); const s2 = await orderSale(a.id); const s3 = await orderSale(a.id);
+  await db.prepare("UPDATE sales SET status = 'cancelled' WHERE id = ?").run(s3.body.data.id);
+  const cnt = async (id) => Number((await db.prepare('SELECT COUNT(*) AS n FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE si.gallery_design_id = ? AND s.status <> ? AND s.undone_at IS NULL').get(id, 'cancelled')).n);
+  assert((await cnt(a.id)) === 2 && (await cnt(b.id)) === 1, `fixture counts ${await cnt(a.id)} ${await cnt(b.id)}`);
+  assert(s1.status === 201 && s2.status === 201, 'sales');
+  const r = await get(O.manager, `/designs?type_id=${O.type}&sort=ordered&limit=100`);
+  const order = r.body.data.map((x) => x.id);
+  const top = r.body.data.slice(0, 3).map((x) => x.id);
+  assert(order.indexOf(a.id) < order.indexOf(b.id), `order ${order}`);
+  assert(top[0] === O.designs[2].id || top[0] === a.id, `top ${top}`);
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
+    for (const id of O.saleIds) {
+      await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(id).catch(() => {});
+      await db.prepare('DELETE FROM sales WHERE id = ?').run(id).catch(() => {});
+    }
     for (const id of L.ids) await db.prepare('DELETE FROM gallery_links WHERE id = ?').run(id);
     for (const id of L.types) {
       await db.prepare('DELETE FROM gallery_designs WHERE type_id = ?').run(id);

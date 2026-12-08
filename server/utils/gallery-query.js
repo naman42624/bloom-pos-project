@@ -188,11 +188,20 @@ async function designDetail(db, design, resolvedFrom, role) {
   };
   if (resolvedFrom) out.resolved_from = resolvedFrom;
   if (canSeePrice(role)) {
+    const sold = await db.prepare(
+      `SELECT s.created_at AS date, si.unit_price, si.quantity
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         JOIN gallery_designs gd ON gd.id = si.gallery_design_id
+        WHERE COALESCE(gd.merged_into_id, gd.id) = ? AND ${COUNTED_SALE}
+        ORDER BY s.created_at DESC, si.id DESC
+        LIMIT 5`
+    ).all(design.id);
     out.price = {
       min: num(design.price_min),
       max: num(design.price_max),
       note: design.price_note || null,
-      last_sold: [],
+      last_sold: sold.map((r) => ({ date: r.date, unit_price: Number(r.unit_price), quantity: Number(r.quantity) })),
     };
   }
   return out;
