@@ -257,6 +257,172 @@ check('upload: a video gets poster, duration and kind video', async () => {
   assert(fs.existsSync(path.join(UPLOADS, m.video_path)) && fs.existsSync(path.join(UPLOADS, m.poster_path)), 'files missing');
 });
 
+// ---- Task 4: browse and detail ----
+const B = { type: null, tags: [], ids: {}, florist: null };
+async function get(token, p) {
+  const res = await fetch(`${process.env.API_BASE_URL}/gallery${p}`, { headers: { Authorization: `Bearer ${token}` } });
+  let body = null;
+  try { body = await res.json(); } catch (_e) { /* not json */ }
+  return { status: res.status, body, data: body && body.data };
+}
+async function exifJpeg(seed, mode, dateTime) {
+  let img = picture(900, 700, seed, mode);
+  if (dateTime) img = img.withExif({ IFD2: { DateTimeOriginal: dateTime } });
+  return img.jpeg({ quality: 88 }).toBuffer();
+}
+async function browseFixtures() {
+  if (B.type) return;
+  const db = await getDb();
+  const prefix = `Q${runTag}`.slice(0, 9);
+  const t = await db.prepare('INSERT INTO gallery_types (name, code_prefix, sort_order) VALUES (?, ?, 99)').run(`Browse test ${runTag}`, prefix);
+  B.type = t.lastInsertRowid;
+  if (!U.staff) U.staff = await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
+  B.florist = await makeUser('florist_staff', `98998${String(runTag).padStart(5, '0')}`);
+  for (const n of ['one', 'two']) {
+    const r = await db.prepare("INSERT INTO gallery_tags (tag_group, name) VALUES ('other', ?)").run(`bt-${n}-${runTag}`);
+    B.tags.push({ id: r.lastInsertRowid, name: `bt-${n}-${runTag}` });
+  }
+  const up = async (key, buf) => {
+    const r = track(await upload(U.staff, buf, `${key}.jpg`, 'image/jpeg', { type_id: String(B.type) }));
+    assert(r.status === 201, `fixture ${key}: ${r.status} ${JSON.stringify(r.body)}`);
+    B.ids[key] = r.data.design;
+  };
+  await up('a', await exifJpeg(runTag + 101, 'asc', '2023:03:04 10:00:00'));
+  await up('b', await exifJpeg(runTag + 102, 'vert', '2025:06:07 11:00:00'));
+  await up('c', await exifJpeg(runTag + 103, 'flip'));
+  await up('d', await sharp(await exifJpeg(runTag + 104, 'asc', '2022:01:01 09:00:00')).rotate(90).jpeg().toBuffer());
+  const link = (d, t2) => db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) RETURNING design_id').run(B.ids[d].id, B.tags[t2].id);
+  await link('a', 0); await link('a', 1); await link('b', 0);
+  await db.prepare('UPDATE gallery_designs SET title = ? WHERE id = ?').run(`Zebra title ${runTag}`, B.ids.c.id);
+  await db.prepare('UPDATE gallery_designs SET price_min = 500, price_max = 900, price_note = ? WHERE id = ?').run('per piece', B.ids.a.id);
+  await db.prepare('UPDATE gallery_designs SET merged_into_id = ?, archived_at = NOW() WHERE id = ?').run(B.ids.a.id, B.ids.d.id);
+}
+const codesOf = (r) => r.data.map((x) => x.code);
+
+check('browse: sort=newest uses taken_at', async () => {
+  await browseFixtures();
+  const r = await get(U.staff, `/designs?sort=newest&tag_ids=${B.tags[0].id}`);
+  assert(r.status === 200 && r.body.success === true, `status ${r.status} ${JSON.stringify(r.body)}`);
+  assert(JSON.stringify(codesOf(r.body)) === JSON.stringify([B.ids.b.code, B.ids.a.code]), `order ${codesOf(r.body)}`);
+  const x = r.body.data[0];
+  assert(x.cover && /^\/uploads\/gallery\//.test(x.cover.thumb_url) && x.cover.kind === 'photo' && x.media_count === 1 && x.has_video === false, `shape ${JSON.stringify(x)}`);
+});
+
+check('browse: tag filter is AND; to_tag lists untagged only; to_tag_count matches', async () => {
+  await browseFixtures();
+  const both = await get(U.staff, `/designs?tag_ids=${B.tags[0].id},${B.tags[1].id}`);
+  assert(JSON.stringify(codesOf(both.body)) === JSON.stringify([B.ids.a.code]), `and ${codesOf(both.body)}`);
+  assert(both.body.total === 1, `total ${both.body.total}`);
+  const junk = await get(U.staff, `/designs?tag_ids=${B.tags[1].id},abc,-3,0`);
+  assert(JSON.stringify(codesOf(junk.body)) === JSON.stringify([B.ids.a.code]), `junk ${codesOf(junk.body)}`);
+  const tt = await get(U.staff, `/designs?to_tag=1&type_id=${B.type}`);
+  assert(JSON.stringify(codesOf(tt.body)) === JSON.stringify([B.ids.c.code]), `to_tag ${codesOf(tt.body)}`);
+  const db = await getDb();
+  const n = await db.prepare(`SELECT COUNT(*) AS n FROM gallery_designs d WHERE d.archived_at IS NULL AND d.merged_into_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM gallery_design_tags t WHERE t.design_id = d.id)`).get();
+  assert(tt.body.to_tag_count === Number(n.n), `count ${tt.body.to_tag_count} vs ${n.n}`);
+  const all = await get(U.staff, `/designs?type_id=${B.type}&limit=120`);
+  assert(!codesOf(all.body).includes(B.ids.d.code), 'archived merged design listed');
+});
+
+check('browse: q finds by code, title, tag name and a merged-away code', async () => {
+  await browseFixtures();
+  const by = async (q) => codesOf(await get(U.staff, `/designs?type_id=${B.type}&q=${encodeURIComponent(q)}`));
+  let c = await by(B.ids.c.code.toLowerCase());
+  assert(c.length === 1 && c[0] === B.ids.c.code, `code ${c}`);
+  c = await by(`zebra title ${runTag}`);
+  assert(c.length === 1 && c[0] === B.ids.c.code, `title ${c}`);
+  c = await by(B.tags[1].name.toUpperCase());
+  assert(c.length === 1 && c[0] === B.ids.a.code, `tag ${c}`);
+  c = await by(B.ids.d.code);
+  assert(c.length === 1 && c[0] === B.ids.a.code, `merged ${c}`);
+  c = await by('100%_');
+  assert(c.length === 0, `wildcards matched ${c}`);
+});
+
+check('browse: page 2 with limit 1 returns the second item and the same total', async () => {
+  await browseFixtures();
+  const p1 = await get(U.staff, `/designs?type_id=${B.type}&sort=newest&limit=1&page=1`);
+  const p2 = await get(U.staff, `/designs?type_id=${B.type}&sort=newest&limit=1&page=2`);
+  assert(p1.body.data.length === 1 && p2.body.data.length === 1, 'one item per page');
+  assert(p1.body.data[0].id !== p2.body.data[0].id, 'same item on both pages');
+  assert(p1.body.total === 3 && p2.body.total === 3, `totals ${p1.body.total} ${p2.body.total}`);
+  assert(p2.body.data[0].code === B.ids.b.code, `second is ${p2.body.data[0].code}`);
+});
+
+check('browse: sorts best, shared and ordered all answer and best=1 filters', async () => {
+  await browseFixtures();
+  const db = await getDb();
+  await db.prepare('UPDATE gallery_designs SET is_best = 1, share_count = 5 WHERE id = ?').run(B.ids.b.id);
+  for (const s of ['best', 'shared', 'ordered', 'newest']) {
+    const r = await get(U.staff, `/designs?type_id=${B.type}&sort=${s}`);
+    assert(r.status === 200 && r.body.total === 3, `${s}: ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+  }
+  const best = await get(U.staff, `/designs?type_id=${B.type}&sort=best`);
+  assert(best.body.data[0].code === B.ids.b.code && best.body.data[0].is_best === true, 'best first');
+  const shared = await get(U.staff, `/designs?type_id=${B.type}&sort=shared`);
+  assert(shared.body.data[0].code === B.ids.b.code, 'shared first');
+  const only = await get(U.staff, `/designs?type_id=${B.type}&best=1`);
+  assert(JSON.stringify(codesOf(only.body)) === JSON.stringify([B.ids.b.code]), `best=1 ${codesOf(only.body)}`);
+});
+
+check('detail: TR-140 resolves to the kept design with resolved_from', async () => {
+  await browseFixtures();
+  const r = await get(U.staff, `/designs/${B.ids.d.code.toLowerCase()}`);
+  assert(r.status === 200, `status ${r.status} ${JSON.stringify(r.body)}`);
+  const d = r.data;
+  assert(d.id === B.ids.a.id && d.code === B.ids.a.code && d.resolved_from === B.ids.d.code, `resolved ${JSON.stringify(d)}`);
+  assert(d.tags.length === 2 && d.tags[0].tag_group === 'other', 'tags');
+  assert(d.merged_codes.includes(B.ids.d.code), `merged_codes ${d.merged_codes}`);
+  assert(d.type.id === B.type && d.media.length === 1 && /^\/uploads\//.test(d.media[0].hq_url) && 'near_duplicate' in d.media[0], `media ${JSON.stringify(d.media)}`);
+  assert(d.media[0].video_url === null && d.media[0].poster_url === null, 'photo has no video urls');
+  const byId = await get(U.staff, `/designs/${B.ids.d.id}`);
+  assert(byId.data.id === B.ids.a.id && byId.data.resolved_from === B.ids.d.code, 'numeric merged id resolves');
+  const db = await getDb();
+  const ma = await db.prepare('SELECT id FROM gallery_media WHERE design_id = ?').get(B.ids.a.id);
+  await db.prepare('UPDATE gallery_media SET near_duplicate_of = ? WHERE design_id = ?').run(ma.id, B.ids.b.id);
+  const nb = await get(U.staff, `/designs/${B.ids.b.id}`);
+  const nd = nb.data.media[0].near_duplicate;
+  assert(nd && nd.media_id === ma.id && nd.design_id === B.ids.a.id && nd.code === B.ids.a.code, `near ${JSON.stringify(nd)}`);
+  const plain = await get(U.staff, `/designs/${B.ids.a.code}`);
+  assert(!('resolved_from' in plain.data), 'resolved_from only when merged');
+});
+
+check('detail: unknown and archived-not-merged designs answer 404 with the copy', async () => {
+  await browseFixtures();
+  const db = await getDb();
+  const u = await get(U.staff, '/designs/NOPE-99999');
+  assert(u.status === 404 && u.body.message === "We couldn't find that design.", `unknown ${u.status} ${JSON.stringify(u.body)}`);
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(B.ids.c.id);
+  const a = await get(U.staff, `/designs/${B.ids.c.id}`);
+  await db.prepare('UPDATE gallery_designs SET archived_at = NULL WHERE id = ?').run(B.ids.c.id);
+  assert(a.status === 404, `archived ${a.status}`);
+});
+
+check('detail: florist gets no price key at all; counter staff gets price', async () => {
+  await browseFixtures();
+  const f = await get(B.florist, `/designs/${B.ids.a.id}`);
+  assert(f.status === 200, `florist ${f.status}`);
+  assert(!('price' in f.data), 'florist got a price key');
+  assert(!JSON.stringify(f.body).includes('price_'), 'florist body mentions price_');
+  const c = await get(U.staff, `/designs/${B.ids.a.id}`);
+  assert(c.data.price && c.data.price.min === 500 && c.data.price.max === 900 && c.data.price.note === 'per piece' && Array.isArray(c.data.price.last_sold) && c.data.price.last_sold.length === 0, `price ${JSON.stringify(c.data.price)}`);
+  const none = await get(U.staff, `/designs/${B.ids.b.id}`);
+  assert(none.data.price.min === null && none.data.price.max === null, 'null prices stay null');
+});
+
+check('browse: a design with no media still lists; a rider is refused', async () => {
+  await browseFixtures();
+  const db = await getDb();
+  const r = await db.prepare('INSERT INTO gallery_designs (type_id, code) VALUES (?, ?)').run(B.type, `ZN-${runTag}`);
+  U.designIds.add(r.lastInsertRowid);
+  const l = await get(U.staff, `/designs?type_id=${B.type}&q=ZN-${runTag}`);
+  assert(l.body.data.length === 1 && l.body.data[0].cover === null && l.body.data[0].media_count === 0, `nomedia ${JSON.stringify(l.body)}`);
+  const rider = await makeUser('delivery_partner', `98997${String(runTag).padStart(5, '0')}`);
+  const x = await get(rider, '/designs');
+  assert(x.status === 403, `rider ${x.status}`);
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
@@ -265,6 +431,8 @@ h.run({
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }
+    for (const t of B.tags) await db.prepare('DELETE FROM gallery_tags WHERE id = ?').run(t.id);
+    if (B.type) await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(B.type);
     for (const id of U.userIds) await db.prepare('DELETE FROM users WHERE id = ?').run(id);
     fs.rmSync(U.tmp, { recursive: true, force: true });
   },

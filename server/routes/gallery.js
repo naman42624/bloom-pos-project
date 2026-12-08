@@ -5,7 +5,8 @@ const fs = require('fs');
 
 const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { GALLERY_SELL } = require('../utils/gallery-access');
+const { GALLERY_BROWSE, GALLERY_SELL } = require('../utils/gallery-access');
+const { listDesigns, resolveDesign, designDetail } = require('../utils/gallery-query');
 const { allocateCode } = require('../utils/gallery-codes');
 const gm = require('../utils/gallery-media');
 
@@ -216,6 +217,30 @@ router.post('/upload', authorize(...GALLERY_SELL), diskGuard, runMulter, async (
   } finally {
     if (!committed && written.length) gm.removeFiles(written);
     if (tmp) { try { await fs.promises.unlink(tmp); } catch (_e) { /* already gone */ } }
+  }
+});
+
+// GET /api/gallery/designs
+router.get('/designs', authorize(...GALLERY_BROWSE), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const out = await listDesigns(db, req.query);
+    return res.json({ success: true, data: out.data, total: out.total, to_tag_count: out.to_tag_count });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/gallery/designs/:idOrCode
+router.get('/designs/:idOrCode', authorize(...GALLERY_BROWSE), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const found = await resolveDesign(db, req.params.idOrCode);
+    if (!found) return fail(res, 404, "We couldn't find that design.");
+    const data = await designDetail(db, found.design, found.resolvedFrom, req.user.role);
+    return res.json({ success: true, data });
+  } catch (err) {
+    return next(err);
   }
 });
 
