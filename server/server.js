@@ -26,6 +26,7 @@ const helperCashRoutes = require('./routes/helper-cash');
 const expensesRoutes = require('./routes/expenses');
 const customersRoutes = require('./routes/customers');
 const customerHistoryRoutes = require('./routes/customer-history');
+const galleryRoutes = require('./routes/gallery');
 const orderRequestsRoutes = require('./routes/order-requests');
 const productionRoutes = require('./routes/production');
 const deliveriesRoutes = require('./routes/deliveries');
@@ -117,6 +118,7 @@ app.use('/api/pay', payRoutes); // staff pay account; router applies authenticat
 app.use('/api/customers', liveChanges(LIVE_ROUTE_KINDS['/api/customers']));
 app.use('/api/customers', customersRoutes);
 app.use('/api/customer-history', customerHistoryRoutes);
+app.use('/api/gallery', galleryRoutes);
 app.use('/api/order-requests', liveChanges(LIVE_ROUTE_KINDS['/api/order-requests']));
 app.use('/api/order-requests', orderRequestsRoutes);
 app.use('/api/production', liveChanges(LIVE_ROUTE_KINDS['/api/production']));
