@@ -46,3 +46,6 @@ export async function retryFailed(prevResults, uploadOne, { concurrency = 3, onC
   await runSome(files, indexes, results, uploadOne, concurrency, onChange);
   return tally(results);
 }
+
+// The leave prompt shows only while uploading, and not again once the person chose Leave.
+export const shouldBlockLeave = ({ running, leaving }) => !!running && !leaving;

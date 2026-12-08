@@ -6,7 +6,7 @@ import api from '../services/api';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { uploadSummary, markGalleryDirty, canEditGallery } from '../utils/gallery';
 import { useAuth } from '../context/AuthContext';
-import { runUploadQueue, retryFailed } from '../utils/uploadQueue';
+import { runUploadQueue, retryFailed, shouldBlockLeave } from '../utils/uploadQueue';
 import { appAlert, showConfirm } from '../utils/alert';
 
 const STATUS_ICON = {
@@ -60,15 +60,16 @@ export default function GalleryUploadScreen({ navigation }) {
 
   // Leaving mid-upload would silently lose any file that then fails.
   const runningRef = useRef(false);
+  const leavingRef = useRef(false);
   runningRef.current = running;
   useEffect(() => {
     const unsub = navigation.addListener('beforeRemove', (e) => {
-      if (!runningRef.current) return;
+      if (!shouldBlockLeave({ running: runningRef.current, leaving: leavingRef.current })) return;
       e.preventDefault();
       showConfirm(
         'Photos are still uploading',
         "Photos are still uploading. Leave anyway? Any that fail won't be retried.",
-        () => navigation.dispatch(e.data.action),
+        () => { leavingRef.current = true; navigation.dispatch(e.data.action); },
         { confirmLabel: 'Leave', cancelLabel: 'Stay', destructive: true },
       );
     });

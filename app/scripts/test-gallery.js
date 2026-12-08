@@ -95,6 +95,12 @@ atest('an empty list resolves with zero counts', async () => {
   assert.deepStrictEqual([r.added, r.duplicate, r.failed], [0, 0, 0]);
 });
 
+test('shouldBlockLeave blocks only while running and not already leaving', () => {
+  assert.strictEqual(q.shouldBlockLeave({ running: true, leaving: false }), true);
+  assert.strictEqual(q.shouldBlockLeave({ running: true, leaving: true }), false);
+  assert.strictEqual(q.shouldBlockLeave({ running: false, leaving: false }), false);
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {
