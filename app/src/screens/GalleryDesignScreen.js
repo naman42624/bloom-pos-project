@@ -454,7 +454,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
                 style={[styles.bestToggle, design.is_best && styles.bestToggleOn, busy && styles.disabled]}
               >
                 <Ionicons name={design.is_best ? 'star' : 'star-outline'} size={22} color={design.is_best ? Colors.warning : Colors.textSecondary} />
-                <Text style={styles.bestToggleText}>{design.is_best ? '★ Best: on (tap to take off)' : 'Mark as ★ Best'}</Text>
+                <Text style={styles.bestToggleText}>{design.is_best ? 'Best: on (tap to take off)' : 'Mark as Best'}</Text>
               </TouchableOpacity>
 
               <Text style={styles.fieldLabel}>Type</Text>
