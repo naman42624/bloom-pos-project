@@ -221,3 +221,23 @@ Before building: the owner runs `df -h` on the server to confirm there is ~10 GB
 - Pagination.
 - Exact Settings layout.
 - Build order. Suggested: (1) storage, upload, browse, tag and backup; (2) Show customer, share and links; (3) Use in an order and Last sold.
+
+## 15. Addendum (2026-12-09): delete for good, to free server space
+
+Approved by the owner 2026-12-09 ("owner only, go ahead"). Archive hides a design but keeps its files, so the disk only ever grows.
+
+**Approaches considered.**
+- (a) Delete photos and designs outright: rows and files. Rejected, because `sale_items.gallery_design_id` and Last sold point at the design, and a reused code would confuse old orders.
+- (b) **Chosen:** remove the files and the media rows, and keep the design row as a hidden tombstone (`deleted_at`). The code is never reused, and past orders still read "Tray TR-38".
+- (c) An automatic clean-up of old archived designs. Not now: deleting without someone choosing is the wrong default for this shop.
+
+**What the owner gets.**
+- **Delete photo:** on a design's page, for the photo on screen. The confirm says it cannot be undone. If it is the design's last photo, the design is deleted for good too.
+- **Delete for good:** on an archived design's page, next to Bring back. In the Archived filter, select mode offers "Delete for good" for many designs at once. All their photos and videos leave the disk. Their tags and link entries are removed. The design is gone from every list, page, link and search.
+- **Space used:** Settings → Gallery shows how much space gallery photos take up, and the delete reports how much it freed.
+
+**Who.** Owner only, checked on the server. The one exception: a manager keeps "Remove this one" on a photo flagged as a near-copy (§ duplicate handling). That photo is a fresh duplicate, and the spec already gave it to editors. **Call.**
+
+**Backup.** The nightly sync refuses to delete more than 1000 remote files, so one big cleanup would stop every later backup. The server counts the files it deleted on purpose in `uploads/.backup-allow-deletes`. The script allows 1000 plus that count, and takes the count off after a good run. A wiped or empty folder is still refused. **Call.**
+
+Schema: additive only, `gallery_designs.deleted_at TIMESTAMP`.
