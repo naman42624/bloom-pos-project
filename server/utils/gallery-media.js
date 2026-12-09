@@ -86,6 +86,57 @@ function removeFiles(relPaths) {
   } catch (_e) { /* never throws */ }
 }
 
+// Files the server removed on purpose. The nightly backup reads this count so
+// its delete guard allows them. A missing or non-numeric file counts as 0.
+const ALLOW_FILE = '.backup-allow-deletes';
+function noteDeletedFiles(n) {
+  const add = Math.floor(Number(n));
+  if (!Number.isFinite(add) || add <= 0) return;
+  try {
+    const file = path.join(process.env.UPLOADS_DIR || UPLOADS_DIR, ALLOW_FILE);
+    let cur = 0;
+    try {
+      const t = fs.readFileSync(file, 'utf8').trim();
+      if (/^\d+$/.test(t)) cur = Number(t);
+    } catch (_e) { /* no file yet */ }
+    fs.writeFileSync(file, String(cur + add));
+  } catch (_e) { /* never throws */ }
+}
+
+// Total size and count of files under <uploads>/gallery, skipping tmp/.
+async function galleryDiskUsage() {
+  let bytes = 0;
+  let files = 0;
+  const walk = async (dir, top) => {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    for (const e of entries) {
+      if (top && e.name === 'tmp') continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(p, false);
+      else if (e.isFile()) { bytes += (await fs.promises.stat(p)).size; files += 1; }
+    }
+  };
+  await walk(GALLERY_DIR, true);
+  return { bytes, files };
+}
+
+// Removes the files and reports how many were really there and their size.
+function removeFilesCounted(relPaths) {
+  let count = 0;
+  let bytes = 0;
+  for (const rel of relPaths || []) {
+    if (!rel) continue;
+    try {
+      const f = absOf(rel);
+      const size = fs.statSync(f).size;
+      fs.unlinkSync(f);
+      count += 1;
+      bytes += size;
+    } catch (_e) { /* already gone */ }
+  }
+  return { count, bytes };
+}
+
 async function freeDiskMb(dir) {
   const s = await fs.promises.statfs(dir);
   return Math.floor((Number(s.bavail) * Number(s.bsize)) / (1024 * 1024));
@@ -329,4 +380,7 @@ module.exports = {
   makeShareCopy,
   freeDiskMb,
   removeFiles,
+  removeFilesCounted,
+  noteDeletedFiles,
+  galleryDiskUsage,
 };

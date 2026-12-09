@@ -10,7 +10,7 @@ import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS,
-  designEditForm, designEditBody,
+  designEditForm, designEditBody, deletePhotoConfirm, deleteForeverConfirm, freedCopy,
 } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
@@ -65,6 +65,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
   const role = user && user.role;
   const canEdit = canEditGallery(role);
   const canSell = canSellGallery(role);
+  const isOwner = role === 'owner';
   const guard = useSubmitGuard();
   const { width } = useWindowDimensions();
   const size = Math.min(width, MAX_WIDTH);
@@ -271,6 +272,38 @@ export default function GalleryDesignScreen({ navigation, route }) {
     }), { confirmLabel: 'Remove', destructive: true });
   };
 
+  const deletePhoto = () => {
+    const c = deletePhotoConfirm(design.code, (design.media || []).length === 1);
+    showConfirm(c.title, c.message, guard(async () => {
+      setBusy(true);
+      try {
+        const res = await api.galleryDeleteMedia(current.id);
+        markGalleryDirty();
+        if (res && res.data && res.data.design_deleted) { navigation.goBack(); return; }
+        setIndex(0);
+        await load();
+      } catch (e) {
+        showAlert('Could not delete the photo', (e && e.message) || 'Please try again.');
+      } finally { setBusy(false); }
+    }), { confirmLabel: 'Delete for good', destructive: true });
+  };
+
+  const deleteForever = () => {
+    const c = deleteForeverConfirm(1, design.code);
+    showConfirm(c.title, c.message, guard(async () => {
+      setBusy(true);
+      try {
+        const res = await api.galleryDeleteForever([design.id]);
+        markGalleryDirty();
+        const d = (res && res.data) || {};
+        showAlert('Deleted', freedCopy(d.deleted || 1, d.bytes_freed));
+        navigation.goBack();
+      } catch (e) {
+        showAlert('Could not delete', (e && e.message) || 'Please try again.');
+      } finally { setBusy(false); }
+    }), { confirmLabel: 'Delete for good', destructive: true });
+  };
+
   if (loading) return <View style={styles.center}><ActivityIndicator size="large" color={Colors.primary} /></View>;
   if (error || !design) {
     return (
@@ -364,6 +397,13 @@ export default function GalleryDesignScreen({ navigation, route }) {
             </View>
           ) : null}
 
+          {isOwner && current ? (
+            <TouchableOpacity onPress={deletePhoto} disabled={busy} accessibilityRole="button" accessibilityLabel="Delete photo" style={[styles.deletePhotoBtn, busy && styles.disabled]}>
+              <Ionicons name="trash-outline" size={20} color={Colors.error} />
+              <Text style={styles.deletePhotoText}>Delete photo</Text>
+            </TouchableOpacity>
+          ) : null}
+
           {design.archived && canEdit ? (
             <View style={styles.nearBox}>
               <Text style={styles.nearTitle}>This design is archived</Text>
@@ -372,6 +412,12 @@ export default function GalleryDesignScreen({ navigation, route }) {
               <TouchableOpacity onPress={bringBack} disabled={busy} accessibilityRole="button" accessibilityState={{ disabled: busy }} style={[styles.primaryBtn, busy && styles.disabled]}>
                 {busy ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.primaryText}>Bring back</Text>}
               </TouchableOpacity>
+              {isOwner ? (
+                <TouchableOpacity onPress={deleteForever} disabled={busy} accessibilityRole="button" accessibilityState={{ disabled: busy }} style={[styles.deleteForeverBtn, busy && styles.disabled]}>
+                  <Ionicons name="trash-outline" size={20} color={Colors.white} />
+                  <Text style={styles.primaryText}>Delete for good</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
           ) : null}
 
@@ -571,6 +617,9 @@ const styles = StyleSheet.create({
   actionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginTop: Spacing.lg },
   actionBtn: { flexGrow: 1, flexBasis: 100, minHeight: 56, paddingHorizontal: Spacing.sm, flexDirection: 'row', gap: Spacing.xs, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary },
   actionText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
+  deletePhotoBtn: { marginTop: Spacing.md, minHeight: 48, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.error, paddingHorizontal: Spacing.lg },
+  deletePhotoText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.error },
+  deleteForeverBtn: { marginTop: Spacing.md, minHeight: 56, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, backgroundColor: Colors.error, paddingHorizontal: Spacing.lg },
   primaryBtn: { marginTop: Spacing.lg, minHeight: 56, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.lg },
   primaryText: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.white },
   tagEdit: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 },

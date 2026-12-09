@@ -477,6 +477,40 @@ router.put('/designs/:id', authorize(...GALLERY_EDIT), async (req, res, next) =>
   }
 });
 
+// POST /api/gallery/designs/delete-forever  (owner only)
+// Removes every file of archived designs and keeps the design row as a hidden
+// tombstone (deleted_at), so past orders still show the code.
+router.post('/designs/delete-forever', authorize('owner'), async (req, res, next) => {
+  try {
+    const ids = idList(req.body && req.body.design_ids, BULK_MAX);
+    if (ids === null || ids.length < 1) return fail(res, 400, 'Pick between 1 and 500 designs.');
+    const out = await withTransaction(async (tx) => {
+      const rows = await tx.prepare(
+        'SELECT * FROM gallery_designs WHERE id = ANY(?::int[]) ORDER BY id FOR UPDATE'
+      ).all(pgArr(ids));
+      const ok = rows.length === ids.length
+        && rows.every((r) => r.archived_at && !r.merged_into_id && !r.deleted_at);
+      if (!ok) return { bad: true };
+      const media = await tx.prepare('SELECT * FROM gallery_media WHERE design_id = ANY(?::int[])').all(pgArr(ids));
+      const mediaIds = media.map((m) => m.id);
+      if (mediaIds.length) {
+        await tx.prepare('UPDATE gallery_media SET near_duplicate_of = NULL WHERE near_duplicate_of = ANY(?::int[])').run(pgArr(mediaIds));
+        await tx.prepare('DELETE FROM gallery_media WHERE id = ANY(?::int[])').run(pgArr(mediaIds));
+      }
+      await tx.prepare('DELETE FROM gallery_link_designs WHERE design_id = ANY(?::int[])').run(pgArr(ids));
+      await tx.prepare('DELETE FROM gallery_design_tags WHERE design_id = ANY(?::int[])').run(pgArr(ids));
+      await tx.prepare('UPDATE gallery_designs SET deleted_at = NOW(), cover_media_id = NULL, updated_at = NOW() WHERE id = ANY(?::int[])').run(pgArr(ids));
+      return { files: media.flatMap(mediaFiles), n: ids.length };
+    });
+    if (out.bad) return fail(res, 400, 'Only archived designs can be deleted for good. Archive them first.');
+    const removed = gm.removeFilesCounted(out.files);
+    gm.noteDeletedFiles(removed.count);
+    return res.json({ success: true, data: { deleted: out.n, files_removed: removed.count, bytes_freed: removed.bytes } });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // POST /api/gallery/designs/:id/unarchive  (bring an archived design back)
 // A merged-away design cannot come back: its photos now belong to another design.
 router.post('/designs/:id/unarchive', authorize(...GALLERY_EDIT), async (req, res, next) => {
@@ -485,7 +519,7 @@ router.post('/designs/:id/unarchive', authorize(...GALLERY_EDIT), async (req, re
     if (!isId(id)) return fail(res, 404, NOT_FOUND);
     const out = await withTransaction(async (tx) => {
       const d = await tx.prepare('SELECT * FROM gallery_designs WHERE id = ? FOR UPDATE').get(id);
-      if (!d || d.merged_into_id) return { status: 404, message: NOT_FOUND };
+      if (!d || d.merged_into_id || d.deleted_at) return { status: 404, message: NOT_FOUND };
       const first = await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(id);
       if (!first) return { status: 400, message: 'This design has no photos left, so it cannot come back.' };
       const coverOk = d.cover_media_id
@@ -552,22 +586,31 @@ router.delete('/media/:id', authorize(...GALLERY_EDIT), async (req, res, next) =
         m = await tx.prepare('SELECT * FROM gallery_media WHERE id = ? AND design_id = ?').get(id, peek.design_id) || null;
       }
       if (!m) return null;
+      if (req.user.role !== 'owner' && !m.near_duplicate_of) {
+        return { forbidden: true };
+      }
       await tx.prepare('UPDATE gallery_media SET near_duplicate_of = NULL WHERE near_duplicate_of = ?').run(id);
       const gone = await tx.prepare('DELETE FROM gallery_media WHERE id = ? RETURNING id').get(id);
       if (!gone) return null;
       const next = await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(m.design_id);
       let archived = false;
+      let designDeleted = false;
       if (!next) {
         archived = true;
-        await tx.prepare('UPDATE gallery_designs SET cover_media_id = NULL, archived_at = COALESCE(archived_at, NOW()), updated_at = NOW() WHERE id = ?').run(m.design_id);
+        designDeleted = true;
+        await tx.prepare('UPDATE gallery_designs SET cover_media_id = NULL, archived_at = COALESCE(archived_at, NOW()), deleted_at = NOW(), updated_at = NOW() WHERE id = ?').run(m.design_id);
+        await tx.prepare('DELETE FROM gallery_link_designs WHERE design_id = ?').run(m.design_id);
+        await tx.prepare('DELETE FROM gallery_design_tags WHERE design_id = ?').run(m.design_id);
       } else if (d && d.cover_media_id === id) {
         await tx.prepare('UPDATE gallery_designs SET cover_media_id = ?, updated_at = NOW() WHERE id = ?').run(next.id, m.design_id);
       }
-      return { files: mediaFiles(m), archived };
+      return { files: mediaFiles(m), archived, designDeleted };
     });
     if (!out) return fail(res, 404, "We couldn't find that photo.");
-    gm.removeFiles(out.files);
-    return res.json({ success: true, data: { deleted: true, design_archived: out.archived } });
+    if (out.forbidden) return fail(res, 403, 'Only the owner can delete photos for good.');
+    const removed = gm.removeFilesCounted(out.files);
+    gm.noteDeletedFiles(removed.count);
+    return res.json({ success: true, data: { deleted: true, design_archived: out.archived, design_deleted: out.designDeleted, bytes_freed: removed.bytes } });
   } catch (err) {
     return next(err);
   }
@@ -965,7 +1008,9 @@ router.get('/backup-status', authorize('owner'), async (_req, res, next) => {
       const text = fs.readFileSync(path.join(dir, '.backup-ok'), 'utf8').trim();
       if (text && !Number.isNaN(Date.parse(text))) last = text;
     } catch (_e) { /* never backed up */ }
-    return res.json({ success: true, data: { last_ok: last } });
+    let galleryBytes = null;
+    try { galleryBytes = (await gm.galleryDiskUsage()).bytes; } catch (_e) { galleryBytes = null; }
+    return res.json({ success: true, data: { last_ok: last, gallery_bytes: galleryBytes } });
   } catch (err) {
     return next(err);
   }

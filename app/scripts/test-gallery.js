@@ -286,6 +286,24 @@ atest('runUploadQueue: onChange gets the design for an archived match', async ()
   assert.deepStrictEqual(last[0].design, { id: 9, code: 'TR-9' });
 });
 
+test('formatBytes', () => {
+  assert.strictEqual(g.formatBytes(null), '');
+  assert.strictEqual(g.formatBytes('x'), '');
+  assert.strictEqual(g.formatBytes(0.4 * 1024 * 1024), '0.4 MB');
+  assert.strictEqual(g.formatBytes(120 * 1024 * 1024), '120 MB');
+  assert.strictEqual(g.formatBytes(3.2 * 1024 * 1024 * 1024), '3.2 GB');
+});
+test('delete for good copy', () => {
+  assert.deepStrictEqual(g.deletePhotoConfirm('TR-9', true), { title: 'Delete this photo for good?', message: 'This is the last photo of TR-9, so TR-9 is deleted too. It cannot be undone.' });
+  assert.strictEqual(g.deletePhotoConfirm('TR-9', false).message, 'It will be removed from the shop server. It cannot be undone.');
+  assert.strictEqual(g.deleteForeverConfirm(1, 'TR-9').title, 'Delete TR-9 for good?');
+  assert.strictEqual(g.deleteForeverConfirm(4, 'TR-9').title, 'Delete 4 designs for good?');
+  assert.strictEqual(g.deleteForeverConfirm(4, 'TR-9').message, 'All photos and videos are removed from the shop server. Past orders keep the code. It cannot be undone.');
+  assert.strictEqual(g.freedCopy(1, 120 * 1024 * 1024), 'Deleted 1 design. Freed 120 MB.');
+  assert.strictEqual(g.freedCopy(3, 0), 'Deleted 3 designs.');
+  assert.strictEqual(g.freedCopy(3, null), 'Deleted 3 designs.');
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {

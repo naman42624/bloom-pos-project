@@ -386,6 +386,7 @@ The database dump above does **not** include uploaded files. Everything in `serv
    ```
    Run it once by hand first and check the log: `RCLONE_REMOTE=... server/scripts/backup-uploads.sh`.
 5. The script writes the time to `server/uploads/.backup-ok` only when rclone succeeds. The owner sees it as "Photos last backed up" in Settings → Gallery (`GET /api/gallery/backup-status`). If that date stops moving, the backup is failing: read `/var/log/petal-uploads-backup.log`. The file is not served publicly.
+   **Deliberate deletes.** The sync refuses to delete more than 1000 remote files in one run, so a big owner clean-up would otherwise stop every later backup. When the owner uses "Delete for good" in the gallery, the server adds the number of files it removed to `server/uploads/.backup-allow-deletes`. The script allows `1000 + that number` deletes, and after a successful run takes the number it used off the file. If the file is missing or not a number it counts as 0, and an empty or wiped uploads folder is still refused. The file is excluded from the sync.
 6. **Restore** (new server or lost files):
    ```bash
    rclone copy "$RCLONE_REMOTE" server/uploads

@@ -2015,6 +2015,9 @@ class ApiService {
   galleryDeleteMedia(id) {
     return this.request(`/gallery/media/${id}`, { method: 'DELETE' });
   }
+  galleryDeleteForever(ids) {
+    return this.request('/gallery/designs/delete-forever', { method: 'POST', body: JSON.stringify({ design_ids: ids }) });
+  }
   gallerySetCover(id, mediaId) {
     return this.request(`/gallery/designs/${id}/cover`, { method: 'PUT', body: JSON.stringify({ media_id: mediaId }) });
   }

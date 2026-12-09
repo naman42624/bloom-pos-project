@@ -18,7 +18,7 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
   GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, NO_MATCH_COPY,
-  emptyCopy, viewLinkHint, archiveConfirm,
+  emptyCopy, viewLinkHint, archiveConfirm, deleteForeverConfirm, freedCopy,
 } from '../utils/gallery';
 
 const PAGE = 40;
@@ -323,8 +323,37 @@ export default function GalleryScreen({ navigation, route }) {
     );
   };
 
-  // Archived designs are opened one at a time to bring them back; no bulk actions there.
-  const actions = archived ? [] : [
+  const onDeleteForever = () => {
+    const ids = selectedIds();
+    if (ids.length === 0) return;
+    const first = items.find((d) => d.id === ids[0]);
+    const copy = deleteForeverConfirm(ids.length, first ? first.code : '');
+    showConfirm(
+      copy.title,
+      copy.message,
+      async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        try {
+          const res = await api.galleryDeleteForever(ids);
+          const d = (res && res.data) || {};
+          appAlert('Deleted', freedCopy(d.deleted || ids.length, d.bytes_freed));
+          afterAction();
+        } catch (e) {
+          appAlert("Couldn't delete", (e && e.message) || 'Please try again.');
+        } finally {
+          busyRef.current = false;
+        }
+      },
+      { confirmLabel: 'Delete for good', destructive: true },
+    );
+  };
+
+  // Archived designs are opened one at a time to bring them back. The only bulk
+  // action there is the owner's Delete for good.
+  const actions = archived ? [
+    role === 'owner' && { key: 'forever', label: 'Delete for good', icon: 'trash-outline', onPress: onDeleteForever },
+  ].filter(Boolean) : [
     canSell && { key: 'share', label: 'Share', icon: 'share-outline', onPress: onShare },
     canSell && { key: 'link', label: 'Make link', icon: 'link-outline', onPress: onMakeLink },
     canSell && { key: 'show', label: 'Show customer', icon: 'tv-outline', onPress: onShowCustomer },

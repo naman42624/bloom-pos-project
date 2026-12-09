@@ -33,9 +33,9 @@ function escapeLike(s) {
 // Counted sales rule (same as the customer profile).
 const COUNTED_SALE = "s.status <> 'cancelled' AND s.undone_at IS NULL AND s.entry_mode IS DISTINCT FROM 'close_topup'";
 
-const LIVE = 'd.archived_at IS NULL AND d.merged_into_id IS NULL';
+const LIVE = 'd.archived_at IS NULL AND d.merged_into_id IS NULL AND d.deleted_at IS NULL';
 // Archived by hand (not merged away). Only editors may list these.
-const ARCHIVED = 'd.archived_at IS NOT NULL AND d.merged_into_id IS NULL';
+const ARCHIVED = 'd.archived_at IS NOT NULL AND d.merged_into_id IS NULL AND d.deleted_at IS NULL';
 const NO_TAGS = 'NOT EXISTS (SELECT 1 FROM gallery_design_tags nt WHERE nt.design_id = d.id)';
 
 // Filters shared by the list and the total. Returns { where, params }.
@@ -154,10 +154,10 @@ async function resolveDesign(db, idOrCode, opts = {}) {
   const hit = /^\d+$/.test(raw) && raw.length <= 9
     ? await db.prepare('SELECT * FROM gallery_designs WHERE id = ?').get(Number(raw))
     : await db.prepare('SELECT * FROM gallery_designs WHERE LOWER(code) = LOWER(?)').get(raw);
-  if (!hit) return null;
+  if (!hit || hit.deleted_at) return null;
   if (hit.merged_into_id) {
     const kept = await db.prepare('SELECT * FROM gallery_designs WHERE id = ?').get(hit.merged_into_id);
-    if (!kept || (kept.archived_at && !opts.allowArchived)) return null;
+    if (!kept || kept.deleted_at || (kept.archived_at && !opts.allowArchived)) return null;
     return { design: kept, resolvedFrom: hit.code };
   }
   if (hit.archived_at && !opts.allowArchived) return null;
