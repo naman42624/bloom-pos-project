@@ -7,7 +7,7 @@ import api from '../services/api';
 import Button from '../components/Button';
 import { showConfirm } from '../utils/alert';
 import { parseServerDate } from '../utils/datetime';
-import { TAG_GROUP_LABELS, TAG_GROUP_ORDER } from '../utils/gallery';
+import { TAG_GROUP_LABELS, TAG_GROUP_ORDER, formatBytes } from '../utils/gallery';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../constants/theme';
 
 const EXPIRY_CHOICES = [
@@ -97,7 +97,7 @@ function TypeRow({ type, index, count, onSave, onMove }) {
         </View>
       </View>
       {locked ? (
-        <Text style={styles.hint}>{type.design_count} design{type.design_count === 1 ? '' : 's'} use this type, so the code letters cannot change.</Text>
+        <Text style={styles.hint}>{type.design_count === 1 ? '1 design uses' : `${type.design_count} designs use`} this type, so the code letters cannot change.</Text>
       ) : null}
       {error ? <Text style={styles.error} accessibilityLiveRegion="polite">{error}</Text> : null}
       {changed ? (
@@ -205,7 +205,7 @@ export default function GallerySettingsScreen() {
   const [phoneBusy, setPhoneBusy] = useState(false);
   const [days, setDays] = useState('30');
   const [daysError, setDaysError] = useState('');
-  const [backup, setBackup] = useState({ known: false, last_ok: null });
+  const [backup, setBackup] = useState({ known: false, last_ok: null, gallery_bytes: null });
   const [typeError, setTypeError] = useState('');
   const [newName, setNewName] = useState('');
   const [newPrefix, setNewPrefix] = useState('');
@@ -233,9 +233,9 @@ export default function GallerySettingsScreen() {
     }
     try {
       const b = await api.galleryBackupStatus();
-      setBackup({ known: true, last_ok: (b.data && b.data.last_ok) || null });
+      setBackup({ known: true, last_ok: (b.data && b.data.last_ok) || null, gallery_bytes: b.data && typeof b.data.gallery_bytes === 'number' ? b.data.gallery_bytes : null });
     } catch (_err) {
-      setBackup({ known: false, last_ok: null });
+      setBackup({ known: false, last_ok: null, gallery_bytes: null });
     }
     setLoading(false);
   }, []);
@@ -369,6 +369,9 @@ export default function GallerySettingsScreen() {
         ) : (
           <Text style={styles.backupBad}>Photos have never been backed up. See the deploy guide §12.2.</Text>
         )
+      ) : null}
+      {typeof backup.gallery_bytes === 'number' ? (
+        <Text style={styles.backupOk}>Gallery photos use {formatBytes(backup.gallery_bytes)} on the server.</Text>
       ) : null}
 
       {/* Shop WhatsApp number */}

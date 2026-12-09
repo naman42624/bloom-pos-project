@@ -27,11 +27,31 @@ if [ -z "$(find "$UPLOADS_DIR" -type f ! -name .backup-ok -print -quit)" ]; then
   exit 1
 fi
 
-log "Backing up '$UPLOADS_DIR' to '$RCLONE_REMOTE'..."
+# Files the server deleted on purpose (owner "delete for good") are counted in
+# .backup-allow-deletes. Allow that many extra remote deletes this run.
+ALLOW_FILE="$UPLOADS_DIR/.backup-allow-deletes"
+read_allow() {
+  local v=""
+  if [ -f "$ALLOW_FILE" ]; then v="$(tr -dc '0-9' < "$ALLOW_FILE" 2>/dev/null || true)"; fi
+  v="${v:0:9}"
+  echo $((10#${v:-0}))
+}
+N="$(read_allow)"
+
+log "Backing up '$UPLOADS_DIR' to '$RCLONE_REMOTE' (allowing $((1000 + N)) deletes)..."
 # gallery/tmp/ holds raw uploads mid-processing; they are never worth a copy.
 # --max-delete is a second guard: if a sync would remove more than 1000 remote
-# files, rclone stops with an error, so no stamp is written.
-rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --exclude "gallery/tmp/**" --max-delete 1000
+# files (plus the deliberate ones counted above), rclone stops with an error,
+# so no stamp is written.
+rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --exclude ".backup-allow-deletes" --exclude "gallery/tmp/**" --max-delete $((1000 + N))
+
+# Take off what this run used. Re-read, so deletes made during the sync stay.
+if [ -f "$ALLOW_FILE" ]; then
+  CUR="$(read_allow)"
+  NEW=$((CUR - N))
+  if [ "$NEW" -lt 0 ]; then NEW=0; fi
+  echo "$NEW" > "$ALLOW_FILE"
+fi
 
 date -u +%Y-%m-%dT%H:%M:%SZ > "$UPLOADS_DIR/.backup-ok"
 log "Backup finished. Stamp written."

@@ -1911,6 +1911,7 @@ function ensureCompatibilityColumns() {
     )
   `);
   ensureColumn('sale_items', 'gallery_design_id', 'INTEGER');
+  ensureColumn('gallery_designs', 'deleted_at', 'TIMESTAMP');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_type ON gallery_designs (type_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_merged ON gallery_designs (merged_into_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_media_design ON gallery_media (design_id)');

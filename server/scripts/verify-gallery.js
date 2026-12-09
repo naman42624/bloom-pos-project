@@ -668,15 +668,15 @@ check('cover and media: change cover, refuse another design, keep, delete cover,
   assert(keep.status === 200, `keep ${keep.status}`);
   assert((await db.prepare('SELECT near_duplicate_of FROM gallery_media WHERE id = ?').get(media[1].id)).near_duplicate_of === null, 'near cleared');
   const paths = (m) => [m.hq_path, m.display_path, m.thumb_path, m.poster_path, m.video_path, m.share_path].filter(Boolean);
-  const del1 = await send(E.manager, 'DELETE', `/media/${media[2].id}`);
+  const del1 = await send(E.owner, 'DELETE', `/media/${media[2].id}`);
   assert(del1.status === 200, `delete cover ${del1.status} ${JSON.stringify(del1.body)}`);
   assert((await designRow(d1.id)).cover_media_id === media[0].id, 'next media by sort_order becomes cover');
   for (const p of paths(media[2])) assert(!fs.existsSync(path.join(UPLOADS, p)), `file left: ${p}`);
-  await send(E.manager, 'DELETE', `/media/${media[1].id}`);
-  const last = await send(E.manager, 'DELETE', `/media/${media[0].id}`);
-  assert(last.status === 200, `delete last ${last.status}`);
+  await send(E.owner, 'DELETE', `/media/${media[1].id}`);
+  const last = await send(E.owner, 'DELETE', `/media/${media[0].id}`);
+  assert(last.status === 200 && last.data.design_deleted === true, `delete last ${last.status}`);
   const row = await designRow(d1.id);
-  assert(row.archived_at && row.cover_media_id === null, `archived ${JSON.stringify(row)}`);
+  assert(row.archived_at && row.deleted_at && row.cover_media_id === null, `archived ${JSON.stringify(row)}`);
   for (const m of media) for (const p of paths(m)) assert(!fs.existsSync(path.join(UPLOADS, p)), `file left: ${p}`);
   const f = await send(U.staff, 'DELETE', `/media/${other.id}`);
   assert(f.status === 403, `counter ${f.status}`);
@@ -1324,8 +1324,191 @@ check('orders: sort=ordered counts a merged-away design\'s lines for the kept de
   assert(JSON.stringify(n.body.data.map((x) => x.id)) === JSON.stringify([none, one, kept]), 'newest order');
 });
 
+// ---- Task 16: delete for good (owner only) ----
+const DF = { ready: false, allowFile: path.join(UPLOADS, '.backup-allow-deletes'), allowBackup: undefined, files: [], seq: 0 };
+const allowCount = () => { try { const t = fs.readFileSync(DF.allowFile, 'utf8').trim(); return /^\d+$/.test(t) ? Number(t) : 0; } catch (_e) { return 0; } };
+async function dfFixtures() {
+  if (DF.ready) return;
+  DF.ready = true;
+  await editFixtures();
+  await orderFixtures();
+  DF.allowBackup = fs.existsSync(DF.allowFile) ? fs.readFileSync(DF.allowFile, 'utf8') : null;
+}
+// A design with n photos, each three small real files on disk and no near-duplicate flag.
+async function dfDesign(n, { archived = false } = {}) {
+  const db = await getDb();
+  DF.seq += 1;
+  const code = `ZF${runTag}-${DF.seq}`;
+  const d = await db.prepare('INSERT INTO gallery_designs (type_id, code, archived_at) VALUES (?, ?, ?)').run(E.type, code, archived ? new Date().toISOString() : null);
+  const id = d.lastInsertRowid;
+  U.designIds.add(id);
+  const media = [];
+  const paths = [];
+  for (let i = 0; i < n; i++) {
+    const rel = ['hq', 'display', 'thumb'].map((k) => `gallery/zf${runTag}-${DF.seq}-${i}-${k}.jpg`);
+    for (const r of rel) { fs.writeFileSync(path.join(UPLOADS, r), 'x'.repeat(1000)); paths.push(r); DF.files.push(r); }
+    const m = await db.prepare(
+      "INSERT INTO gallery_media (design_id, kind, sort_order, hq_path, display_path, thumb_path, sha256, bytes, uploaded_by) VALUES (?, 'photo', ?, ?, ?, ?, ?, 1000, NULL)"
+    ).run(id, i, rel[0], rel[1], rel[2], `zf${runTag}${DF.seq}${i}`.padEnd(64, '0'));
+    media.push(m.lastInsertRowid);
+  }
+  if (media.length) await db.prepare('UPDATE gallery_designs SET cover_media_id = ? WHERE id = ?').run(media[0], id);
+  return { id, code, media, paths };
+}
+const allGone = (paths) => paths.every((r) => !fs.existsSync(path.join(UPLOADS, r)));
+const allThere = (paths) => paths.every((r) => fs.existsSync(path.join(UPLOADS, r)));
+
+check('delete for good: a live design is refused with 400 and nothing changes', async () => {
+  await dfFixtures();
+  const live = await dfDesign(1);
+  const r = await send(E.owner, 'POST', '/designs/delete-forever', { design_ids: [live.id] });
+  assert(r.status === 400 && r.body.message === 'Only archived designs can be deleted for good. Archive them first.', `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(allThere(live.paths), 'files removed');
+  assert((await mediaOf(live.id)).length === 1, 'media row removed');
+  assert(!(await designRow(live.id)).deleted_at, 'deleted_at set');
+  const bad = await send(E.owner, 'POST', '/designs/delete-forever', { design_ids: [] });
+  assert(bad.status === 400 && bad.body.message === 'Pick between 1 and 500 designs.', `empty ${JSON.stringify(bad.body)}`);
+  const mixed = await dfDesign(1, { archived: true });
+  const m = await send(E.owner, 'POST', '/designs/delete-forever', { design_ids: [mixed.id, live.id] });
+  assert(m.status === 400 && allThere(mixed.paths) && !(await designRow(mixed.id)).deleted_at, 'a mixed list must change nothing');
+});
+
+check('delete for good: a manager gets 403 on delete-forever and on deleting an unflagged photo', async () => {
+  await dfFixtures();
+  const arch = await dfDesign(1, { archived: true });
+  const r = await send(E.manager, 'POST', '/designs/delete-forever', { design_ids: [arch.id] });
+  assert(r.status === 403, `forever ${r.status}`);
+  assert(allThere(arch.paths) && !(await designRow(arch.id)).deleted_at, 'something changed');
+  const live = await dfDesign(2);
+  const d = await send(E.manager, 'DELETE', `/media/${live.media[0]}`);
+  assert(d.status === 403 && d.body.message === 'Only the owner can delete photos for good.', `delete ${d.status} ${JSON.stringify(d.body)}`);
+  assert((await mediaOf(live.id)).length === 2 && allThere(live.paths), 'photo was removed');
+  // a flagged near-copy is still removable by a manager (spec 15)
+  await (await getDb()).prepare('UPDATE gallery_media SET near_duplicate_of = ? WHERE id = ?').run(live.media[0], live.media[1]);
+  const ok = await send(E.manager, 'DELETE', `/media/${live.media[1]}`);
+  assert(ok.status === 200 && ok.data.deleted === true && ok.data.design_deleted === false, `flagged ${ok.status} ${JSON.stringify(ok.body)}`);
+});
+
+check('delete for good: owner removes an archived design, files, tags, link entry; sale_items and past orders keep the code', async () => {
+  await dfFixtures();
+  const db = await getDb();
+  const kept = await dfDesign(2);
+  const away = await db.prepare('INSERT INTO gallery_designs (type_id, code, merged_into_id, archived_at) VALUES (?, ?, ?, NOW())').run(E.type, `ZF${runTag}-m`, kept.id);
+  U.designIds.add(away.lastInsertRowid);
+  await db.prepare('INSERT INTO gallery_design_tags (design_id, tag_id) VALUES (?, ?) RETURNING design_id').all(kept.id, E.tagA);
+  const sale = await orderSale(kept.id);
+  assert(sale.status === 201, `sale ${sale.status}`);
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(kept.id);
+  const line = await db.prepare('SELECT id, gallery_design_id, unit_price FROM sale_items WHERE sale_id = ?').get(sale.body.data.id);
+  const link = await mkLink(E.owner, { title: 'df', expires_days: 7, design_ids: [kept.id, E.a.id] });
+  assert(link.status === 201, `link ${link.status}`);
+  const before = allowCount();
+  const r = await send(E.owner, 'POST', '/designs/delete-forever', { design_ids: [kept.id] });
+  assert(r.status === 200 && r.data.deleted === 1 && r.data.files_removed === 6 && r.data.bytes_freed === 6000, `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(allGone(kept.paths), 'files left on disk');
+  assert((await mediaOf(kept.id)).length === 0, 'media rows left');
+  const row = await designRow(kept.id);
+  assert(row.deleted_at && row.cover_media_id === null, 'tombstone not set');
+  assert(Number((await db.prepare('SELECT COUNT(*) AS n FROM gallery_design_tags WHERE design_id = ?').get(kept.id)).n) === 0, 'tags left');
+  assert(Number((await db.prepare('SELECT COUNT(*) AS n FROM gallery_link_designs WHERE design_id = ?').get(kept.id)).n) === 0, 'link entry left');
+  const g = await get(E.owner, `/designs/${kept.id}`);
+  assert(g.status === 404, `owner get by id ${g.status}`);
+  const gc = await get(E.owner, `/designs/${encodeURIComponent(kept.code)}`);
+  assert(gc.status === 404, `owner get by code ${gc.status}`);
+  const gm2 = await get(E.owner, `/designs/${encodeURIComponent(`ZF${runTag}-m`)}`);
+  assert(gm2.status === 404, `merged-away code ${gm2.status}`);
+  const arch = await get(E.owner, `/designs?archived=1&q=${encodeURIComponent(kept.code)}&limit=120`);
+  assert(arch.status === 200 && !arch.data.some((x) => x.id === kept.id), 'still in archived list');
+  const after = await db.prepare('SELECT id, gallery_design_id, unit_price FROM sale_items WHERE id = ?').get(line.id);
+  assert(after && after.gallery_design_id === kept.id && Number(after.unit_price) === Number(line.unit_price), `sale line changed ${JSON.stringify(after)}`);
+  const pub = await pubGet(link.data.token);
+  if (pub.status === 200) assert(!JSON.stringify(pub.body).includes(kept.code), 'public link still lists it');
+  assert(allowCount() === before + 6, `allow-deletes ${before} -> ${allowCount()}`);
+});
+
+check('delete for good: owner deleting the only photo deletes the design (404 after); unarchive of a deleted design is 404', async () => {
+  await dfFixtures();
+  const one = await dfDesign(1);
+  const r = await send(E.owner, 'DELETE', `/media/${one.media[0]}`);
+  assert(r.status === 200 && r.data.deleted === true && r.data.design_archived === true && r.data.design_deleted === true && r.data.bytes_freed === 3000, `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(allGone(one.paths), 'files left');
+  assert((await get(E.owner, `/designs/${one.id}`)).status === 404, 'design still readable');
+  const un = await send(E.owner, 'POST', `/designs/${one.id}/unarchive`);
+  assert(un.status === 404 && un.body.message === "We couldn't find that design.", `unarchive ${un.status} ${JSON.stringify(un.body)}`);
+  const two = await dfDesign(2);
+  const p = await send(E.owner, 'DELETE', `/media/${two.media[0]}`);
+  assert(p.status === 200 && p.data.design_deleted === false && p.data.design_archived === false, `not last ${JSON.stringify(p.body)}`);
+  assert((await get(E.owner, `/designs/${two.id}`)).status === 200, 'design should remain');
+});
+
+check('delete for good: a manager removing a flagged only photo deletes the design (404 after)', async () => {
+  await dfFixtures();
+  const db = await getDb();
+  const keep = await dfDesign(1);
+  const one = await dfDesign(1);
+  await db.prepare('UPDATE gallery_media SET near_duplicate_of = ? WHERE id = ?').run(keep.media[0], one.media[0]);
+  const r = await send(E.manager, 'DELETE', `/media/${one.media[0]}`);
+  assert(r.status === 200 && r.data.design_deleted === true, `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(allGone(one.paths), 'files left');
+  assert((await get(E.owner, `/designs/${one.id}`)).status === 404, 'design still readable');
+});
+
+check('delete for good: backup-status carries a numeric gallery_bytes', async () => {
+  await dfFixtures();
+  const r = await send(E.owner, 'GET', '/backup-status');
+  assert(r.status === 200 && typeof r.data.gallery_bytes === 'number' && r.data.gallery_bytes > 0, `got ${JSON.stringify(r.body)}`);
+});
+
+check('delete for good: noteDeletedFiles treats a missing or junk file as 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'petal-allow-'));
+  const old = process.env.UPLOADS_DIR;
+  process.env.UPLOADS_DIR = dir;
+  try {
+    gm.noteDeletedFiles(3);
+    assert(fs.readFileSync(path.join(dir, '.backup-allow-deletes'), 'utf8') === '3', 'missing file');
+    fs.writeFileSync(path.join(dir, '.backup-allow-deletes'), 'junk');
+    gm.noteDeletedFiles(2);
+    assert(fs.readFileSync(path.join(dir, '.backup-allow-deletes'), 'utf8') === '2', 'junk file');
+    gm.noteDeletedFiles(4);
+    assert(fs.readFileSync(path.join(dir, '.backup-allow-deletes'), 'utf8') === '6', 'adds up');
+  } finally {
+    if (old === undefined) delete process.env.UPLOADS_DIR; else process.env.UPLOADS_DIR = old;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+check('delete for good: backup script allows 1000 + N deletes and takes N off after a good run', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'petal-bk16-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'uploads', 'gallery'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'uploads', 'gallery', 'a.txt'), 'photo');
+    fs.mkdirSync(path.join(tmp, 'bin'));
+    const argsFile = path.join(tmp, 'args.txt');
+    // stub rclone: records its arguments, and adds 2 to the count mid-sync (a delete during the sync)
+    fs.writeFileSync(path.join(tmp, 'bin', 'rclone'), `#!/bin/bash\necho "$@" > "${argsFile}"\ncur=$(cat "${path.join(tmp, 'uploads', '.backup-allow-deletes')}" 2>/dev/null || echo 0)\necho $((cur + 2)) > "${path.join(tmp, 'uploads', '.backup-allow-deletes')}"\n`, { mode: 0o755 });
+    const run = () => require('child_process').spawnSync('bash', [bkScript], { encoding: 'utf8', env: { ...process.env, UPLOADS_DIR: path.join(tmp, 'uploads'), RCLONE_REMOTE: path.join(tmp, 'dest'), PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}` } });
+    const af = path.join(tmp, 'uploads', '.backup-allow-deletes');
+    fs.writeFileSync(af, '40\n');
+    let r = run();
+    assert(r.status === 0, `exit ${r.status} ${r.stderr}`);
+    const a = fs.readFileSync(argsFile, 'utf8');
+    assert(a.includes('--max-delete 1040') && a.includes('--exclude .backup-allow-deletes'), `args ${a}`);
+    assert(fs.readFileSync(af, 'utf8').trim() === '2', `after ${fs.readFileSync(af, 'utf8')}`);
+    fs.rmSync(af);
+    r = run();
+    assert(r.status === 0 && fs.readFileSync(argsFile, 'utf8').includes('--max-delete 1000'), 'missing file counts as 0');
+    fs.writeFileSync(af, 'abc');
+    r = run();
+    assert(r.status === 0 && fs.readFileSync(argsFile, 'utf8').includes('--max-delete 1000'), 'junk counts as 0');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 h.run({
   cleanup: async () => {
+    if (DF.ready) {
+      if (DF.allowBackup === null) fs.rmSync(DF.allowFile, { force: true }); else fs.writeFileSync(DF.allowFile, DF.allowBackup);
+      for (const r of DF.files) fs.rmSync(path.join(UPLOADS, r), { force: true });
+    }
     const db = await getDb();
     for (const id of O.saleIds) {
       await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(id).catch(() => {});

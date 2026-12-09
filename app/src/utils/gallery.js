@@ -97,6 +97,32 @@ export const archiveConfirm = (n) => ({
   message: 'They stop showing in the gallery and in links. You can bring them back from the Archived filter.',
 });
 
+// Delete for good (owner only).
+export function formatBytes(n) {
+  if (n === null || n === undefined || typeof n !== 'number' || !Number.isFinite(n)) return '';
+  const MB = 1024 * 1024;
+  // Under 0.1 MB the MB figure would read 0.0 MB, so small sizes show in KB.
+  if (n < 0.1 * MB) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  if (n < MB) return `${(n / MB).toFixed(1)} MB`;
+  if (Math.round(n / MB) < 1024) return `${Math.round(n / MB)} MB`;
+  return `${(n / (1024 * MB)).toFixed(1)} GB`;
+}
+export const deletePhotoConfirm = (code, isLast) => ({
+  title: 'Delete this photo for good?',
+  message: isLast
+    ? `This is the last photo of ${code}, so ${code} is deleted too. It cannot be undone.`
+    : 'It will be removed from the shop server. It cannot be undone.',
+});
+export const deleteForeverConfirm = (n, code) => ({
+  title: n === 1 ? `Delete ${code} for good?` : `Delete ${n} designs for good?`,
+  message: 'All photos and videos are removed from the shop server. Past orders keep the code. It cannot be undone.',
+});
+export const photoFreedCopy = (bytes) => (typeof bytes === 'number' && bytes > 0 ? `Photo deleted. Freed ${formatBytes(bytes)}.` : 'Photo deleted.');
+export const freedCopy = (n, bytes) => {
+  const freed = typeof bytes === 'number' && bytes > 0 ? ` Freed ${formatBytes(bytes)}.` : '';
+  return `Deleted ${n} ${n === 1 ? 'design' : 'designs'}.${freed}`;
+};
+
 // Typed fields of the design Edit block, filled from the design.
 const asText = (v) => (v === null || v === undefined ? '' : String(v));
 export function designEditForm(design) {
