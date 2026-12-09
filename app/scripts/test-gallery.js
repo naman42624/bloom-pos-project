@@ -290,6 +290,8 @@ test('formatBytes', () => {
   assert.strictEqual(g.formatBytes(null), '');
   assert.strictEqual(g.formatBytes('x'), '');
   assert.strictEqual(g.formatBytes(0.4 * 1024 * 1024), '0.4 MB');
+  assert.strictEqual(g.formatBytes(45 * 1024), '45 KB');
+  assert.strictEqual(g.formatBytes(100), '1 KB');
   assert.strictEqual(g.formatBytes(120 * 1024 * 1024), '120 MB');
   assert.strictEqual(g.formatBytes(3.2 * 1024 * 1024 * 1024), '3.2 GB');
 });

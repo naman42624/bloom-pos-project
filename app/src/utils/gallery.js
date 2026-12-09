@@ -101,6 +101,8 @@ export const archiveConfirm = (n) => ({
 export function formatBytes(n) {
   if (n === null || n === undefined || typeof n !== 'number' || !Number.isFinite(n)) return '';
   const MB = 1024 * 1024;
+  // Under 0.1 MB the MB figure would read 0.0 MB, so small sizes show in KB.
+  if (n < 0.1 * MB) return `${Math.max(1, Math.round(n / 1024))} KB`;
   if (n < MB) return `${(n / MB).toFixed(1)} MB`;
   if (Math.round(n / MB) < 1024) return `${Math.round(n / MB)} MB`;
   return `${(n / (1024 * MB)).toFixed(1)} GB`;
