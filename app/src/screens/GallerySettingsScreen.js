@@ -130,7 +130,7 @@ function TagRow({ tag, onRename, onDelete }) {
   if (editing) {
     return (
       <View style={styles.tagRow}>
-        <View style={styles.row}>
+        <View style={styles.tagLine}>
           <TextInput
             style={[styles.input, { flex: 1 }]}
             value={name}
@@ -147,7 +147,7 @@ function TagRow({ tag, onRename, onDelete }) {
     );
   }
   return (
-    <View style={[styles.tagRow, styles.row]}>
+    <View style={[styles.tagRow, styles.tagLine]}>
       <Text style={styles.tagName}>{tag.name}</Text>
       <Text style={styles.tagCount}>{tag.design_count}</Text>
       <IconBtn name="create-outline" label={`Rename tag ${tag.name}`} onPress={() => setEditing(true)} />
@@ -485,7 +485,8 @@ const styles = StyleSheet.create({
   inputDisabled: { backgroundColor: Colors.surfaceAlt, opacity: 0.6 },
   arrows: { flexDirection: 'row', marginLeft: Spacing.xs },
   iconBtn: { ...TouchTarget, justifyContent: 'center', alignItems: 'center' },
-  tagRow: { paddingVertical: Spacing.xs, alignItems: 'center' },
+  tagRow: { paddingVertical: Spacing.xs },
+  tagLine: { flexDirection: 'row', alignItems: 'center' },
   tagName: { flex: 1, fontSize: FontSize.md, color: Colors.text },
   tagCount: { fontSize: FontSize.sm, color: Colors.textSecondary, marginRight: Spacing.xs },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
