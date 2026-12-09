@@ -113,7 +113,9 @@ async function galleryDiskUsage() {
       if (top && e.name === 'tmp') continue;
       const p = path.join(dir, e.name);
       if (e.isDirectory()) await walk(p, false);
-      else if (e.isFile()) { bytes += (await fs.promises.stat(p)).size; files += 1; }
+      else if (e.isFile()) {
+        try { bytes += (await fs.promises.stat(p)).size; files += 1; } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      }
     }
   };
   await walk(GALLERY_DIR, true);

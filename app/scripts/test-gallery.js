@@ -293,6 +293,13 @@ test('formatBytes', () => {
   assert.strictEqual(g.formatBytes(120 * 1024 * 1024), '120 MB');
   assert.strictEqual(g.formatBytes(3.2 * 1024 * 1024 * 1024), '3.2 GB');
 });
+test('formatBytes never shows 1024 MB; photoFreedCopy', () => {
+  assert.strictEqual(g.formatBytes(1023.6 * 1024 * 1024), '1.0 GB');
+  assert.strictEqual(g.formatBytes(1023.4 * 1024 * 1024), '1023 MB');
+  assert.strictEqual(g.photoFreedCopy(3 * 1024 * 1024), 'Photo deleted. Freed 3 MB.');
+  assert.strictEqual(g.photoFreedCopy(0), 'Photo deleted.');
+  assert.strictEqual(g.photoFreedCopy(null), 'Photo deleted.');
+});
 test('delete for good copy', () => {
   assert.deepStrictEqual(g.deletePhotoConfirm('TR-9', true), { title: 'Delete this photo for good?', message: 'This is the last photo of TR-9, so TR-9 is deleted too. It cannot be undone.' });
   assert.strictEqual(g.deletePhotoConfirm('TR-9', false).message, 'It will be removed from the shop server. It cannot be undone.');

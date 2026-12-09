@@ -1417,7 +1417,7 @@ check('delete for good: owner removes an archived design, files, tags, link entr
   assert(gc.status === 404, `owner get by code ${gc.status}`);
   const gm2 = await get(E.owner, `/designs/${encodeURIComponent(`ZF${runTag}-m`)}`);
   assert(gm2.status === 404, `merged-away code ${gm2.status}`);
-  const arch = await get(E.owner, '/designs?archived=1&limit=120');
+  const arch = await get(E.owner, `/designs?archived=1&q=${encodeURIComponent(kept.code)}&limit=120`);
   assert(arch.status === 200 && !arch.data.some((x) => x.id === kept.id), 'still in archived list');
   const after = await db.prepare('SELECT id, gallery_design_id, unit_price FROM sale_items WHERE id = ?').get(line.id);
   assert(after && after.gallery_design_id === kept.id && Number(after.unit_price) === Number(line.unit_price), `sale line changed ${JSON.stringify(after)}`);
@@ -1439,6 +1439,18 @@ check('delete for good: owner deleting the only photo deletes the design (404 af
   const p = await send(E.owner, 'DELETE', `/media/${two.media[0]}`);
   assert(p.status === 200 && p.data.design_deleted === false && p.data.design_archived === false, `not last ${JSON.stringify(p.body)}`);
   assert((await get(E.owner, `/designs/${two.id}`)).status === 200, 'design should remain');
+});
+
+check('delete for good: a manager removing a flagged only photo deletes the design (404 after)', async () => {
+  await dfFixtures();
+  const db = await getDb();
+  const keep = await dfDesign(1);
+  const one = await dfDesign(1);
+  await db.prepare('UPDATE gallery_media SET near_duplicate_of = ? WHERE id = ?').run(keep.media[0], one.media[0]);
+  const r = await send(E.manager, 'DELETE', `/media/${one.media[0]}`);
+  assert(r.status === 200 && r.data.design_deleted === true, `got ${r.status} ${JSON.stringify(r.body)}`);
+  assert(allGone(one.paths), 'files left');
+  assert((await get(E.owner, `/designs/${one.id}`)).status === 404, 'design still readable');
 });
 
 check('delete for good: backup-status carries a numeric gallery_bytes', async () => {

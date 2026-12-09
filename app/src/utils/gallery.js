@@ -102,7 +102,7 @@ export function formatBytes(n) {
   if (n === null || n === undefined || typeof n !== 'number' || !Number.isFinite(n)) return '';
   const MB = 1024 * 1024;
   if (n < MB) return `${(n / MB).toFixed(1)} MB`;
-  if (n < 1024 * MB) return `${Math.round(n / MB)} MB`;
+  if (Math.round(n / MB) < 1024) return `${Math.round(n / MB)} MB`;
   return `${(n / (1024 * MB)).toFixed(1)} GB`;
 }
 export const deletePhotoConfirm = (code, isLast) => ({
@@ -115,6 +115,7 @@ export const deleteForeverConfirm = (n, code) => ({
   title: n === 1 ? `Delete ${code} for good?` : `Delete ${n} designs for good?`,
   message: 'All photos and videos are removed from the shop server. Past orders keep the code. It cannot be undone.',
 });
+export const photoFreedCopy = (bytes) => (typeof bytes === 'number' && bytes > 0 ? `Photo deleted. Freed ${formatBytes(bytes)}.` : 'Photo deleted.');
 export const freedCopy = (n, bytes) => {
   const freed = typeof bytes === 'number' && bytes > 0 ? ` Freed ${formatBytes(bytes)}.` : '';
   return `Deleted ${n} ${n === 1 ? 'design' : 'designs'}.${freed}`;

@@ -10,7 +10,7 @@ import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS,
-  designEditForm, designEditBody, deletePhotoConfirm, deleteForeverConfirm, freedCopy,
+  designEditForm, designEditBody, deletePhotoConfirm, deleteForeverConfirm, freedCopy, photoFreedCopy,
 } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
@@ -279,6 +279,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
       try {
         const res = await api.galleryDeleteMedia(current.id);
         markGalleryDirty();
+        showAlert('Deleted', photoFreedCopy(res && res.data && res.data.bytes_freed));
         if (res && res.data && res.data.design_deleted) { navigation.goBack(); return; }
         setIndex(0);
         await load();
