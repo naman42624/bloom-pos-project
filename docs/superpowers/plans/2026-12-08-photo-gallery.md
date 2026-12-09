@@ -640,7 +640,7 @@
 
 ---
 
-## Addendum — Task 16: Delete for good (spec §15)
+### Task 16: Delete for good (addendum, spec §15)
 
 **Files:**
 - Modify: `server/config/database.js`. Add `ensureColumn('gallery_designs', 'deleted_at', 'TIMESTAMP')` next to the other gallery patches.
