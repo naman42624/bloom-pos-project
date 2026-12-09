@@ -4,6 +4,7 @@ const { body, validationResult } = require('express-validator');
 const { getDb } = require('../config/database');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
+const { normalizeWhatsapp } = require('../utils/gallery-phone');
 const { clearTimezoneCache } = require('../utils/time');
 const { readGstSettings, cleanHsn } = require('../utils/gst-settings');
 const { cleanPrefix, assertBillPrefixFree, assertBillPrefixChangeAllowed } = require('../utils/invoice-number');
@@ -179,6 +180,24 @@ router.put(
           const blocked = await helperCashOut(adb);
           if (blocked) return res.status(409).json({ success: false, message: blocked });
         }
+      }
+
+      // Gallery: the shop WhatsApp number (stored as digits with the country
+      // code, or empty to clear it) and the default link life in days.
+      if (Object.prototype.hasOwnProperty.call(settings, 'gallery_whatsapp_number')) {
+        const raw = String(settings.gallery_whatsapp_number == null ? '' : settings.gallery_whatsapp_number).trim();
+        if (raw === '') {
+          settings.gallery_whatsapp_number = '';
+        } else {
+          const phone = normalizeWhatsapp(raw);
+          if (!phone) return res.status(400).json({ success: false, message: "Type the shop's WhatsApp number with 10 digits, or with the country code." });
+          settings.gallery_whatsapp_number = phone;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(settings, 'gallery_link_default_days')) {
+        const v = String(settings.gallery_link_default_days == null ? '' : settings.gallery_link_default_days).trim();
+        if (!['7', '30', '90', '0'].includes(v)) return res.status(400).json({ success: false, message: 'Pick 7, 30 or 90 days, or never.' });
+        settings.gallery_link_default_days = v;
       }
 
       // Riders must add a km reading to clock in and out: only off or on.

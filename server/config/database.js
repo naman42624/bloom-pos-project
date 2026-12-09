@@ -1813,6 +1813,121 @@ function ensureCompatibilityColumns() {
     }
   }
 
+  // Photo gallery (2026-12-08), all additive. Created_by stays a plain INTEGER
+  // like the neighbouring tables. cover_media_id has no foreign key so the
+  // designs and media tables do not point at each other.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_types (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(60) NOT NULL,
+      code_prefix VARCHAR(10) UNIQUE NOT NULL,
+      next_number INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER DEFAULT 0,
+      is_active INTEGER DEFAULT 1
+    )
+  `);
+  {
+    const galleryTypes = [['Tray', 'TR', 1], ['Balloon', 'BL', 2], ['Rose bouquet', 'BQ', 3], ['Car decoration', 'CR', 4], ['Jaimala', 'JM', 5], ['Other', 'OT', 6]];
+    for (const [name, prefix, order] of galleryTypes) {
+      runPsql(`INSERT INTO gallery_types (name, code_prefix, next_number, sort_order) VALUES (${quoteLiteral(name)}, ${quoteLiteral(prefix)}, 1, ${order}) ON CONFLICT (code_prefix) DO NOTHING`);
+    }
+  }
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_designs (
+      id SERIAL PRIMARY KEY,
+      type_id INTEGER NOT NULL REFERENCES gallery_types(id),
+      code VARCHAR(20) UNIQUE NOT NULL,
+      title TEXT,
+      cover_media_id INTEGER,
+      is_best INTEGER DEFAULT 0,
+      price_min NUMERIC(10,2),
+      price_max NUMERIC(10,2),
+      price_note TEXT,
+      share_count INTEGER DEFAULT 0,
+      merged_into_id INTEGER,
+      archived_at TIMESTAMP,
+      created_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_media (
+      id SERIAL PRIMARY KEY,
+      design_id INTEGER NOT NULL REFERENCES gallery_designs(id) ON DELETE CASCADE,
+      kind VARCHAR(10) NOT NULL CHECK (kind IN ('photo','video')),
+      sort_order INTEGER DEFAULT 0,
+      hq_path TEXT,
+      display_path TEXT,
+      thumb_path TEXT,
+      poster_path TEXT,
+      video_path TEXT,
+      share_path TEXT,
+      sha256 VARCHAR(64) UNIQUE NOT NULL,
+      phash VARCHAR(16),
+      width INTEGER,
+      height INTEGER,
+      bytes BIGINT,
+      duration_seconds NUMERIC(8,2),
+      taken_at TIMESTAMP,
+      uploaded_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      near_duplicate_of INTEGER
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_tags (
+      id SERIAL PRIMARY KEY,
+      tag_group VARCHAR(20) NOT NULL,
+      name VARCHAR(60) NOT NULL
+    )
+  `);
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_tags_group_name ON gallery_tags (tag_group, LOWER(name))');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_design_tags (
+      design_id INTEGER NOT NULL REFERENCES gallery_designs(id) ON DELETE CASCADE,
+      tag_id INTEGER NOT NULL REFERENCES gallery_tags(id) ON DELETE CASCADE,
+      PRIMARY KEY (design_id, tag_id)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_links (
+      id SERIAL PRIMARY KEY,
+      token VARCHAR(64) UNIQUE NOT NULL,
+      title TEXT,
+      created_by INTEGER,
+      expires_at TIMESTAMP,
+      disabled_at TIMESTAMP,
+      view_count INTEGER DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_link_designs (
+      link_id INTEGER NOT NULL REFERENCES gallery_links(id) ON DELETE CASCADE,
+      design_id INTEGER NOT NULL REFERENCES gallery_designs(id) ON DELETE CASCADE,
+      sort_order INTEGER DEFAULT 0,
+      PRIMARY KEY (link_id, design_id)
+    )
+  `);
+  ensureColumn('sale_items', 'gallery_design_id', 'INTEGER');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_type ON gallery_designs (type_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_merged ON gallery_designs (merged_into_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_media_design ON gallery_media (design_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_design_tags_tag ON gallery_design_tags (tag_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_link_designs_link ON gallery_link_designs (link_id)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_sale_items_gallery_design ON sale_items (gallery_design_id)');
+  {
+    const gallerySettings = [
+      ['gallery_whatsapp_number', '', 'Shop WhatsApp number used by the gallery Ask price button'],
+      ['gallery_link_default_days', '30', 'Days a gallery link stays open by default'],
+      ['gallery_min_free_disk_mb', '2048', 'Gallery uploads stop when free disk space is below this many MB'],
+    ];
+    for (const [k, v, d] of gallerySettings) {
+      runPsql(`INSERT INTO settings (key, value, description) VALUES (${quoteLiteral(k)}, ${quoteLiteral(v)}, ${quoteLiteral(d)}) ON CONFLICT (key) DO NOTHING`);
+    }
+  }
+
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
 }

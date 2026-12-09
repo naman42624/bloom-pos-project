@@ -24,6 +24,7 @@ import HelperJoinQRScreen from '../screens/HelperJoinQRScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import QuickSaleTilesScreen from '../screens/QuickSaleTilesScreen';
+import GallerySettingsScreen from '../screens/GallerySettingsScreen';
 import BillSettingsScreen from '../screens/BillSettingsScreen';
 import ReminderSettingsScreen from '../screens/ReminderSettingsScreen';
 import DataManagementScreen from '../screens/DataManagementScreen';
@@ -136,6 +137,11 @@ import HelperMySalesScreen from '../screens/helper/MySalesScreen';
 import NotificationBell from '../components/NotificationBell';
 import SwitchUserButton from '../components/SwitchUserButton';
 import HeaderActions from '../components/HeaderActions';
+import GalleryScreen from '../screens/GalleryScreen';
+import GalleryDesignScreen from '../screens/GalleryDesignScreen';
+import GalleryUploadScreen from '../screens/GalleryUploadScreen';
+import GalleryShowScreen from '../screens/GalleryShowScreen';
+import GalleryLinksScreen from '../screens/GalleryLinksScreen';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Colors, FontSize, Spacing } from '../constants/theme';
@@ -212,10 +218,15 @@ function DashboardStack() {
         component={DashComponent}
         options={({ navigation }) => ({
           title: useV2 ? 'Dashboard V2' : 'Dashboard',
-          headerRight: () => <HeaderActions navigation={navigation} />,
+          headerRight: () => <HeaderActions navigation={navigation} showGallery />,
         })}
       />
       <Stack.Screen name="Notifications" component={NotificationCenterScreen} options={{ title: 'Notifications' }} />
+      <Stack.Screen name="Gallery" component={GalleryScreen} options={{ title: 'Design Gallery' }} />
+      <Stack.Screen name="GalleryDesign" component={GalleryDesignScreen} options={{ title: 'Design' }} />
+      <Stack.Screen name="GalleryUpload" component={GalleryUploadScreen} options={{ title: 'Upload Photos' }} />
+      <Stack.Screen name="GalleryLinks" component={GalleryLinksScreen} options={{ title: 'Customer Links' }} />
+      <Stack.Screen name="GalleryShow" component={GalleryShowScreen} options={{ headerShown: false, presentation: 'fullScreenModal' }} />
       <Stack.Screen name="SaleDrafts" component={SaleDraftsScreen} options={{ title: 'Saved Drafts' }} />
       <Stack.Screen name="SaleDetail" component={SaleDetailScreen} options={{ title: 'Sale Details' }} />
       <Stack.Screen name="AddPayment" component={AddPaymentScreen} options={{ title: 'Record Payment' }} />
@@ -384,6 +395,7 @@ function ProfileStack() {
       />
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
+      <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="ExpenseItem" component={ExpenseItemScreen} options={{ title: 'Expense item' }} />
@@ -624,6 +636,7 @@ function MoreStack() {
       <Stack.Screen name="SortExpenses" component={SortExpensesScreen} options={{ title: 'Sort older entries' }} />
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
+      <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="DataManagement" component={DataManagementScreen} options={{ title: 'Data Management' }} />

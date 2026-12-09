@@ -7,6 +7,8 @@ import RootNavigator from './src/navigation/RootNavigator';
 import TrackingScreen from './src/screens/TrackingScreen';
 import SlipScreen from './src/screens/SlipScreen';
 import OrderRequestScreen from './src/screens/OrderRequestScreen';
+import GalleryLinkPageScreen from './src/screens/GalleryLinkPageScreen';
+import { galleryTokenFromPath } from './src/utils/gallery';
 import PricePageScreen from './src/screens/PricePageScreen';
 import PrivacyScreen from './src/screens/PrivacyScreen';
 import { isPrivacyPath } from './src/content/privacyPolicy';
@@ -61,6 +63,13 @@ function getPriceCode() {
   return match ? match[1] : null;
 }
 
+// Web-only: a customer opens a design-gallery link (/g/<token>) from a WhatsApp
+// message, with no login.
+function getGalleryToken() {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return null;
+  return galleryTokenFromPath(window.location.pathname);
+}
+
 // Web-only: a helper opens the owner's one-time join link on their own phone
 // (spec §8.3). Unlike the pages above it needs AuthProvider (setting the PIN
 // signs them in), but not RootNavigator.
@@ -89,6 +98,11 @@ function AppContent() {
   // Web-only: the public privacy page (Play listing link). Checked first.
   if (Platform.OS === 'web' && typeof window !== 'undefined' && isPrivacyPath(window.location.pathname)) {
     return <PrivacyScreen />;
+  }
+
+  const galleryToken = getGalleryToken();
+  if (galleryToken) {
+    return <GalleryLinkPageScreen token={galleryToken} />;
   }
 
   const priceCode = getPriceCode();

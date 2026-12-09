@@ -28,6 +28,9 @@ import OccasionPicker from '../components/OccasionPicker';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
+import GalleryPickerSheet from '../components/GalleryPickerSheet';
+import { galleryLine } from '../utils/galleryLine';
+import { canSellGallery } from '../utils/gallery';
 import SizeOrPriceSheet from '../components/scan/SizeOrPriceSheet';
 import { unlockAudio } from '../components/scan/scanFeedback';
 import SavedAsNote from '../components/SavedAsNote';
@@ -689,6 +692,17 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setItems((prev) => [...prev, blankLine()]);
   };
 
+  // "From gallery": a design becomes a line with no price yet. A lone empty
+  // line is replaced rather than left sitting above it.
+  const [showGalleryPicker, setShowGalleryPicker] = useState(false);
+  const addGalleryDesign = (design) => {
+    setShowGalleryPicker(false);
+    setItems((prev) => {
+      const line = galleryLine(blankLine, design);
+      return prev.length === 1 && isBlankLine(prev[0]) ? [line] : [...prev, line];
+    });
+  };
+
   // Add from existing product (product picker, also Scan's "Find by name").
   // The full product is loaded first (GET /products/:id carries the BOM and
   // the sizes). A product with sizes or a typed price asks the same question
@@ -1251,9 +1265,10 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   useEffect(() => {
     const token = route.params?.newOnlineOrder || route.params?.prefillRequestToken;
     const req = route.params?.prefillRequest || null;
+    const design = route.params?.prefillDesign || null;
     if (!token || requestAppliedRef.current === token) return;
     requestAppliedRef.current = token;
-    navigation.setParams({ newOnlineOrder: undefined, prefillRequest: undefined, prefillRequestToken: undefined });
+    navigation.setParams({ newOnlineOrder: undefined, prefillRequest: undefined, prefillRequestToken: undefined, prefillDesign: undefined });
     (async () => {
       checkoutModeRef.current = 'online';
       setCheckoutMode('online');
@@ -1265,6 +1280,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       } else {
         resetForm();
       }
+      if (design) setItems([galleryLine(blankLine, design)]);
       if (!req) return;
 
       const v = requestToForm(req);
@@ -1597,6 +1613,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         special_instructions: item.special_instructions || '',
         image_url: item.image_url || '',
         fulfill_from_stock: item.fulfill_from_stock || false,
+        gallery_design_id: item.gallery_design_id || null,
       }));
 
       const { discountAmount, delivery, finalTotal: finalGrandTotal } = totals;
@@ -2448,6 +2465,18 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             </TouchableOpacity>
           </View>
 
+          {canSellGallery(user?.role) && (
+            <TouchableOpacity
+              style={styles.fromGalleryBtn}
+              onPress={() => setShowGalleryPicker(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Add an item from the design gallery"
+            >
+              <Ionicons name="images-outline" size={20} color={Colors.primary} />
+              <Text style={styles.fromGalleryText}>From gallery</Text>
+            </TouchableOpacity>
+          )}
+
           {items.length === 0 && (
             <View style={styles.emptyItems}>
               <Ionicons name="gift-outline" size={48} color={Colors.textLight} />
@@ -3129,6 +3158,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         </View>
       </Modal>
 
+      <GalleryPickerSheet visible={showGalleryPicker} onClose={() => setShowGalleryPicker(false)} onPick={addGalleryDesign} />
+
       {/* ── Scan to add ── */}
       <ScanAddModal
         visible={showScan}
@@ -3473,6 +3504,11 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primary, paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm, borderRadius: BorderRadius.md,
   },
+  fromGalleryBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 44,
+    marginBottom: Spacing.sm, borderWidth: 1, borderColor: Colors.primary, borderRadius: BorderRadius.md,
+  },
+  fromGalleryText: { color: Colors.primary, fontWeight: '700', fontSize: FontSize.sm },
   addItemBtnText: { color: Colors.white, fontWeight: '700', fontSize: FontSize.sm },
   scanBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 4, minHeight: 44,

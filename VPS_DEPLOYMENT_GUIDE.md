@@ -362,6 +362,36 @@ sudo chmod +x /usr/local/bin/bloomcart-backup.sh
 (crontab -l 2>/dev/null; echo "0 2 * * * /usr/local/bin/bloomcart-backup.sh") | crontab -
 ```
 
+#### Uploads backup (photos, voice notes, gallery)
+
+The database dump above does **not** include uploaded files. Everything in `server/uploads/` (gallery photos and videos, voice notes, item photos) lives only on this server unless you copy it off. `server/scripts/backup-uploads.sh` does a nightly `rclone sync` of that folder to a remote bucket.
+
+1. Install rclone:
+   ```bash
+   sudo apt install rclone
+   ```
+2. Configure a Backblaze B2 remote (run as the same Linux user that runs the cron job):
+   ```bash
+   rclone config     # n) New remote, name it b2, type "Backblaze B2", paste the key id and key
+   ```
+   In Backblaze, create an **application key limited to one bucket** (not the master key), so a stolen key cannot touch anything else. Use placeholders below, never paste real keys into this file.
+3. Tell the script where to copy to, in `server/.env` or in the crontab's environment:
+   ```
+   RCLONE_REMOTE=b2:YOUR_BUCKET_NAME/petal-uploads
+   ```
+   Without it the script stops with a message and writes nothing.
+4. Schedule it nightly at 02:30, with output logged. Cron does not read `server/.env`, so the line sets the variable itself:
+   ```bash
+   (crontab -l 2>/dev/null; echo '30 2 * * * RCLONE_REMOTE=b2:YOUR_BUCKET_NAME/petal-uploads /var/www/bloomcart/server/scripts/backup-uploads.sh >> /var/log/petal-uploads-backup.log 2>&1') | crontab -
+   ```
+   Run it once by hand first and check the log: `RCLONE_REMOTE=... server/scripts/backup-uploads.sh`.
+5. The script writes the time to `server/uploads/.backup-ok` only when rclone succeeds. The owner sees it as "Photos last backed up" in Settings → Gallery (`GET /api/gallery/backup-status`). If that date stops moving, the backup is failing: read `/var/log/petal-uploads-backup.log`. The file is not served publicly.
+6. **Restore** (new server or lost files):
+   ```bash
+   rclone copy "$RCLONE_REMOTE" server/uploads
+   ```
+   This is a plain `copy`, so it never deletes anything already on the server. Restore the database dump too, because gallery rows point at these files.
+
 ### 12.3 Monitoring checks
 
 - `pm2 status`
@@ -543,6 +573,60 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
    }
    ```
    Small files work without this block. Time one big import on the VPS before the owner's first real file, or split files to about 3,000 rows. Deploy the server before the app.
+
+2e. **Photo gallery (added 2026-12-08).** Staff open `<PUBLIC_APP_URL>/g/<token>` links, so the gallery needs the following on the VPS.
+   - **`/g/` SPA fallback.** `/g/` needs the same SPA fallback as `/track/` and `/slip/`. Put this block in the step 2 server block (the one serving the web build). Do not leave `/g/` to a catch-all that proxies to Express: that 404s it, exactly as it does `/track/`. Express only has `/api/gallery-public/*`:
+     ```nginx
+     location /g/ { try_files $uri /index.html; }   # customer gallery link page
+     ```
+   - **Upload limits.** Photos and videos are up to about 100 MB. In whichever server block serves the API (the `/api/` block above, or §9's), add before the generic `/api/` block:
+     ```nginx
+     location /api/gallery/upload {
+         client_max_body_size 110m;
+         proxy_read_timeout 180s;
+         proxy_send_timeout 180s;
+         proxy_pass http://127.0.0.1:3001;
+         proxy_http_version 1.1;
+         proxy_set_header Host $host;
+         proxy_set_header X-Real-IP $remote_addr;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+         proxy_set_header X-Forwarded-Proto $scheme;
+     }
+     ```
+     Without it Nginx refuses anything over 1 MB with a 413 and the app shows a generic upload error.
+   - **Font for the stamped codes.** The design code printed on shared images needs DejaVu Sans:
+     ```bash
+     sudo apt install fonts-dejavu-core
+     ```
+   - **Disk.** Originals, display sizes and videos pile up. Check `df -h` and keep about 10 GB free before go-live (the app warns staff and refuses uploads when free space falls under the `gallery_min_free_disk_mb` setting, 2048 MB by default).
+   - **`sharp` binary.** `npm install` (or `npm ci --omit=dev`) in `server/` downloads sharp's prebuilt linux-x64 binary, so the VPS needs outbound internet during install and no compiler. Check it loaded:
+     ```bash
+     cd server && node -e "require('sharp'); console.log('sharp ok')"
+     ```
+   - **Node 20.9.0 or newer.** `sharp` 0.35 needs it; on an older Node, `require('sharp')` fails and every upload breaks. Check:
+     ```bash
+     node -v    # must print v20.9.0 or higher
+     ```
+   - **`ffmpeg` binary (videos and voice notes).** `ffmpeg-static` fetches it in an install script (see the note in §6.2). Without it, video uploads fail. Check the file is really there:
+     ```bash
+     cd server && node -e "const p=require('ffmpeg-static');require('fs').accessSync(p);console.log(p)"
+     ```
+     It must print a path. An error means the binary is missing: run `npm install-scripts approve ffmpeg-static` (npm 11+) and install again.
+   - **`/uploads/` must reach Express.** Every gallery photo, thumbnail, video and stamped share copy is served by Express at `/uploads/...` on the API's origin. If the app and the API share one domain, the web-build server block's SPA catch-all would answer `/uploads/...` with `index.html` and every photo would show blank. Add, next to the `/api/` block:
+     ```nginx
+     location /uploads/ {
+         client_max_body_size 1m;
+         proxy_pass http://127.0.0.1:3001;
+         proxy_set_header Host $host;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+         proxy_set_header X-Forwarded-Proto $scheme;
+     }
+     ```
+     This makes everything under server/uploads (expense bills, voice notes) reachable on this domain too, as it already is on the API domain.
+     Check: open any photo URL from the gallery (`https://<domain>/uploads/gallery/<file>.jpg`) and it must show the picture, not the app.
+   - **`PUBLIC_APP_URL` must be set** to the public web origin. Without it the app refuses to make gallery links ("Links can't be made until the shop's web address is set").
+   - **Deploy order: server first, then the app.** A newer app against an older server has no `/api/gallery` routes.
+   - **Back up the uploads** (§12.2, "Uploads backup"). The gallery's photos exist nowhere else.
 
 3. **Re-verify after wiring this up**, the same way the original tracking-page plan's own testing section (`docs/superpowers/specs/2026-09-11-customer-tracking-page-design.md` §7) verified it locally: open a real `tracking_url` in a private/incognito browser tab against the *production* domain, confirm it renders `TrackingScreen.js` and never touches the login screen, confirm an invalid token shows the friendly not-found state, confirm the Share Tracking Link button's WhatsApp message opens a link that actually resolves to the tracking page rather than a 404.
 

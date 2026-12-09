@@ -1,5 +1,9 @@
 import React from 'react';
-import { View } from 'react-native';
+import { View, TouchableOpacity } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useAuth } from '../context/AuthContext';
+import { canBrowseGallery } from '../utils/gallery';
+import { Colors } from '../constants/theme';
 import NotificationBell from './NotificationBell';
 import SwitchUserButton from './SwitchUserButton';
 
@@ -12,9 +16,22 @@ import SwitchUserButton from './SwitchUserButton';
 // that isn't a shared-device staff role (see its own file), so this is
 // always safe to render everywhere the bell shows, not just on screens a
 // staff member happens to reach.
-export default function HeaderActions({ navigation }) {
+export default function HeaderActions({ navigation, showGallery = false }) {
+  const { user } = useAuth();
+  // Gallery button: only where the screen says so (the Dashboard) and only for gallery roles.
+  const gallery = showGallery && user && canBrowseGallery(user.role);
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      {gallery ? (
+        <TouchableOpacity
+          onPress={() => navigation.navigate('Gallery')}
+          accessibilityRole="button"
+          accessibilityLabel="Open the design gallery"
+          style={{ minWidth: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Ionicons name="images-outline" size={24} color={Colors.text} />
+        </TouchableOpacity>
+      ) : null}
       <NotificationBell navigation={navigation} />
       <SwitchUserButton />
     </View>

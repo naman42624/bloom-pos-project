@@ -1962,6 +1962,106 @@ class ApiService {
   markAllNotificationsRead(priority) {
     return this.request(`/notifications/read-all${priority ? `?priority=${priority}` : ''}`, { method: 'PUT' });
   }
+
+  // ─── Design gallery (/api/gallery) ──────────────────────────
+  galleryDesigns(params = {}) {
+    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString();
+    return this.request(`/gallery/designs${qs ? `?${qs}` : ''}`);
+  }
+  galleryDesign(idOrCode) {
+    return this.request(`/gallery/designs/${encodeURIComponent(idOrCode)}`);
+  }
+  // file: a web File, or { uri, name, type } on native. fields: { type_id, taken_at }.
+  // onProgress(0..1) is called while the file goes up.
+  galleryUpload(file, fields = {}, onProgress) {
+    const formData = new FormData();
+    formData.append('file', file);
+    Object.entries(fields).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') formData.append(k, String(v)); });
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${API_BASE_URL}/gallery/upload`);
+      if (this.token) xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      if (onProgress && xhr.upload) {
+        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+      }
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = {}; }
+        if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
+        const failure = { status: xhr.status, message: data.message || '', errors: data.errors, code: data.code, body: data };
+        // The server's own copy for too-big (413) and disk-full (507) is already plain: keep it as is.
+        const keep = (xhr.status === 413 || xhr.status === 507) && failure.message;
+        reject({ ...failure, raw_message: failure.message, message: keep ? failure.message : friendlyMessage(failure) });
+      };
+      xhr.onerror = () => reject({ status: 0, raw_message: 'network', message: NETWORK_MESSAGE });
+      xhr.send(formData);
+    });
+  }
+  galleryBulk(body) {
+    return this.request('/gallery/designs/bulk', { method: 'POST', body: JSON.stringify(body) });
+  }
+  galleryUpdate(id, body) {
+    return this.request(`/gallery/designs/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+  galleryUnarchive(id) {
+    return this.request(`/gallery/designs/${id}/unarchive`, { method: 'POST' });
+  }
+  galleryMerge(ids) {
+    return this.request('/gallery/designs/merge', { method: 'POST', body: JSON.stringify({ design_ids: ids }) });
+  }
+  galleryKeepMedia(id) {
+    return this.request(`/gallery/media/${id}/keep`, { method: 'POST' });
+  }
+  galleryDeleteMedia(id) {
+    return this.request(`/gallery/media/${id}`, { method: 'DELETE' });
+  }
+  gallerySetCover(id, mediaId) {
+    return this.request(`/gallery/designs/${id}/cover`, { method: 'PUT', body: JSON.stringify({ media_id: mediaId }) });
+  }
+  galleryTypes() {
+    return this.request('/gallery/types');
+  }
+  galleryTags() {
+    return this.request('/gallery/tags');
+  }
+  galleryCreateTag(body) {
+    return this.request('/gallery/tags', { method: 'POST', body: JSON.stringify(body) });
+  }
+  galleryRenameTag(id, name) {
+    return this.request(`/gallery/tags/${id}`, { method: 'PUT', body: JSON.stringify({ name }) });
+  }
+  galleryDeleteTag(id) {
+    return this.request(`/gallery/tags/${id}`, { method: 'DELETE' });
+  }
+  // body with an id edits that type (PUT), without one creates it (POST). Owner only.
+  gallerySaveType(body) {
+    const { id, ...rest } = body || {};
+    return id
+      ? this.request(`/gallery/types/${id}`, { method: 'PUT', body: JSON.stringify(rest) })
+      : this.request('/gallery/types', { method: 'POST', body: JSON.stringify(rest) });
+  }
+  galleryShare(ids) {
+    return this.request('/gallery/share', { method: 'POST', body: JSON.stringify({ design_ids: ids }) });
+  }
+  galleryCreateLink(body) {
+    return this.request('/gallery/links', { method: 'POST', body: JSON.stringify(body) });
+  }
+  galleryLinkDefaults() {
+    return this.request('/gallery/link-defaults');
+  }
+  galleryLinks() {
+    return this.request('/gallery/links');
+  }
+  gallerySwitchOffLink(id) {
+    return this.request(`/gallery/links/${id}/off`, { method: 'POST' });
+  }
+  galleryBackupStatus() {
+    return this.request('/gallery/backup-status');
+  }
+  // Public link page: never sends the staff token.
+  galleryPublic(token) {
+    return this.request(`/gallery-public/${encodeURIComponent(token)}`, { noAuth: true });
+  }
 }
 
 export default new ApiService();
