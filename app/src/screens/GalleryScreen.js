@@ -39,6 +39,19 @@ function Chip({ label, active, onPress, icon }) {
   );
 }
 
+// Wide screens (tablet, desktop web) have room for every action, and a mouse
+// cannot easily scroll a sideways row, so the buttons wrap there. Phones keep
+// the swipeable row; the half-shown last button hints that it scrolls.
+const WRAP_ACTIONS_WIDTH = 600;
+function ActionsRow({ wrap, children }) {
+  if (wrap) return <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm }}>{children}</View>;
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: Spacing.sm }}>
+      {children}
+    </ScrollView>
+  );
+}
+
 export default function GalleryScreen({ navigation, route }) {
   const { user } = useAuth();
   const role = user && user.role;
@@ -467,14 +480,14 @@ export default function GalleryScreen({ navigation, route }) {
           <View style={styles.actionBar}>
             <Text style={styles.selCount}>{selected.size} selected</Text>
             {selected.size === 0 ? <Text style={styles.selHint}>Tap designs to pick them.</Text> : (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: Spacing.sm }}>
+              <ActionsRow wrap={width >= WRAP_ACTIONS_WIDTH}>
                 {actions.map((a) => (
                   <TouchableOpacity key={a.key} onPress={a.onPress} accessibilityRole="button" style={styles.actionBtn}>
                     <Ionicons name={a.icon} size={22} color={Colors.primary} />
                     <Text style={styles.actionText}>{a.label}</Text>
                   </TouchableOpacity>
                 ))}
-              </ScrollView>
+              </ActionsRow>
             )}
           </View>
         ) : null}
