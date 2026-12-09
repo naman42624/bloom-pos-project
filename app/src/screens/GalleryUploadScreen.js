@@ -97,10 +97,10 @@ export default function GalleryUploadScreen({ navigation }) {
     setRows((prev) => prev.map((r, k) => (k === i ? {
       ...r,
       status,
-      message: status === 'failed' ? message : status === 'archived' && design ? archivedUploadCopy(design.code) : '',
+      message: status === 'failed' ? message : status === 'archived' && design ? archivedUploadCopy(design.code, canEdit) : '',
       design: design || r.design,
     } : r)));
-  }, []);
+  }, [canEdit]);
 
   // Owner/manager: bring an archived design back from the upload list.
   const unarchive = async (design) => {

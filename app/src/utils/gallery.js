@@ -89,7 +89,9 @@ export const emptyCopy = (canUpload) => (canUpload ? EMPTY_COPY : 'No designs ye
 export const LINK_MAX = 200;
 export const viewLinkHint = (total) => (Number(total) > LINK_MAX ? 'Too many to send. Filter down to 200 or fewer.' : '');
 
-export const archivedUploadCopy = (code) => `${code} was archived. Ask a manager to bring it back.`;
+export const archivedUploadCopy = (code, canEdit = false) => (canEdit
+  ? `${code} was archived. Tap Unarchive to bring it back.`
+  : `${code} was archived. Ask a manager to bring it back.`);
 export const archiveConfirm = (n) => ({
   title: `Archive ${n} ${n === 1 ? 'design' : 'designs'}?`,
   message: 'They stop showing in the gallery and in links. You can bring them back from the Archived filter.',

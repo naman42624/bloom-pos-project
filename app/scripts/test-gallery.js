@@ -249,6 +249,7 @@ test('viewLinkHint: over 200 explains, 200 or fewer says nothing', () => {
 });
 test('archivedUploadCopy and archiveConfirm copy', () => {
   assert.strictEqual(g.archivedUploadCopy('TR-142'), 'TR-142 was archived. Ask a manager to bring it back.');
+  assert.strictEqual(g.archivedUploadCopy('TR-142', true), 'TR-142 was archived. Tap Unarchive to bring it back.');
   assert.deepStrictEqual(g.archiveConfirm(3), {
     title: 'Archive 3 designs?',
     message: 'They stop showing in the gallery and in links. You can bring them back from the Archived filter.',
