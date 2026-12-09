@@ -637,3 +637,68 @@
   
   Expected: every one passes.
 - [ ] **Step 5: Commit.** Message: `feat(gallery-app): owner gallery settings; docs`.
+
+---
+
+## Addendum — Task 16: Delete for good (spec §15)
+
+**Files:**
+- Modify: `server/config/database.js`. Add `ensureColumn('gallery_designs', 'deleted_at', 'TIMESTAMP')` next to the other gallery patches.
+- Modify: `server/utils/gallery-query.js`. `LIVE` and `ARCHIVED` both add `AND d.deleted_at IS NULL`. `resolveDesign` returns null when the hit, or the design it was merged into, has `deleted_at`, even with `allowArchived`.
+- Modify: `server/utils/gallery-media.js`. Add `noteDeletedFiles(n: number): void`: it adds `n` to the integer in `<uploads>/.backup-allow-deletes`; a missing file or a file that is not a number counts as 0. Add `galleryDiskUsage(): Promise<{bytes:number, files:number}>`: it walks `<uploads>/gallery`, skipping `tmp/`. Export both.
+- Modify: `server/routes/gallery.js`:
+  - **`DELETE /media/:id`.** Keep `authorize(...GALLERY_EDIT)`.
+    - Inside the transaction, refuse a non-owner when the photo's `near_duplicate_of IS NULL`: 403 `Only the owner can delete photos for good.`
+    - When the deleted photo was the design's last one, also set `deleted_at = NOW()`, and remove the design's `gallery_link_designs` and `gallery_design_tags` rows.
+    - Response: `{ deleted:true, design_archived, design_deleted, bytes_freed }`. `bytes_freed` is the summed size of the removed files, measured before unlink.
+    - Call `noteDeletedFiles(count of files actually removed)`.
+  - **New `POST /designs/delete-forever`, `authorize('owner')`.**
+    - Body: `{ design_ids }`. Use `idList(..., BULK_MAX)`; an empty or bad list gets 400 `Pick between 1 and 500 designs.`
+    - In one `withTransaction`, lock the rows with `FOR UPDATE`.
+    - Every id must exist, have `archived_at IS NOT NULL`, `merged_into_id IS NULL` and `deleted_at IS NULL`. Otherwise answer 400 `Only archived designs can be deleted for good. Archive them first.` and change nothing.
+    - Clear `near_duplicate_of` on media pointing at the doomed media, then delete the doomed media rows.
+    - Delete the designs' `gallery_link_designs` and `gallery_design_tags` rows.
+    - Set `deleted_at = NOW(), cover_media_id = NULL, updated_at = NOW()`.
+    - After commit: `removeFiles`, then `noteDeletedFiles`. Answer `{ deleted: n, files_removed, bytes_freed }`.
+    - `sale_items` is never touched.
+  - **`POST /designs/:id/unarchive`.** A deleted design answers 404 `NOT_FOUND`.
+  - **`GET /backup-status`.** Add `gallery_bytes` from `galleryDiskUsage()`; on any fs error it is `null`.
+- Modify: `server/scripts/backup-uploads.sh`.
+  - Read N from `$UPLOADS_DIR/.backup-allow-deletes`: the digits only, default 0.
+  - Use `--max-delete $((1000 + N))`, and also `--exclude ".backup-allow-deletes"`.
+  - After a successful sync, rewrite the file as `max(0, current − N)`, re-read at that moment, so deletes made during the sync are kept.
+  - The empty-source guard stays.
+- Modify: `VPS_DEPLOYMENT_GUIDE.md`, the backup section. Add one paragraph on the allow-deletes count.
+- Modify: `app/src/services/api.js`. Add `galleryDeleteForever(ids)` for `POST /gallery/designs/delete-forever`.
+- Modify: `app/src/utils/gallery.js`, adding these exports:
+  - `formatBytes(n)`:
+    - `null` or not a number gives `''`;
+    - under 1 MB gives `"0.4 MB"`, one decimal;
+    - under 1 GB gives `"120 MB"`, rounded;
+    - otherwise `"3.2 GB"`, one decimal.
+  - `deletePhotoConfirm(code, isLast)`:
+    - when `isLast`: `{ title: 'Delete this photo for good?', message: \`This is the last photo of ${code}, so ${code} is deleted too. It cannot be undone.\` }`;
+    - otherwise the message is `'It will be removed from the shop server. It cannot be undone.'`
+  - `deleteForeverConfirm(n, code)`:
+    - title `Delete ${code} for good?` when n is 1, else `Delete ${n} designs for good?`;
+    - message `All photos and videos are removed from the shop server. Past orders keep the code. It cannot be undone.`
+  - `freedCopy(n, bytes)`: `Deleted ${n} design(s). Freed ${formatBytes(bytes)}.` When bytes is unknown or 0, drop the "Freed" part. Use "design" for 1, "designs" otherwise.
+- Modify: `app/src/screens/GalleryDesignScreen.js`:
+  - For the owner only, a "Delete photo" control (trash icon, label text, ≥44 px) for the photo currently shown. Confirm uses `deletePhotoConfirm` with `confirmLabel: 'Delete for good'` and `destructive: true`.
+  - After success: `markGalleryDirty()`. If `design_deleted`, `navigation.goBack()`, otherwise reload.
+  - On an archived design, owner only, a "Delete for good" button under Bring back. It uses `deleteForeverConfirm(1, code)`, then `api.galleryDeleteForever([id])`, then `markGalleryDirty()`, an alert with `freedCopy`, then go back.
+  - Keep the existing near-duplicate "Remove this one" as it is.
+- Modify: `app/src/screens/GalleryScreen.js`. In the Archived filter (`archived` true) and only for the owner, select mode offers one action, `{ key: 'forever', label: 'Delete for good', icon: 'trash-outline' }`. It confirms with `deleteForeverConfirm(n, firstCode)`, calls `galleryDeleteForever(ids)`, shows `freedCopy` and runs `afterAction()`. Update the comment that says there are no bulk actions there.
+- Modify: `app/src/screens/GallerySettingsScreen.js`. Under the backup line, when `gallery_bytes` is a number: `Gallery photos use ${formatBytes(bytes)} on the server.`
+- Tests:
+  - `server/scripts/verify-gallery.js`, new checks:
+    - owner delete-forever on an archived design removes its files from disk; that design gets 404 for the owner; it is not in `archived=1`; a merged-away code pointing at it gets 404; its sale_items row is unchanged; the public link no longer lists it;
+    - delete-forever on a live design gets 400 and nothing changes;
+    - a manager calling delete-forever gets 403;
+    - a manager calling `DELETE /media` on an unflagged photo gets 403;
+    - owner `DELETE` of a design's only photo gives `design_deleted: true` and then 404;
+    - `.backup-allow-deletes` grows by the number of files removed;
+    - `backup-status` has a numeric `gallery_bytes`;
+    - unarchive of a deleted design gets 404.
+  - `app/scripts/test-gallery.js`: `formatBytes` (0.4 MB, 120 MB, 3.2 GB, null), and each copy function's exact strings.
+- Commit as `feat(gallery): delete for good (owner only) to free server space`.
