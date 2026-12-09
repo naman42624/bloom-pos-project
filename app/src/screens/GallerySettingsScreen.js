@@ -97,7 +97,7 @@ function TypeRow({ type, index, count, onSave, onMove }) {
         </View>
       </View>
       {locked ? (
-        <Text style={styles.hint}>{type.design_count} design{type.design_count === 1 ? '' : 's'} use this type, so the code letters cannot change.</Text>
+        <Text style={styles.hint}>{type.design_count === 1 ? '1 design uses' : `${type.design_count} designs use`} this type, so the code letters cannot change.</Text>
       ) : null}
       {error ? <Text style={styles.error} accessibilityLiveRegion="polite">{error}</Text> : null}
       {changed ? (
