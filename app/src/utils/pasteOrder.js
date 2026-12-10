@@ -12,15 +12,11 @@ export function decodePriceCode(token) {
 }
 
 // Finds a 10 digit Indian mobile number in the text. Spaces, dashes, a leading +91, 91 or 0 are ignored.
+// With two numbers on one line the first one is returned.
 export function readPhone(text) {
-  const candidates = String(text || '').match(/\+?\d[\d\s-]{8,}\d/g) || [];
-  for (const c of candidates) {
-    let d = c.replace(/\D/g, '');
-    if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
-    else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
-    if (d.length === 10) return d;
-  }
-  return null;
+  const re = /(?:^|\D)(?:\+?91[\s-]?|0)?(\d(?:[\s-]?\d){9})(?!\d)/g;
+  const mm = re.exec(String(text || ''));
+  return mm ? mm[1].replace(/\D/g, '') : null;
 }
 
 const num = (s) => Number(String(s).replace(/,/g, ''));
@@ -101,15 +97,18 @@ export function readWhen(text, { now, timeZone }) {
   let day = null, month = null, mm;
   if ((mm = t.match(dm))) { day = Number(mm[1]); month = MONTHS.indexOf(mm[2].toLowerCase()) + 1; t = t.replace(mm[0], ' '); }
   else if ((mm = t.match(md))) { month = MONTHS.indexOf(mm[1].toLowerCase()) + 1; day = Number(mm[2]); t = t.replace(mm[0], ' '); }
+  else if ((mm = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?\b/)) && Number(mm[2]) >= 1 && Number(mm[2]) <= 12) {
+    day = Number(mm[1]); month = Number(mm[2]); t = t.replace(mm[0], ' '); // 10/12 = 10 December, next coming
+  }
 
   if (day != null && day >= 1 && day <= 31) {
     let year = today.y;
     if (iso(year, month, day) < todayIso) year += 1;
     res.date = iso(year, month, day);
-  } else if (/\b(tomorrow|tmrw|tomorow)\b/.test(low)) res.date = addDays(today, 1);
+  } else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
   else if (/\b(today|aaj)\b/.test(low)) res.date = todayIso;
 
-  if (/\b(abhi|asap|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date) res.date = todayIso; }
+  if (/\b(abhi|asap|urgent|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date) res.date = todayIso; }
 
   const tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
   if (tm) {
@@ -215,8 +214,9 @@ export function headWord(line) {
 const endsBlock = (h) => h.sep || h.rest === '' || MONEY_LABELS.includes(h.label);
 
 // The label a line gets as part of an open block, or null when the block does not take it.
-function blockLine(block, t) {
+function blockLine(block, t, ctx) {
   if (looksLikePhone(t) && !/[a-z]/i.test(t.replace(/^\+?91/, ''))) return 'phone';
+  if (block.label === 'when') return readWhen(t, ctx) ? 'when' : null;
   if (MONEY_LABELS.includes(block.label)) return isPureAmount(t) ? block.label : null;
   if (block.label === 'item') {
     if (block.count++ === 0) return 'item';
@@ -239,12 +239,12 @@ function labelHeadings(raw, ctx) {
     if (matchVendor(t, ctx)) { put('vendor'); block = null; continue; }
     const h = matchHeading(t, heads);
     if (block && !(h && endsBlock(h))) {
-      const label = blockLine(block, t);
+      const label = blockLine(block, t, ctx);
       if (label) { put(label, block.source); continue; }
       block = null;
     }
     if (h) {
-      const label = h.label === 'total' && hasItemWord(h.rest) ? 'item' : h.label;
+      const label = h.label === 'total' && /@\s*(?:rs\.?|₹)?\s*\d/i.test(h.rest) ? 'item' : h.label;
       put(label, h.source);
       block = h.rest === '' && label !== 'pickup' ? { label, source: h.source, count: 0 } : null;
       continue;
@@ -332,7 +332,17 @@ export function fieldsFromLines(lines, ctx = {}) {
   const warnings = [];
 
   const when = {};
-  for (const v of [...get('when')]) for (const [k, val] of Object.entries(readWhen(v, c) || {})) if (when[k] == null) when[k] = val;
+  lines.forEach((line, i) => {
+    if (line.label !== 'when') return;
+    const v = lineValue(lines, i, heads);
+    const got = readWhen(v, c);
+    if (got) { for (const [k, val] of Object.entries(got)) if (when[k] == null) when[k] = val; return; }
+    // A When line nothing can be read from ("jaldi bhejo", "turant") means as soon as possible.
+    // A bare built-in heading ("Date:") followed by its own When lines is only a heading.
+    const h = matchHeading(line.text, heads);
+    const bareBuiltIn = !v && h && h.source === 'built-in';
+    if (!bareBuiltIn) when.asap = true;
+  });
 
   // Receiver; "name, address" on one line splits at the first comma.
   let receiverName = '';
@@ -410,6 +420,13 @@ export function parseOrderMessage(text, ctx = {}) {
   return { lines, fields, warnings };
 }
 
+// The whole item text is one custom item; a price with no item text still gives one line to fix.
+function formItems(f) {
+  if (f.itemText) return [{ product_id: null, product_name: f.itemText, quantity: 1, unit_price: f.price ?? 0 }];
+  if (f.price != null) return [{ product_id: null, product_name: 'Order from WhatsApp', quantity: 1, unit_price: f.price }];
+  return [];
+}
+
 // Fields -> the pre-fill Log Order takes. The whole item text is one custom item.
 export function pasteToForm(f) {
   const note = [...(f.notes || [])];
@@ -425,7 +442,7 @@ export function pasteToForm(f) {
     scheduledTime: f.time,
     priority: f.rush ? 'rush' : 'normal',
     note: note.join('\n'),
-    items: f.itemText ? [{ product_id: null, product_name: f.itemText, quantity: 1, unit_price: f.price ?? 0 }] : [],
+    items: formItems(f),
     balancePlan: f.plan,
     codAmount: f.codAmount,
     ownerAdvance: f.advance ? { amount: f.advance, method: 'upi' } : null,

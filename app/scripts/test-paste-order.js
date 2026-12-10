@@ -103,6 +103,32 @@ test('relabel recompute, form mapping, headWord', () => {
   eq(p.headWord('Location - pims hospital'), 'location');
 });
 
+// ---- Fix round 1 (Task 2 review) ----
+test('fix 1: learned when word means ASAP and does not swallow lines', () => {
+  for (const phrase of ['jaldi bhejo', 'turant']) {
+    const fx = p.parseOrderMessage(`${phrase}\nRavi\nMG road\n9876543210\nBunch FOO`, { ...ctx, words: [{ phrase, meaning: 'when' }] }).fields;
+    m(fx, { asap: true, rush: true, date: '2026-12-09', receiverName: 'Ravi', address: 'MG road', price: 600 });
+  }
+});
+test('fix 2: Total with an amount is a total, Total with @ is an item', () => {
+  m(p.parseOrderMessage('Total 2 bouquets 1000/-', ctx).fields, { price: 1000, priceSource: 'total' });
+  eq(r('e12').price, 1800);
+});
+test('fix 3: price with no item text gives one custom line', () => {
+  deq(p.pasteToForm(p.parseOrderMessage('Ravi\n9876543210\nTotal 700/-', ctx).fields).items,
+    [{ product_id: null, product_name: 'Order from WhatsApp', quantity: 1, unit_price: 700 }]);
+});
+test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
+  deq(p.readWhen('Kal 10 am', tz), { date: '2026-12-10', time: '10:00' });
+  m(p.parseOrderMessage('Kal 10 am\nBunch FOO', ctx).fields, { date: '2026-12-10', time: '10:00' });
+  for (const w of ['urgent', 'asap']) m(p.parseOrderMessage(`${w}\nBunch FOO`, ctx).fields, { asap: true, rush: true, date: '2026-12-09', time: null });
+  deq(p.readWhen('10/12', tz), { date: '2026-12-10' });
+  deq(p.readWhen('5/12 6 pm', tz), { date: '2027-12-05', time: '18:00' });
+  eq(p.readPhone('9876543210 9876543211'), '9876543210');
+  const two = p.parseOrderMessage('Ravi\n9876543210 9876543211\nBunch FOO', ctx);
+  eq(two.fields.receiverPhone, '9876543210'); ok(!two.warnings.some(w => w.startsWith('Phone looks wrong')));
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }
