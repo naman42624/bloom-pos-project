@@ -476,6 +476,50 @@ check('owner book: an order marked paid and then refunded is not shown as Paid',
   assert(un && Number(un.order.left) === 400, `refunded order row ${JSON.stringify(un && un.order)}`);
 });
 
+check('undo: refused on an order that has a refund; payment and status kept', async () => {
+  await setup();
+  const db = await getDb();
+  const K = await pickupOrder(S.custB.id, 400, { balance_open: true });
+  const mp = await api('POST', '/owner-book/mark-paid', S.owner.token, { sale_ids: [K.id] });
+  assert(mp.status === 200 && mp.body.data.marked === 1, `mark ${mp.status}`);
+  const rf = await api('POST', `/sales/${K.id}/refund`, S.owner.token, { amount: 400, reason: 'test', refund_method: 'upi' });
+  assert(rf.status === 201, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  const pay = await db.prepare("SELECT id FROM payments WHERE sale_id = ? AND reference_number = 'OWNER-BOOK'").get(K.id);
+  const u = await api('DELETE', `/owner-book/payments/${pay.id}`, S.owner.token);
+  assert(u.status === 409 && u.body.message === "This order has a refund, so this payment can't be undone.", `undo ${u.status} ${u.body && u.body.message}`);
+  assert(await db.prepare('SELECT id FROM payments WHERE id = ?').get(pay.id), 'book payment was deleted');
+  assert((await saleRow(K.id)).payment_status === 'refunded', `status ${(await saleRow(K.id)).payment_status}`);
+});
+
+check('second refund: after staff refund the counter cash, the owner refunds the owner share (no register write) and cancels', async () => {
+  await setup();
+  if (!S.staff) S.staff = await makeUser('counter_staff');
+  const db = await getDb();
+  const H = await pickupOrder(S.custB.id, 1000, { balance_open: true, owner_advance: { amount: 300, method: 'upi' } });
+  const pay = await api('POST', `/sales/${H.id}/payments`, S.owner.token, { payments: [{ method: 'cash', amount: 500 }] });
+  assert(pay.status === 201, `add payment ${pay.status}`);
+  const s1 = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 500, reason: 'test', refund_method: 'cash' });
+  assert(s1.status === 201, `staff refund ${s1.status} ${JSON.stringify(s1.body)}`);
+  const s2 = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 100, reason: 'test', refund_method: 'upi' });
+  assert(s2.status === 409, `second staff refund ${s2.status}`);
+  const o1 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 301, reason: 'test', refund_method: 'cash' });
+  assert(o1.status === 409 || o1.status === 400, `owner over owner money ${o1.status}`);
+  const reg0 = await regRow();
+  const exp0 = await closeExpected();
+  const o2 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 300, reason: 'test', refund_method: 'cash' });
+  assert(o2.status === 201, `owner second refund ${o2.status} ${JSON.stringify(o2.body)}`);
+  assert(Number(o2.body.data.amount) === 300 && Number(o2.body.data.owner_amount) === 300, `response row ${JSON.stringify(o2.body.data)}`);
+  const rows = await db.prepare('SELECT amount, owner_amount FROM refunds WHERE sale_id = ? ORDER BY id').all(H.id);
+  assert(rows.length === 2, `refund rows ${JSON.stringify(rows)}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'owner second refund touched the register');
+  assert(await closeExpected() === exp0, 'close expected changed');
+  const o3 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 1, reason: 'test', refund_method: 'upi' });
+  assert(o3.status === 409, `third refund ${o3.status}`);
+  const c = await api('PUT', `/sales/${H.id}/cancel`, S.owner.token);
+  assert(c.status === 200, `owner cancel ${c.status} ${JSON.stringify(c.body)}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'cancel touched the register');
+});
+
 check('collect dues: general dues never land on a "Counter or owner" order; a payment aimed at one leaves dues alone', async () => {
   await setup();
   const cust = await makeUser('customer', { location: false });

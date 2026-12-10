@@ -3870,18 +3870,23 @@ router.post(
       const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(req.params.id);
       if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
 
-      const existing = db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id);
-      if (existing) return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
-
       const { amount, reason, refund_method } = req.body;
+      // One refund per sale, except that the owner may then give back owner
+      // money still held (after staff refunded the register part, so the
+      // order can still be cancelled). That follow-up is all owner money.
+      const existing = db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id);
+      const isFollowUp = !!existing;
+      if (existing && req.user.role !== 'owner') return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
+      if (existing && Number(amount) > ownerMoneyOn(db, req.params.id) + 0.009) {
+        return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
+      }
       // Capped against what was actually PAID, not the sale's grand_total —
       // those two only match on a fully-paid sale. A sale paid ₹100 of ₹300
       // could previously be "refunded" ₹300, pulling ₹200 more out of
       // expected_cash than that drawer ever actually held for this sale
-      // (found live during the 2026-09-04 order-flow audit). Only one refund
-      // row is ever allowed per sale (see the `existing` check above), so
-      // there's no prior refund to net out here — paymentTotal alone is the
-      // real ceiling.
+      // (found live during the 2026-09-04 order-flow audit). A second refund
+      // is only ever owner money still held (capped above), so paymentTotal
+      // stays the outer ceiling.
       // A write-off line is not money taken, so it can never be refunded
       const paymentTotal = Number(db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'").get(req.params.id).total);
       if (Number(amount) > paymentTotal) {
@@ -3895,7 +3900,8 @@ router.post(
         return res.status(400).json({ success: false, message: OWNER_REFUND_MESSAGE });
       }
       // The owner gives back owner money first; the rest is register money.
-      const ownerPart = req.user.role === 'owner' ? round2(Math.min(Number(amount), ownerMoney)) : 0;
+      const ownerPart = isFollowUp ? round2(Number(amount))
+        : (req.user.role === 'owner' ? round2(Math.min(Number(amount), ownerMoney)) : 0);
       const registerPart = round2(Number(amount) - ownerPart);
 
       // Enforce refund limit for managers and counter staff (same cap —
@@ -3925,9 +3931,16 @@ router.post(
       // One transaction. Lock order: the sale row, then the open register.
       await withMoneyTx(async (db) => {
         await db.prepare('SELECT id FROM sales WHERE id = ? FOR UPDATE').get(req.params.id);
-        // Re-checked under the lock, so two taps can't refund twice
-        if (await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id)) {
+        // Re-checked under the lock, so two taps can't refund twice and the
+        // owner share can't be given back twice
+        const hasRefund = !!(await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id));
+        const ownerNow = await ownerMoneyOn(db, req.params.id);
+        if (hasRefund && (!isFollowUp || Number(amount) > ownerNow + 0.009)) {
           const e = new Error('Refund already exists for this sale'); e.statusCode = 409; throw e;
+        }
+        if (ownerPart > ownerNow + 0.009
+          || (req.user.role !== 'owner' && Number(amount) > round2(paymentTotal - ownerNow) + 0.009)) {
+          const e = new Error('This order changed in the meantime. Refresh and try again.'); e.statusCode = 409; throw e;
         }
         const register = drawerCash ? await lockOpenRegister(db, sale.location_id) : null;
         if (drawerCash && !register) throw registerClosedError();
@@ -3963,7 +3976,7 @@ router.post(
         }
       });
 
-      const refund = db.prepare('SELECT * FROM refunds WHERE sale_id = ?').get(req.params.id);
+      const refund = db.prepare('SELECT * FROM refunds WHERE sale_id = ? ORDER BY id DESC LIMIT 1').get(req.params.id);
       res.status(201).json({ success: true, data: refund });
     } catch (err) { next(err); }
   }

@@ -265,6 +265,10 @@ router.delete('/payments/:paymentId', authenticate, authorize('owner'), async (r
         .get(paymentId, first.sale_id, BOOK_REF);
       if (!sale || !pay) throw httpError(404, notFound);
       if (sale.status === 'cancelled') throw httpError(400, 'This order was cancelled, so there is nothing to undo.');
+      // Money already given back: undoing the payment would leave paid below zero
+      if (await tx.prepare("SELECT 1 AS ok FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed' LIMIT 1").get(sale.id)) {
+        throw httpError(409, "This order has a refund, so this payment can't be undone.");
+      }
       const amount = r2(pay.amount);
       await tx.prepare('DELETE FROM payments WHERE id = ?').run(paymentId);
       const paid = r2((await tx.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE sale_id = ?').get(sale.id)).total);
