@@ -19,6 +19,7 @@ const { alertAssigned, alertFailed, settleAlerts } = require('../utils/alert-eve
 const { lateDeliveriesSql, shopNow } = require('../utils/late-deliveries');
 const { setCheck, loadSaleForChecks } = require('../utils/load-checks');
 const { affectsDues } = require('../utils/open-balance');
+const { stripOwnerPayments } = require('../utils/owner-only');
 
 // Use todayStr() from time.js for timezone-aware date strings
 
@@ -521,6 +522,7 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
       FROM payments p LEFT JOIN users u ON p.received_by = u.id
       WHERE p.sale_id = ?
     `).all(delivery.sale_id);
+    stripOwnerPayments(delivery.payments, req.user.role);
 
     // Refunded so far: with payments above, the panel works out whether the
     // order still holds money (PUT /sales/:id/cancel refuses if it does).

@@ -407,6 +407,60 @@ check('convert pickup to delivery: a credit (not open) sale keeps the COD it got
   assert(Number(dop.cod_amount) === 0 && dop.cod_status === 'collected', `open cod ${JSON.stringify(dop)}`);
 });
 
+check('owner-only fields never appear in any non-owner response (lists, detail, audit, deliveries, payments)', async () => {
+  await setup();
+  const db = await getDb();
+  const vname = `${tag}VendorShop`;
+  const vref = `${tag}REF77`;
+  const v = await db.prepare('INSERT INTO vendors (name) VALUES (?) RETURNING id').get(`${tag}VendorRow`);
+  S.vendorIds.push(v.id);
+  const r = await createSale(S.owner.token, deliveryOrder({
+    balance_open: true, owner_advance: { amount: 200, method: 'upi' },
+    vendor_name: vname, vendor_id: v.id, vendor_order_ref: vref,
+  }));
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  await db.prepare('UPDATE sales SET owner_paid_claim_at = CURRENT_TIMESTAMP, owner_paid_claim_by = ? WHERE id = ?').run(S.staff.id, id);
+  // an audit row that carries the owner fields, like an Edit Sale snapshot
+  await db.prepare("INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at) VALUES ('sale', ?, ?, 'update', ?, ?, CURRENT_TIMESTAMP)")
+    .run(id, S.staff.id, JSON.stringify({ vendor_name: vname, vendor_order_ref: vref, vendor_id: v.id, payments: [{ outside_register: 1, received_by: 1 }] }), JSON.stringify({ vendor_name: vname, owner_paid_claim_at: 'x' }));
+  const delivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(id);
+  const sale = await db.prepare('SELECT sale_number FROM sales WHERE id = ?').get(id);
+  const bad = [vname, vref, 'vendor_id', 'owner_paid_claim', 'vendor_order_ref', 'vendor_name', `${tag}VendorRow`];
+  const paths = [
+    '/sales', '/sales?search=9000000001', `/sales?search=${encodeURIComponent(sale.sale_number)}`, '/sales?order_type=pickup',
+    `/sales/${id}`, `/sales/${id}/audit-logs`, '/deliveries', delivery ? `/deliveries/${delivery.id}` : null,
+    `/deliveries/${delivery && delivery.id}/checklist`, '/deliveries/at-risk', '/deliveries/settlements/unsettled',
+    `/customers/${S.customer.id}`, `/customers/${S.customer.id}/orders`, `/track/${''}`,
+  ].filter(Boolean);
+  const seen = [];
+  for (const who of ['manager', 'staff']) {
+    for (const path of paths) {
+      if (path === '/track/') continue;
+      const res = await api('GET', path, S[who].token);
+      const text = JSON.stringify(res.body);
+      seen.push(`${who} ${path} ${res.status}`);
+      for (const b of bad) assert(!text.includes(b), `${who} GET ${path} leaked "${b}"`);
+      if (path === `/sales/${id}`) {
+        assert(res.status === 200, `${who} detail ${res.status}`);
+        for (const pay of res.body.data.payments || []) {
+          if (Number(pay.outside_register) === 1) assert(!('received_by' in pay) && !('received_by_name' in pay), `${who} sees who took the advance`);
+        }
+      }
+    }
+  }
+  // the owner still sees everything on the detail
+  const own = await api('GET', `/sales/${id}`, S.owner.token);
+  const ot = JSON.stringify(own.body);
+  assert(ot.includes(vname) && ot.includes(vref) && ot.includes('vendor_id') && ot.includes('owner_paid_claim_at'), 'owner lost the vendor fields on detail');
+  const oa = await api('GET', `/sales/${id}/audit-logs`, S.owner.token);
+  assert(JSON.stringify(oa.body).includes(vname), 'owner lost vendor in audit log');
+  // staff add-payment style responses (PUT edit) also clean
+  const upd = await api('PUT', `/sales/${id}`, S.manager.token, { special_instructions: 'x' });
+  const ut = JSON.stringify(upd.body);
+  for (const b of bad) assert(!ut.includes(b), `manager PUT /sales/:id leaked "${b}" (${upd.status})`);
+});
+
 async function cleanup() {
   const db = await getDb();
   if (S.owner) { try { await ensureClosed(S.owner.token, TEST_LOCATION_ID); } catch (e) { console.error(`   (cleanup warning: register ${e.message})`); } }

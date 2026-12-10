@@ -11,7 +11,7 @@ const { getDb: getSyncDb } = require('../config/database');
 const { verifyApprovalPin, approverMaxDiscountPct, APPROVER_ROLES } = require('./approval-pin');
 const { normalizeDateFields } = require('./normalizeDates');
 const { readCashMode } = require('./helper-bags');
-const { stripOwnerOnlySaleFields } = require('./open-balance');
+const { stripOwnerOnly } = require('./owner-only');
 
 const MSG = {
   CUSTOM_ITEM: 'Helpers can only sell items from the catalog.',
@@ -82,7 +82,7 @@ function saleResponse(saleId) {
   normalizeDateFields(sale);
   sale.items = sale.items.map(normalizeDateFields);
   sale.payments = sale.payments.map(normalizeDateFields);
-  stripOwnerOnlySaleFields(sale);
+  stripOwnerOnly(sale, 'helper');
   return sale;
 }
 

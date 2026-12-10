@@ -21,13 +21,4 @@ function allowsCod(sale) {
   return !isOpen(sale);
 }
 
-// Sale fields only the owner may see (spec §8). Stripped from every
-// non-owner response that carries a sales row.
-const OWNER_ONLY_SALE_FIELDS = ['vendor_name', 'vendor_id', 'vendor_order_ref', 'owner_paid_claim_at', 'owner_paid_claim_by'];
-
-function stripOwnerOnlySaleFields(obj) {
-  if (obj && typeof obj === 'object') for (const k of OWNER_ONLY_SALE_FIELDS) delete obj[k];
-  return obj;
-}
-
-module.exports = { affectsDues, allowsCod, OWNER_ONLY_SALE_FIELDS, stripOwnerOnlySaleFields };
+module.exports = { affectsDues, allowsCod };

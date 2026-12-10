@@ -14,7 +14,8 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
 const { assertValidSeller } = require('../utils/seller');
-const { affectsDues, allowsCod, stripOwnerOnlySaleFields } = require('../utils/open-balance');
+const { affectsDues, allowsCod } = require('../utils/open-balance');
+const { stripOwnerOnly, stripOwnerPayments } = require('../utils/owner-only');
 const { occasionByKey, isYearly } = require('../utils/occasions');
 const { helperSaleGate, answerClientRefConflict, approveHelperDiscount } = require('../utils/helper-sale');
 const { verifyApprovalPin } = require('../utils/approval-pin');
@@ -345,7 +346,7 @@ router.get('/', authenticate, async (req, res, next) => {
       // Pass the viewer's role — nextAction is gated on each endpoint's real
       // authorize() list so we never render a one-tap button that 403s.
       normalized.display_stage = computeOrderStage(normalized, req.user.role, stageFlags);
-      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(normalized);
+      stripOwnerOnly(normalized, req.user.role);
       normalized.tracking_url = buildTrackingUrl(normalized.id);
       normalized.has_bill = !!normalized.invoice_number;
       return normalized;
@@ -1228,7 +1229,7 @@ router.get(
       }
 
       if (req.user.role !== 'owner') {
-        for (const order of orders) stripOwnerOnlySaleFields(order);
+        for (const order of orders) stripOwnerOnly(order, req.user.role);
       }
 
       res.json({ success: true, data: orders });
@@ -1252,8 +1253,7 @@ router.get('/:id/audit-logs', authenticate, authorize('owner', 'manager'), async
     // the JSON snapshots here, at read time only, never touching the DB.
     if (req.user.role !== 'owner') {
       for (const log of logs) {
-        stripOwnerOnlySaleFields(log.previous_state);
-        stripOwnerOnlySaleFields(log.new_state);
+        stripOwnerOnly(log, req.user.role);
       }
     }
 
@@ -1655,7 +1655,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     return newState;
     });
 
-    if (req.user.role !== 'owner') stripOwnerOnlySaleFields(newState);
+    stripOwnerOnly(newState, req.user.role);
 
     res.json({ success: true, message: 'Sale updated successfully', data: newState });
   } catch (err) { next(err); }
@@ -2001,7 +2001,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
       total_paid: totalPaidForStage,
     }, req.user.role, stageFlags);
 
-    if (req.user.role !== 'owner') stripOwnerOnlySaleFields(sale);
+    stripOwnerOnly(sale, req.user.role);
 
     sale.tracking_url = buildTrackingUrl(sale.id);
 
@@ -2942,7 +2942,7 @@ router.post(
 
       // vendor_name is owner-only on read, even for the manager who just set it —
       // strip from the create response too, not just GET /, GET /:id.
-      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(sale);
+      stripOwnerOnly(sale, req.user.role);
 
       res.status(201).json({ success: true, data: sale });
 
@@ -3088,7 +3088,7 @@ router.post(
 
       const { paymentStatus, totalPaid } = await tx();
 
-      const allPayments = db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(sale.id);
+      const allPayments = stripOwnerPayments(db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(sale.id), req.user.role);
       res.status(201).json({ success: true, data: { payments: allPayments, payment_status: paymentStatus, total_paid: totalPaid } });
     } catch (err) { next(err); }
   }
@@ -3453,7 +3453,7 @@ router.put(
       }
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
-      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, data: updated });
 
       settleAlerts({ saleId: sale.id });
@@ -3548,7 +3548,7 @@ router.post(
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
-      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, message: 'Item fulfilled from stock', data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
@@ -3797,7 +3797,7 @@ router.put(
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
       const delivery = db.prepare('SELECT * FROM deliveries WHERE sale_id = ?').get(sale.id);
       if (delivery) updated.delivery = delivery;
-      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, message: `Order converted to ${new_order_type}`, data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
