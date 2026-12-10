@@ -1009,6 +1009,10 @@ router.get('/:id/credits', authenticate, async (req, res, next) => {
     const customerId = req.params.id;
 
     // The sales filter ensures that if we don't include all orders, we only include credit orders.
+    // Owner money (an advance the owner took, OWNER-... references) is owner
+    // wording: hide who took it and its reference from everyone else. A fixed
+    // true/false literal, never user input.
+    const hideOwner = req.user.role === 'owner' ? 'FALSE' : 'TRUE';
     const saleFilter = !includeAll 
       ? `AND (s.is_credit_sale = 1 OR s.payment_status != 'paid')` 
       : ``;
@@ -1075,15 +1079,15 @@ router.get('/:id/credits', authenticate, async (req, res, next) => {
           p.sale_id,
           p.amount,
           p.method,
-          p.reference_number,
+          CASE WHEN ${hideOwner} AND p.reference_number LIKE 'OWNER-%' THEN NULL ELSE p.reference_number END as reference_number,
           'Order Payment' as notes,
-          p.received_by as recorded_by,
+          CASE WHEN ${hideOwner} AND p.outside_register = 1 THEN NULL ELSE p.received_by END as recorded_by,
           p.created_at,
           NULL as allocation_details,
           NULL as remaining_due,
           s.sale_number as sale_number,
           'payments' as source_table,
-          u.name as received_by_name,
+          CASE WHEN ${hideOwner} AND p.outside_register = 1 THEN NULL ELSE u.name END as received_by_name,
           l.name as location_name
         FROM payments p
         JOIN sales s ON p.sale_id = s.id

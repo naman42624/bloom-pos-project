@@ -431,7 +431,7 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
     '/sales', '/sales?search=9000000001', `/sales?search=${encodeURIComponent(sale.sale_number)}`, '/sales?order_type=pickup',
     `/sales/${id}`, `/sales/${id}/audit-logs`, '/deliveries', delivery ? `/deliveries/${delivery.id}` : null,
     `/deliveries/${delivery && delivery.id}/checklist`, '/deliveries/at-risk', '/deliveries/settlements/unsettled',
-    `/customers/${S.customer.id}`, `/customers/${S.customer.id}/orders`, `/track/${''}`,
+    `/customers/${S.customer.id}`, `/customers/${S.customer.id}/orders`, `/customers/${S.customer.id}/credits?includeAllOrders=true`, `/customers/${S.customer.id}/credits`, `/track/${''}`,
   ].filter(Boolean);
   const seen = [];
   for (const who of ['manager', 'staff']) {
@@ -451,6 +451,17 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
       }
     }
   }
+  // the credits ledger must carry the advance row for staff too, minus the owner wording
+  for (const who of ['manager', 'staff']) {
+    const led = await api('GET', `/customers/${S.customer.id}/credits?includeAllOrders=true`, S[who].token);
+    const rows = (led.body && led.body.data && (led.body.data.transactions || led.body.data.rows || led.body.data)) || [];
+    const arr = Array.isArray(rows) ? rows : [];
+    const adv = arr.filter((x) => x.source_table === 'payments' && Number(x.sale_id) === id);
+    assert(adv.length >= 1, `${who} credits ledger has no payment row to check (${led.status} ${JSON.stringify(led.body).slice(0, 200)})`);
+    for (const x of adv) assert(x.recorded_by == null && x.received_by_name == null && x.reference_number == null, `${who} credits row names the owner: ${JSON.stringify(x)}`);
+  }
+  const ledOwner = await api('GET', `/customers/${S.customer.id}/credits?includeAllOrders=true`, S.owner.token);
+  assert(JSON.stringify(ledOwner.body).includes('OWNER-ADVANCE'), 'owner lost the OWNER-ADVANCE reference in the credits ledger');
   // the owner still sees everything on the detail
   const own = await api('GET', `/sales/${id}`, S.owner.token);
   const ot = JSON.stringify(own.body);
