@@ -667,6 +667,22 @@ export default function SaleDetailScreen({ route, navigation }) {
     }
   };
 
+  // "Customer says they paid the owner": hands a pickup over with no money
+  // taken here. The server only allows it for counter-or-owner pickup orders.
+  const handleOwnerPaidClaim = async () => {
+    setConfirmingPickup(true);
+    try {
+      await api.markPickedUp(saleId, { owner_paid_claim: true });
+      setPickupPayModalVisible(false);
+      fetchSale();
+      showAlert('Done', 'Handed over. The owner will check the payment.');
+    } catch (err) {
+      showAlert('Could not hand over', err.message || 'Something went wrong. Check your connection and try again.');
+    } finally {
+      setConfirmingPickup(false);
+    }
+  };
+
   const handleConfirmPickupPayment = async () => {
     const totalPayments = pickupPayments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
     const woAmount = parseFloat(pickupWriteOffAmount) || 0;
@@ -2235,6 +2251,16 @@ export default function SaleDetailScreen({ route, navigation }) {
                 </>
               )}
             </TouchableOpacity>
+            {Number(sale.balance_open) === 1 && sale.order_type === 'pickup' && due > 0.01 && (
+              <TouchableOpacity
+                style={[styles.claimBtn, confirmingPickup && { opacity: 0.6 }]}
+                onPress={guardSubmit(handleOwnerPaidClaim)}
+                disabled={confirmingPickup}
+                accessibilityRole="button"
+              >
+                <Text style={styles.claimBtnText}>Customer says they paid the owner</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </KeyboardAvoidingView>
       </Modal>
@@ -2586,6 +2612,8 @@ const styles = StyleSheet.create({
   convertInfo: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: Spacing.md, lineHeight: 20 },
   confirmBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: Colors.primary, paddingVertical: 14, borderRadius: BorderRadius.md, marginTop: Spacing.lg },
   confirmBtnText: { color: '#fff', fontSize: FontSize.md, fontWeight: '700' },
+  claimBtn: { alignItems: 'center', justifyContent: 'center', minHeight: 48, borderRadius: BorderRadius.md, borderWidth: 1.5, borderColor: Colors.primary, marginTop: Spacing.md, paddingVertical: Spacing.md },
+  claimBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
 
   // Pickup Modal Specifics
   modalSubtitle: { fontSize: FontSize.sm, color: Colors.textSecondary, marginBottom: Spacing.md },

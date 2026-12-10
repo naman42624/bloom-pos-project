@@ -3402,7 +3402,7 @@ router.put(
       if (status === 'completed' && sale.order_type !== 'delivery') {
         const totalPaid = db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(sale.id).total;
         const balanceDue = sale.grand_total - totalPaid;
-        if (balanceDue > 0.01 && !sale.is_credit_sale) {
+        if (balanceDue > 0.01 && !sale.is_credit_sale && !(Number(sale.balance_open) === 1 && sale.owner_paid_claim_at)) {
           return res.status(400).json({
             success: false,
             message: `Cannot complete — ₹${balanceDue.toFixed(2)} is still due. Please collect payment first.`,

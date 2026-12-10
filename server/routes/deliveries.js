@@ -1631,6 +1631,8 @@ router.put(
   }
 );
 
+const PAY_AT_COUNTER_MESSAGE = 'This order has to be paid at the counter. Collect the money first.';
+
 // ─── PUT /api/deliveries/pickup/:saleId/picked-up ────────────
 // Customer has picked up the order
 router.put(
@@ -1666,6 +1668,7 @@ router.put(
       }
 
       const { payment_method, payment_amount, payment_reference } = req.body || {};
+      const ownerPaidClaim = req.body && req.body.owner_paid_claim === true;
 
       const pickupTx = () => withMoneyTx(async (db) => {
         // Lock order: the sale row, then the register. Re-check under the lock
@@ -1682,7 +1685,16 @@ router.put(
         // gate; this route was the one place it was missed, so a credit order's
         // own "Confirm Pickup" one-tap action (which the stage layer correctly
         // offers) 400'd the moment it was tapped. Found live, 2026-09-04.
-        if (balanceDue > 0.01 && !sale.is_credit_sale) {
+        let claimedOwnerPaid = false;
+        if (ownerPaidClaim) {
+          // Customer says they paid the owner: only a counter or owner order
+          // with a balance still due may be handed over this way. No money is
+          // taken here and the register is not touched.
+          if (Number(sale.balance_open) !== 1 || balanceDue <= 0.01) {
+            throw new Error(PAY_AT_COUNTER_MESSAGE);
+          }
+          claimedOwnerPaid = true;
+        } else if (balanceDue > 0.01 && !sale.is_credit_sale) {
           // The route's own authorize() already allows counter_staff, but
           // this inline check was never updated to match — missed by
           // sub-project 2's counter_staff parity pass. Extended to match
@@ -1744,6 +1756,10 @@ router.put(
             status = 'completed', updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
         `).run(nowLocal(), sale.id);
+        if (claimedOwnerPaid) {
+          await db.prepare('UPDATE sales SET owner_paid_claim_at = CURRENT_TIMESTAMP, owner_paid_claim_by = ? WHERE id = ?')
+            .run(req.user.id, sale.id);
+        }
       });
 
       await pickupTx();
@@ -1751,7 +1767,7 @@ router.put(
       res.json({ success: true, message: 'Order picked up by customer' });
       settleAlerts({ saleId: sale.id });
     } catch (err) {
-      if (err.message.includes('Balance due') || err.message.includes('Only manager') || err.message.includes("Register isn't open")) {
+      if (err.message.includes('Balance due') || err.message === PAY_AT_COUNTER_MESSAGE || err.message.includes('Only manager') || err.message.includes("Register isn't open")) {
         return res.status(400).json({ success: false, message: err.message });
       }
       next(err);

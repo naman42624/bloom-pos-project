@@ -162,6 +162,24 @@ export default function PickupOrdersScreen({ navigation }) {
     }
   };
 
+  // "Customer says they paid the owner": hands the order over with no money
+  // taken here. The server only allows it for counter-or-owner orders.
+  const handleOwnerPaidClaim = async () => {
+    if (!selectedOrder) return;
+    try {
+      setActionLoading(selectedOrder.id);
+      await api.markPickedUp(selectedOrder.id, { owner_paid_claim: true });
+      setPaymentModalVisible(false);
+      setSelectedOrder(null);
+      fetchOrders();
+      appAlert('Done', 'Handed over. The owner will check the payment.');
+    } catch (err) {
+      appAlert('Could not hand over', err.message || 'Something went wrong. Check your connection and try again.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const getTimeInfo = (item) => {
     // For picked up orders, show pickup time instead of countdown
     if (tab === 'picked_up' && item.picked_up_at) {
@@ -470,6 +488,16 @@ export default function PickupOrdersScreen({ navigation }) {
                     </>
                   )}
                 </TouchableOpacity>
+                {Number(selectedOrder.balance_open) === 1 && (selectedOrder.grand_total || 0) - (selectedOrder.total_paid || 0) > 0.01 && (
+                  <TouchableOpacity
+                    style={[styles.claimBtn, actionLoading && { opacity: 0.6 }]}
+                    onPress={handleOwnerPaidClaim}
+                    disabled={!!actionLoading}
+                    accessibilityRole="button"
+                  >
+                    <Text style={styles.claimBtnText}>Customer says they paid the owner</Text>
+                  </TouchableOpacity>
+                )}
               </>
             )}
           </View>
@@ -533,4 +561,6 @@ const styles = StyleSheet.create({
   modalInput: { backgroundColor: Colors.background, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.border, paddingHorizontal: Spacing.md, paddingVertical: Spacing.md, fontSize: FontSize.md, color: Colors.text },
   confirmBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: Spacing.sm, backgroundColor: Colors.success, borderRadius: BorderRadius.md, paddingVertical: Spacing.lg, marginTop: Spacing.lg },
   confirmBtnText: { color: '#fff', fontSize: FontSize.md, fontWeight: '700' },
+  claimBtn: { alignItems: 'center', justifyContent: 'center', minHeight: 48, borderRadius: BorderRadius.md, borderWidth: 1.5, borderColor: Colors.primary, marginTop: Spacing.md, paddingVertical: Spacing.md },
+  claimBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
 });

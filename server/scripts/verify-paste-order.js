@@ -474,6 +474,74 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
   for (const b of bad) assert(!ut.includes(b), `manager PUT /sales/:id leaked "${b}" (${upd.status})`);
 });
 
+// ── Task 6: "customer says they paid the owner" at pickup ──
+
+async function readyPickup(extra = {}, price = 350) {
+  const r = await createSale(S.owner.token, {
+    location_id: TEST_LOCATION_ID, order_type: 'pickup', channel: 'whatsapp', skip_assignment: true,
+    items: [{ product_name: `${tag} claim`, quantity: 1, unit_price: price, tax_rate: 0 }], customer_id: S.customer.id, ...extra,
+  });
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  await db.prepare("UPDATE sales SET status = 'ready', pickup_status = 'ready_for_pickup', stock_deducted = 1 WHERE id = ?").run(r.body.data.id);
+  return r.body.data.id;
+}
+
+check('claim: counter staff hands over an open order with 350 due; no money moves, claim stamped', async () => {
+  await setup();
+  const id = await readyPickup({ balance_open: true });
+  const duesBefore = await dues(S.customer.id);
+  const regBefore = await regRow();
+  const p = await api('PUT', `/deliveries/pickup/${id}/picked-up`, S.staff.token, { owner_paid_claim: true });
+  assert(p.status === 200, `claim ${p.status} ${JSON.stringify(p.body)}`);
+  const row = await saleRow(id);
+  assert(row.pickup_status === 'picked_up' && row.status === 'completed', 'not picked up');
+  assert(row.owner_paid_claim_at && Number(row.owner_paid_claim_by) === S.staff.id, 'claim not stamped');
+  assert(await dues(S.customer.id) === duesBefore, 'dues changed');
+  const regAfter = await regRow();
+  assert(Number(regAfter.expected_cash) === Number(regBefore.expected_cash), 'register changed');
+  const db = await getDb();
+  const pay = await db.prepare('SELECT COUNT(*) AS c FROM payments WHERE sale_id = ?').get(id);
+  assert(Number(pay.c) === 0, 'a payment was recorded');
+  const d = await api('GET', `/sales/${id}`, S.staff.token);
+  assert(!JSON.stringify(d.body).includes('owner_paid_claim'), 'claim leaked to staff');
+});
+
+check('claim: refused on a normal order and nothing is picked up', async () => {
+  await setup();
+  const id = await readyPickup({});
+  const p = await api('PUT', `/deliveries/pickup/${id}/picked-up`, S.staff.token, { owner_paid_claim: true });
+  assert(p.status === 400 && /paid at the counter/.test(p.body.message), `got ${p.status} ${JSON.stringify(p.body)}`);
+  const row = await saleRow(id);
+  assert(row.pickup_status !== 'picked_up' && !row.owner_paid_claim_at, 'order changed');
+});
+
+check('claim: refused on an open order that is already paid in full', async () => {
+  await setup();
+  const id = await readyPickup({ balance_open: true }, 100);
+  const p1 = await api('PUT', `/deliveries/pickup/${id}/picked-up`, S.staff.token, { payment_method: 'cash', payment_amount: 100 });
+  assert(p1.status === 200, `paid pickup ${p1.status}`);
+  const id2 = await readyPickup({ balance_open: true }, 100);
+  const db = await getDb();
+  await db.prepare("INSERT INTO payments (sale_id, method, amount, received_by) VALUES (?, 'upi', 100, ?)").run(id2, S.owner.id);
+  const p2 = await api('PUT', `/deliveries/pickup/${id2}/picked-up`, S.staff.token, { owner_paid_claim: true });
+  assert(p2.status === 400, `claim on paid ${p2.status}`);
+  const p3 = await api('PUT', `/deliveries/pickup/${id2}/picked-up`, S.staff.token, {});
+  assert(p3.status === 200, `plain pickup ${p3.status}`);
+  assert(!(await saleRow(id2)).owner_paid_claim_at, 'claim stamped on paid order');
+});
+
+check('claim: status route lets a claimed open order complete, not an unclaimed one', async () => {
+  await setup();
+  const id = await readyPickup({ balance_open: true });
+  const no = await api('PUT', `/sales/${id}/status`, S.manager.token, { status: 'completed' });
+  assert(no.status === 400, `unclaimed ${no.status}`);
+  const db = await getDb();
+  await db.prepare('UPDATE sales SET owner_paid_claim_at = CURRENT_TIMESTAMP, owner_paid_claim_by = ? WHERE id = ?').run(S.staff.id, id);
+  const yes = await api('PUT', `/sales/${id}/status`, S.manager.token, { status: 'completed' });
+  assert(yes.status === 200, `claimed ${yes.status} ${JSON.stringify(yes.body)}`);
+});
+
 async function cleanup() {
   const db = await getDb();
   if (S.owner) { try { await ensureClosed(S.owner.token, TEST_LOCATION_ID); } catch (e) { console.error(`   (cleanup warning: register ${e.message})`); } }
