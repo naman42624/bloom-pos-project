@@ -426,7 +426,7 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
     .run(id, S.staff.id, JSON.stringify({ vendor_name: vname, vendor_order_ref: vref, vendor_id: v.id, payments: [{ outside_register: 1, received_by: 1 }] }), JSON.stringify({ vendor_name: vname, owner_paid_claim_at: 'x' }));
   const delivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(id);
   const sale = await db.prepare('SELECT sale_number FROM sales WHERE id = ?').get(id);
-  const bad = [vname, vref, 'vendor_id', 'owner_paid_claim', 'vendor_order_ref', 'vendor_name', `${tag}VendorRow`];
+  const bad = [vname, vref, 'vendor_id', 'owner_paid_claim', 'vendor_order_ref', 'vendor_name', `${tag}VendorRow`, 'OWNER-'];
   const paths = [
     '/sales', '/sales?search=9000000001', `/sales?search=${encodeURIComponent(sale.sale_number)}`, '/sales?order_type=pickup',
     `/sales/${id}`, `/sales/${id}/audit-logs`, '/deliveries', delivery ? `/deliveries/${delivery.id}` : null,
@@ -443,8 +443,10 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
       for (const b of bad) assert(!text.includes(b), `${who} GET ${path} leaked "${b}"`);
       if (path === `/sales/${id}`) {
         assert(res.status === 200, `${who} detail ${res.status}`);
-        for (const pay of res.body.data.payments || []) {
-          if (Number(pay.outside_register) === 1) assert(!('received_by' in pay) && !('received_by_name' in pay), `${who} sees who took the advance`);
+        const outside = (res.body.data.payments || []).filter((pay) => Number(pay.outside_register) === 1);
+        assert(outside.length >= 1, `${who} detail has no outside-register payment to check`);
+        for (const pay of outside) {
+          assert(!('received_by' in pay) && !('received_by_name' in pay), `${who} sees who took the advance`);
         }
       }
     }

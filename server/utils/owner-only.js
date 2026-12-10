@@ -30,11 +30,14 @@ function stripOwnerOnly(obj, role) {
   return obj;
 }
 
-// A payment the owner took outside the register must not name the owner.
+// A payment the owner took outside the register must not name the owner,
+// and its OWNER-... reference (advance, order book) is owner wording too.
 function stripOwnerPayments(payments, role) {
   if (role === 'owner' || !Array.isArray(payments)) return payments;
   for (const p of payments) {
-    if (p && Number(p.outside_register) === 1) { delete p.received_by; delete p.received_by_name; }
+    if (!p) continue;
+    if (Number(p.outside_register) === 1) { delete p.received_by; delete p.received_by_name; }
+    if (typeof p.reference_number === 'string' && p.reference_number.startsWith('OWNER-')) p.reference_number = null;
   }
   return payments;
 }
