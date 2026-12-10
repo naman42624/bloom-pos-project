@@ -848,7 +848,27 @@ function samePaymentSet(a, b) {
 }
 
 const HELD_CASH_EDIT_MESSAGE = "This sale's cash is with a helper. Undo it within 2 minutes, or refund it from the counter.";
-const OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to the owner, so its payments can't be changed here. Undo it in the owner's order book first, or use Add Payment.";
+// Edit Sale refusal on a sale holding owner money (Ruling 12): the owner
+// reads how to fix it; everyone else is told to ask, with no order book words.
+const OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to you, so its payments can't be changed here. For an order book payment, tap Undo on it first; for an advance, add a correcting payment.";
+const STAFF_OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to the owner, so its payments can't be changed here. Ask the owner.";
+// Refund and cancel with owner money still on the sale (Ruling 11)
+const OWNER_REFUND_MESSAGE = 'Part of this was paid to the owner. Ask the owner to give that part back.';
+const OWNER_CANCEL_MESSAGE = 'Part of this was paid to the owner. Ask the owner to cancel it.';
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+// Owner money still held on a sale: owner advance and order book payments
+// (kept outside the register), less what the owner already gave back.
+// Works on the sync db (a number) and on a money transaction (a promise).
+const OWNER_MONEY_SQL = `
+  SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE sale_id = ? AND COALESCE(outside_register, 0) = 1
+      AND reference_number LIKE 'OWNER-%' AND method != 'write_off'), 0)
+    - COALESCE((SELECT SUM(owner_amount) FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed'), 0) AS total`;
+function ownerMoneyOn(db, saleId) {
+  const row = db.prepare(OWNER_MONEY_SQL).get(saleId, saleId);
+  if (row && typeof row.then === 'function') return row.then((r) => round2(r && r.total));
+  return round2(row && row.total);
+}
 const KM_SETTLED_EDIT_MESSAGE = "This sale's COD was settled in the rider's km account, so its payment can't be changed here. Use Refund on the sale instead.";
 
 // Register close recompute, shared by the close and its preview so the two
@@ -1408,7 +1428,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       const moneyRows = await db.prepare('SELECT method, amount, outside_register FROM payments WHERE sale_id = ? AND method != ?').all(saleId, WRITE_OFF_METHOD);
       if (moneyRows.some((p) => Number(p.outside_register) === 1)) {
         if (!samePaymentSet(moneyRows, payments)) {
-          const e = new Error(OWNER_PAID_EDIT_MESSAGE);
+          const e = new Error(req.user.role === 'owner' ? OWNER_PAID_EDIT_MESSAGE : STAFF_OWNER_PAID_EDIT_MESSAGE);
           e.statusCode = 409;
           throw e;
         }
@@ -3148,6 +3168,10 @@ router.put(
       const paymentTotal = Number(db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'`).get(sale.id).total);
       const refundTotal = Number(db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM refunds WHERE sale_id = ?').get(sale.id).total);
       const unrefundedBalance = paymentTotal - refundTotal;
+      // Owner money still held: only the owner can give it back (Ruling 11)
+      if (req.user.role !== 'owner' && ownerMoneyOn(db, sale.id) > 0.009) {
+        return res.status(400).json({ success: false, message: OWNER_CANCEL_MESSAGE });
+      }
       if (unrefundedBalance > 0.01) {
         return res.status(400).json({
           success: false,
@@ -3185,6 +3209,9 @@ router.put(
         const paidNow = Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(sale.id)).total);
         const takenNow = Number((await db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'").get(sale.id)).total);
         const refundedNow = Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM refunds WHERE sale_id = ?').get(sale.id)).total);
+        if (req.user.role !== 'owner' && await ownerMoneyOn(db, sale.id) > 0.009) {
+          const e = new Error(OWNER_CANCEL_MESSAGE); e.statusCode = 400; throw e;
+        }
         if (takenNow - refundedNow > 0.01) {
           const e = new Error('This sale has an unrefunded balance — refund it first, then cancel.'); e.statusCode = 400; throw e;
         }
@@ -3860,6 +3887,16 @@ router.post(
       if (Number(amount) > paymentTotal) {
         return res.status(400).json({ success: false, message: `Refund amount cannot exceed what was actually paid (₹${paymentTotal.toFixed(2)}).` });
       }
+      // Owner money (an owner advance or an order-book payment) never went
+      // into the drawer, so only the owner can give it back (Ruling 11).
+      // Everyone else is capped at the register money.
+      const ownerMoney = ownerMoneyOn(db, req.params.id);
+      if (req.user.role !== 'owner' && ownerMoney > 0.009 && Number(amount) > round2(paymentTotal - ownerMoney) + 0.009) {
+        return res.status(400).json({ success: false, message: OWNER_REFUND_MESSAGE });
+      }
+      // The owner gives back owner money first; the rest is register money.
+      const ownerPart = req.user.role === 'owner' ? round2(Math.min(Number(amount), ownerMoney)) : 0;
+      const registerPart = round2(Number(amount) - ownerPart);
 
       // Enforce refund limit for managers and counter staff (same cap —
       // counter_staff granted refund/cancel access 2026-08-31, reusing this
@@ -3880,7 +3917,8 @@ router.post(
       // same-day and past-day branches below (a past-day refund is real
       // cash leaving TODAY's drawer, logged as an expense instead of a
       // same-day refund line, but it's still today's physical cash).
-      if (refund_method === 'cash' && !hasOpenRegister(db, sale.location_id)) {
+      const drawerCash = refund_method === 'cash' && registerPart > 0.009;
+      if (drawerCash && !hasOpenRegister(db, sale.location_id)) {
         return res.status(400).json({ success: false, message: REGISTER_CLOSED_MESSAGE });
       }
 
@@ -3891,8 +3929,8 @@ router.post(
         if (await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id)) {
           const e = new Error('Refund already exists for this sale'); e.statusCode = 409; throw e;
         }
-        const register = refund_method === 'cash' ? await lockOpenRegister(db, sale.location_id) : null;
-        if (refund_method === 'cash' && !register) throw registerClosedError();
+        const register = drawerCash ? await lockOpenRegister(db, sale.location_id) : null;
+        if (drawerCash && !register) throw registerClosedError();
 
         // A refund on a sale that has a bill gets a credit note number (new
         // bill series, old bills too; taken in this transaction so a failed
@@ -3901,9 +3939,9 @@ router.post(
         if (sale.invoice_number) await assertMonthOpen(db, sale.location_id, localToday());
         const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
-          `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)
-           VALUES (?, ?, ?, 'processed', ?, ?, ?, ?)`
-        ).run(req.params.id, amount, reason, req.user.id, req.user.id, refund_method, creditNote ? creditNote.number : null);
+          `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number, owner_amount)
+           VALUES (?, ?, ?, 'processed', ?, ?, ?, ?, ?)`
+        ).run(req.params.id, amount, reason, req.user.id, req.user.id, refund_method, creditNote ? creditNote.number : null, ownerPart > 0 ? ownerPart : null);
 
         await db.prepare("UPDATE sales SET payment_status = 'refunded', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(req.params.id);
 
@@ -3919,8 +3957,9 @@ router.post(
         // was. It is recorded once, as this refund row: close subtracts cash
         // refunds made in the session. (It used to add an expense row too for
         // a past-day sale, and close subtracted both.)
-        if (refund_method === 'cash') {
-          await db.prepare('UPDATE cash_registers SET total_refunds_cash = total_refunds_cash + ?, expected_cash = expected_cash - ? WHERE id = ?').run(amount, amount, register.id);
+        // Only the register part: owner money given back never leaves the drawer.
+        if (drawerCash) {
+          await db.prepare('UPDATE cash_registers SET total_refunds_cash = total_refunds_cash + ?, expected_cash = expected_cash - ? WHERE id = ?').run(registerPart, registerPart, register.id);
         }
       });
 

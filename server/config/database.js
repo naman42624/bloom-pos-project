@@ -1957,6 +1957,10 @@ function ensureCompatibilityColumns() {
   ensureColumn('sales', 'vendor_order_ref', 'VARCHAR(80)');
   ensureColumn('sales', 'owner_paid_claim_at', 'TIMESTAMP');
   ensureColumn('sales', 'owner_paid_claim_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  // The part of a refund given back out of owner money (payments kept
+  // outside the register). NULL on older rows means none of it was.
+  // No register sum takes this part.
+  ensureColumn('refunds', 'owner_amount', 'DECIMAL(10,2)');
 
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();

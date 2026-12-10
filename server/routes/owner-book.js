@@ -68,13 +68,15 @@ const PARTY_CUSTOMER_SQL = "(CASE WHEN s.order_type = 'delivery' AND s.sender_cu
 const VENDOR_NAME_SQL = "NULLIF(BTRIM(s.vendor_name), '')";
 
 // One row per sale with its money split. Book membership is checked by
-// IN_BOOK_SQL (needs the pay lateral).
+// IN_BOOK_SQL (needs the pay lateral). Money given back is netted out of paid
+// (and the owner share out of owner_received), so a refunded order is never
+// shown as Paid.
 const BOOK_SELECT = `
   SELECT s.id, s.invoice_number, s.sale_number, s.created_at, s.scheduled_date, s.vendor_order_ref,
     s.vendor_id, ${VENDOR_NAME_SQL} AS vendor_name, v.name AS vendor_row_name,
     s.grand_total, s.owner_paid_claim_at,
     ${PARTY_CUSTOMER_SQL} AS party_customer_id, cu.name AS customer_name,
-    pay.paid, pay.owner_received,
+    pay.paid - ref.refunded AS paid, pay.owner_received - ref.owner_refunded AS owner_received,
     (SELECT LEFT(string_agg(si.product_name, ', ' ORDER BY si.id), ${ITEMS_SHORT_LEN})
        FROM sale_items si WHERE si.sale_id = s.id) AS items_short,
     to_char((s.created_at AT TIME ZONE 'UTC') AT TIME ZONE ?, 'YYYY-MM-DD') AS local_date
@@ -85,6 +87,10 @@ const BOOK_SELECT = `
     FROM payments p LEFT JOIN users ou ON ou.id = p.received_by
     WHERE p.sale_id = s.id
   ) pay ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT COALESCE(SUM(r.amount), 0) AS refunded, COALESCE(SUM(r.owner_amount), 0) AS owner_refunded
+    FROM refunds r WHERE r.sale_id = s.id AND COALESCE(r.status, 'processed') = 'processed'
+  ) ref ON TRUE
   LEFT JOIN vendors v ON v.id = s.vendor_id
   LEFT JOIN users cu ON cu.id = ${PARTY_CUSTOMER_SQL}
 `;
@@ -204,9 +210,10 @@ async function markPaid(tx, ids, ownerId, createdAt) {
     const sale = byId.get(id);
     if (!sale || sale.status === 'cancelled') { skipped += 1; continue; }
     const money = await tx.prepare(`
-      SELECT COALESCE(SUM(p.amount), 0) AS paid,
+      SELECT COALESCE(SUM(p.amount), 0)
+          - (SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.sale_id = ? AND COALESCE(r.status, 'processed') = 'processed') AS paid,
         COALESCE(SUM(p.amount) FILTER (WHERE p.outside_register = 1 AND ou.role = 'owner'), 0) AS owner_received
-      FROM payments p LEFT JOIN users ou ON ou.id = p.received_by WHERE p.sale_id = ?`).get(id);
+      FROM payments p LEFT JOIN users ou ON ou.id = p.received_by WHERE p.sale_id = ?`).get(id, id);
     const inBook = sale.vendor_id != null || (sale.vendor_name && String(sale.vendor_name).trim())
       || Number(sale.balance_open) === 1 || sale.owner_paid_claim_at || r2(money.owner_received) > 0;
     if (!inBook) { skipped += 1; continue; }

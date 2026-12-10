@@ -351,7 +351,8 @@ check('statement: totals equal the rows; the date range leaves out an older orde
   assert(none.status === 400, `no party ${none.status}`);
 });
 
-const OWNER_PAID_EDIT = "Part of this order was paid to the owner, so its payments can't be changed here. Undo it in the owner's order book first, or use Add Payment.";
+const OWNER_PAID_EDIT = "Part of this order was paid to you, so its payments can't be changed here. For an order book payment, tap Undo on it first; for an advance, add a correcting payment.";
+const STAFF_PAID_EDIT = "Part of this order was paid to the owner, so its payments can't be changed here. Ask the owner.";
 
 check('edit sale: a payment change on a sale with owner money is refused; an unchanged list still saves other edits', async () => {
   await setup();
@@ -388,6 +389,111 @@ check('edit sale: a payment change on a sale with owner money is refused; an unc
   assert(JSON.stringify(await pays()) === JSON.stringify(afterBook), 'book payment changed');
   const u = await api('DELETE', `/owner-book/payments/${bookPay.id}`, S.owner.token);
   assert(u.status === 200, `undo after refused edit ${u.status}`);
+  // (d) a manager gets the same refusal in words with no order book in them
+  const rm = await api('PUT', `/sales/${H.id}`, S.manager.token, { payments: [{ method: 'cash', amount: 200 }] });
+  assert(rm.status === 409 && rm.body.message === STAFF_PAID_EDIT, `manager edit -> ${rm.status} ${rm.body && rm.body.message}`);
+  assert(!/book/i.test(rm.body.message), 'manager copy names the order book');
+});
+
+// ── Final review: owner money on refund and cancel (Ruling 11) ──
+const OWNER_REFUND_MSG = 'Part of this was paid to the owner. Ask the owner to give that part back.';
+const OWNER_CANCEL_MSG = 'Part of this was paid to the owner. Ask the owner to cancel it.';
+
+async function closeExpected() {
+  const r = await api('PUT', '/sales/register/close', S.owner.token, { location_id: TEST_LOCATION_ID, actual_cash: 0, preview: true });
+  assert(r.status === 200 && r.body.data && r.body.data.expected_cash !== undefined, `preview ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
+  return Number(r.body.data.expected_cash);
+}
+async function refundRow(saleId) {
+  const db = await getDb();
+  return db.prepare('SELECT amount, owner_amount, refund_method FROM refunds WHERE sale_id = ?').get(saleId);
+}
+
+check('refund/cancel: staff cannot pay owner money out of the drawer; the owner refunds the owner share with no register write, then cancels', async () => {
+  await setup();
+  if (!S.staff) S.staff = await makeUser('counter_staff');
+  const H = await pickupOrder(S.custB.id, 1000, { balance_open: true, owner_advance: { amount: 300, method: 'upi' } });
+  const reg0 = await regRow();
+  const exp0 = await closeExpected();
+  // nothing of this sale is register money
+  const r1 = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 100, reason: 'test', refund_method: 'cash' });
+  assert(r1.status === 400 && r1.body.message === OWNER_REFUND_MSG, `staff refund -> ${r1.status} ${r1.body && r1.body.message}`);
+  const r1m = await api('POST', `/sales/${H.id}/refund`, S.manager.token, { amount: 300, reason: 'test', refund_method: 'cash' });
+  assert(r1m.status === 400 && r1m.body.message === OWNER_REFUND_MSG, `manager refund -> ${r1m.status} ${r1m.body && r1m.body.message}`);
+  assert(!(await refundRow(H.id)), 'a refused refund left a row');
+  const c1 = await api('PUT', `/sales/${H.id}/cancel`, S.staff.token);
+  assert(c1.status === 400 && c1.body.message === OWNER_CANCEL_MSG, `staff cancel -> ${c1.status} ${c1.body && c1.body.message}`);
+  assert((await saleRow(H.id)).status !== 'cancelled', 'staff cancel went through');
+  // the owner gives the 300 back in cash: the drawer is not touched
+  const ro = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 300, reason: 'test', refund_method: 'cash' });
+  assert(ro.status === 201, `owner refund ${ro.status} ${JSON.stringify(ro.body)}`);
+  const rr = await refundRow(H.id);
+  assert(Number(rr.amount) === 300 && Number(rr.owner_amount) === 300, `refund row ${JSON.stringify(rr)}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), `register row changed ${JSON.stringify(reg0)} -> ${JSON.stringify(await regRow())}`);
+  assert(await closeExpected() === exp0, `close expected ${exp0} -> ${await closeExpected()}`);
+  // the owner book nets the refund out: not Paid, nothing received
+  const un = findOrder(await book('unpaid'), H.id);
+  assert(un && Number(un.order.owner_received) === 0 && Number(un.order.left) === 1000, `book row after refund ${JSON.stringify(un && un.order)}`);
+  const oc = await api('PUT', `/sales/${H.id}/cancel`, S.owner.token);
+  assert(oc.status === 200, `owner cancel ${oc.status} ${JSON.stringify(oc.body)}`);
+  assert((await saleRow(H.id)).status === 'cancelled', 'not cancelled');
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'register row changed by the cancel');
+  assert(await closeExpected() === exp0, 'close expected changed by the cancel');
+});
+
+check('refund: with owner money and counter cash, staff may refund only the counter cash (register debited as today)', async () => {
+  await setup();
+  if (!S.staff) S.staff = await makeUser('counter_staff');
+  const H = await pickupOrder(S.custB.id, 1000, { balance_open: true, owner_advance: { amount: 300, method: 'upi' } });
+  const pay = await api('POST', `/sales/${H.id}/payments`, S.owner.token, { payments: [{ method: 'cash', amount: 200 }] });
+  assert(pay.status === 201, `add payment ${pay.status} ${JSON.stringify(pay.body)}`);
+  const over = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 250, reason: 'test', refund_method: 'cash' });
+  assert(over.status === 400 && over.body.message === OWNER_REFUND_MSG, `staff over -> ${over.status} ${over.body && over.body.message}`);
+  const reg0 = await regRow();
+  const exp0 = await closeExpected();
+  const ok = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 200, reason: 'test', refund_method: 'cash' });
+  assert(ok.status === 201, `staff refund 200 ${ok.status} ${JSON.stringify(ok.body)}`);
+  const rr = await refundRow(H.id);
+  assert(Number(rr.amount) === 200 && Number(rr.owner_amount || 0) === 0, `refund row ${JSON.stringify(rr)}`);
+  assert(Number((await regRow()).expected_cash) === Number(reg0.expected_cash) - 200, 'register not debited 200');
+  assert(await closeExpected() === exp0 - 200, `close expected ${exp0} -> ${await closeExpected()}`);
+  const c = await api('PUT', `/sales/${H.id}/cancel`, S.staff.token);
+  assert(c.status === 400 && c.body.message === OWNER_CANCEL_MSG, `staff cancel with owner money left -> ${c.status} ${c.body && c.body.message}`);
+});
+
+check('owner book: an order marked paid and then refunded is not shown as Paid', async () => {
+  await setup();
+  const J = await pickupOrder(S.custB.id, 400, { balance_open: true });
+  const mp = await api('POST', '/owner-book/mark-paid', S.owner.token, { sale_ids: [J.id] });
+  assert(mp.status === 200 && mp.body.data.marked === 1, `mark ${mp.status}`);
+  assert(findOrder(await book('paid'), J.id), 'J not in Paid after mark');
+  const reg0 = await regRow();
+  const rf = await api('POST', `/sales/${J.id}/refund`, S.owner.token, { amount: 400, reason: 'test', refund_method: 'upi' });
+  assert(rf.status === 201, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'owner-share UPI refund touched the register');
+  assert(!findOrder(await book('paid'), J.id), 'refunded order still in Paid');
+  const un = findOrder(await book('unpaid'), J.id);
+  assert(un && Number(un.order.left) === 400, `refunded order row ${JSON.stringify(un && un.order)}`);
+});
+
+check('collect dues: general dues never land on a "Counter or owner" order; a payment aimed at one leaves dues alone', async () => {
+  await setup();
+  const cust = await makeUser('customer', { location: false });
+  const open = await pickupOrder(cust.id, 350, { balance_open: true });
+  const credit = await pickupOrder(cust.id, 500, {});
+  assert(await dues(cust.id) === 500, `dues at start ${await dues(cust.id)}`);
+  const r = await api('POST', `/customers/${cust.id}/credits`, S.owner.token, { amount: 500, method: 'upi', location_id: TEST_LOCATION_ID });
+  assert(r.status === 201, `collect ${r.status} ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  const paidOn = async (id) => Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE sale_id = ?').get(id)).t);
+  assert(await paidOn(credit.id) === 500, `credit order got ${await paidOn(credit.id)}`);
+  assert(await paidOn(open.id) === 0, `open order got ${await paidOn(open.id)}`);
+  assert(await dues(cust.id) === 0, `dues after ${await dues(cust.id)}`);
+  // a payment aimed at the open order: dues stay as they are
+  const t = await api('POST', `/customers/${cust.id}/credits`, S.owner.token, { amount: 100, method: 'upi', sale_id: open.id, location_id: TEST_LOCATION_ID });
+  assert(t.status === 201, `aimed payment ${t.status} ${JSON.stringify(t.body)}`);
+  assert(await paidOn(open.id) === 100, `open order got ${await paidOn(open.id)}`);
+  assert(await dues(cust.id) === 0, `dues changed to ${await dues(cust.id)}`);
 });
 
 async function cleanup() {
@@ -410,6 +516,7 @@ async function cleanup() {
   for (const id of S.vendorIds) { try { await db.prepare('DELETE FROM vendors WHERE id = ?').run(id); } catch (_e) { /* ignore */ } }
   for (const id of S.userIds) {
     try { await db.prepare('DELETE FROM notifications WHERE user_id = ?').run(id); } catch (_e) { /* optional */ }
+    try { await db.prepare('DELETE FROM credit_payments WHERE customer_id = ?').run(id); } catch (_e) { /* optional */ }
     try {
       await db.prepare('DELETE FROM user_locations WHERE user_id = ?').run(id);
       await db.prepare('DELETE FROM users WHERE id = ?').run(id);
