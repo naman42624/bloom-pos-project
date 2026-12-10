@@ -129,6 +129,14 @@ test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
   eq(two.fields.receiverPhone, '9876543210'); ok(!two.warnings.some(w => w.startsWith('Phone looks wrong')));
 });
 
+test('fix 4a: an unreadable Date/Time heading is a note, not ASAP', () => {
+  const fx = p.parseOrderMessage('Time - evening\nRavi\n9876543210\nBunch FOO', ctx).fields;
+  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true });
+  ok(fx.notes.includes('Time: evening'));
+  const dx = p.parseOrderMessage('Date - after diwali\nBunch FOO', ctx).fields;
+  m(dx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true }); ok(dx.notes.includes('Date: after diwali'));
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }

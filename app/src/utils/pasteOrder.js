@@ -332,16 +332,20 @@ export function fieldsFromLines(lines, ctx = {}) {
   const warnings = [];
 
   const when = {};
+  const whenNotes = [];
   lines.forEach((line, i) => {
     if (line.label !== 'when') return;
     const v = lineValue(lines, i, heads);
     const got = readWhen(v, c);
     if (got) { for (const [k, val] of Object.entries(got)) if (when[k] == null) when[k] = val; return; }
-    // A When line nothing can be read from ("jaldi bhejo", "turant") means as soon as possible.
-    // A bare built-in heading ("Date:") followed by its own When lines is only a heading.
+    // Only a whole line that is a learned When phrase ("jaldi bhejo", "turant") means as soon as possible.
+    // Anything else unreadable ("Time - evening") goes to the note; a bare "Date:" heading gives nothing.
     const h = matchHeading(line.text, heads);
-    const bareBuiltIn = !v && h && h.source === 'built-in';
-    if (!bareBuiltIn) when.asap = true;
+    if (h && h.label === 'when' && h.source === 'learned' && !h.rest) when.asap = true;
+    else if (v) {
+      const head = h && h.label === 'when' && h.rest ? headWord(line.text) : null;
+      whenNotes.push(head ? `${head[0].toUpperCase()}${head.slice(1)}: ${v}` : v);
+    }
   });
 
   // Receiver; "name, address" on one line splits at the first comma.
@@ -409,7 +413,7 @@ export function fieldsFromLines(lines, ctx = {}) {
     asap, date, time, timeGuessed, fulfilment, fulfilmentGuessed, receiverName, receiverPhone, address,
     cardMessage: card.join('\n'), itemText: items.join(', '), itemParts: parts, price, priceSource,
     rush: asap || starred, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
-    vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: get('note').filter(Boolean),
+    vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: [...whenNotes, ...get('note').filter(Boolean)],
   };
   return { fields, warnings };
 }
