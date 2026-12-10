@@ -1,7 +1,7 @@
 // Sale fields only the owner may see (spec section 8). Stripped from every
 // non-owner response that carries a sales row, an audit row or its states.
 
-const OWNER_ONLY_SALE_FIELDS = ['vendor_name', 'vendor_id', 'vendor_order_ref', 'owner_paid_claim_at', 'owner_paid_claim_by'];
+const OWNER_ONLY_SALE_FIELDS = ['vendor_name', 'vendor_id', 'vendor_order_ref', 'owner_paid_claim_at', 'owner_paid_claim_by', 'owner_money_left'];
 
 function stripFields(o) {
   if (!o || typeof o !== 'object') return;

@@ -527,7 +527,15 @@ export default function SaleDetailScreen({ route, navigation }) {
     }
   };
 
+  // The owner may give back money paid to them after a refund already exists
+  // (the server allows that one follow-up, capped at owner money left).
+  const ownerShareLeft = user?.role === 'owner' && sale && sale.refund && sale.status !== 'cancelled'
+    ? Number(sale.owner_money_left || 0) : 0;
   const goToRefund = () => {
+    if (ownerShareLeft > 0.009) {
+      navigation.navigate('RefundSale', { saleId, grandTotal: sale.grand_total, locationId: sale.location_id, ownerShare: ownerShareLeft });
+      return;
+    }
     navigation.navigate('RefundSale', { saleId, grandTotal: sale.grand_total, locationId: sale.location_id });
   };
 
@@ -539,9 +547,15 @@ export default function SaleDetailScreen({ route, navigation }) {
     // a dead-end error with no next step (staff-ux-checklist #6, added
     // 2026-09-01 after exactly that happened in live testing).
     const paidTotal = (sale.payments || []).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-    const refundedTotal = Number(sale.refund?.amount || 0);
+    const refundedTotal = Number(sale.refunded_total ?? sale.refund?.amount ?? 0);
     const unrefundedBalance = paidTotal - refundedTotal;
 
+    // A refund exists and money is still held: only the owner can give back
+    // what was paid to them, so staff are not sent to a refund that fails.
+    if (unrefundedBalance > 0.01 && sale.refund && user?.role !== 'owner') {
+      showAlert('Ask the owner', 'Part of this was paid to the owner. Ask the owner to cancel it.');
+      return;
+    }
     if (unrefundedBalance > 0.01) {
       const message = `This order was paid ₹${unrefundedBalance.toFixed(2)}. Cancelling won't return that money on its own — refund the customer first, then cancel.`;
       showConfirm(
@@ -1933,6 +1947,21 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.actionBtnText}>Cancel</Text>
             </TouchableOpacity>
           )}
+        </View>
+      )}
+
+      {/* Owner only: money paid to the owner is still held after a refund */}
+      {ownerShareLeft > 0.009 && (
+        <View style={styles.actions}>
+          <TouchableOpacity
+            style={[styles.actionBtn, { backgroundColor: Colors.error, flex: 1 }]}
+            onPress={goToRefund}
+            accessibilityRole="button"
+            accessibilityLabel={`Give back owner share ₹${ownerShareLeft.toFixed(2)}`}
+          >
+            <Ionicons name="arrow-undo" size={18} color={Colors.white} />
+            <Text style={styles.actionBtnText}>Give back owner share ₹{ownerShareLeft.toFixed(2)}</Text>
+          </TouchableOpacity>
         </View>
       )}
 

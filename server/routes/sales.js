@@ -856,6 +856,7 @@ const STAFF_OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to the owner,
 const OWNER_REFUND_MESSAGE = 'Part of this was paid to the owner. Ask the owner to give that part back.';
 const OWNER_CANCEL_MESSAGE = 'Part of this was paid to the owner. Ask the owner to cancel it.';
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const ownerLeftMessage = (left) => `Only ₹${round2(left)} of owner money is left on this order. Refund ₹${round2(left)} or less.`;
 
 // Owner money still held on a sale: owner advance and order book payments
 // (kept outside the register), less what the owner already gave back.
@@ -1997,7 +1998,11 @@ router.get('/:id', authenticate, async (req, res, next) => {
     if (sale.order_type === 'pre_order') {
       sale.pre_order = preOrder;
     }
-    sale.refund = refund;
+    sale.refund = refund; // the first refund row (older screens read it)
+    // Every processed refund (the owner may add one for owner money), and,
+    // for the owner only, owner money still held on the sale.
+    sale.refunded_total = round2((await db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed'").get(req.params.id)).total);
+    if (req.user.role === 'owner') sale.owner_money_left = await ownerMoneyOn(db, req.params.id);
     sale.delivery = delivery;
     // Old dues the customer paid together with this order (not part of its total).
     sale.dues_collected = (await db.prepare(`
@@ -3877,8 +3882,11 @@ router.post(
       const existing = db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id);
       const isFollowUp = !!existing;
       if (existing && req.user.role !== 'owner') return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
-      if (existing && Number(amount) > ownerMoneyOn(db, req.params.id) + 0.009) {
-        return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
+      if (existing) {
+        const left = ownerMoneyOn(db, req.params.id);
+        if (Number(amount) > left + 0.009) {
+          return res.status(409).json({ success: false, message: left > 0.009 ? ownerLeftMessage(left) : 'Refund already exists for this sale' });
+        }
       }
       // Capped against what was actually PAID, not the sale's grand_total —
       // those two only match on a fully-paid sale. A sale paid ₹100 of ₹300
@@ -3935,8 +3943,11 @@ router.post(
         // owner share can't be given back twice
         const hasRefund = !!(await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id));
         const ownerNow = await ownerMoneyOn(db, req.params.id);
-        if (hasRefund && (!isFollowUp || Number(amount) > ownerNow + 0.009)) {
+        if (hasRefund && !isFollowUp) {
           const e = new Error('Refund already exists for this sale'); e.statusCode = 409; throw e;
+        }
+        if (hasRefund && Number(amount) > ownerNow + 0.009) {
+          const e = new Error(ownerNow > 0.009 ? ownerLeftMessage(ownerNow) : 'Refund already exists for this sale'); e.statusCode = 409; throw e;
         }
         if (ownerPart > ownerNow + 0.009
           || (req.user.role !== 'owner' && Number(amount) > round2(paymentTotal - ownerNow) + 0.009)) {

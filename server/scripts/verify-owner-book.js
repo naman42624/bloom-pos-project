@@ -502,8 +502,11 @@ check('second refund: after staff refund the counter cash, the owner refunds the
   assert(s1.status === 201, `staff refund ${s1.status} ${JSON.stringify(s1.body)}`);
   const s2 = await api('POST', `/sales/${H.id}/refund`, S.staff.token, { amount: 100, reason: 'test', refund_method: 'upi' });
   assert(s2.status === 409, `second staff refund ${s2.status}`);
+  assert(s2.body.message === 'Refund already exists for this sale', `staff second refund copy ${s2.body.message}`);
   const o1 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 301, reason: 'test', refund_method: 'cash' });
-  assert(o1.status === 409 || o1.status === 400, `owner over owner money ${o1.status}`);
+  assert(o1.status === 409 && o1.body.message === 'Only ₹300 of owner money is left on this order. Refund ₹300 or less.', `owner over owner money ${o1.status} ${o1.body && o1.body.message}`);
+  const d1 = await api('GET', `/sales/${H.id}`, S.owner.token);
+  assert(Number(d1.body.data.owner_money_left) === 300 && Number(d1.body.data.refunded_total) === 500, `detail before ${d1.body.data.owner_money_left} ${d1.body.data.refunded_total}`);
   const reg0 = await regRow();
   const exp0 = await closeExpected();
   const o2 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 300, reason: 'test', refund_method: 'cash' });
@@ -513,6 +516,12 @@ check('second refund: after staff refund the counter cash, the owner refunds the
   assert(rows.length === 2, `refund rows ${JSON.stringify(rows)}`);
   assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'owner second refund touched the register');
   assert(await closeExpected() === exp0, 'close expected changed');
+  const d2 = await api('GET', `/sales/${H.id}`, S.owner.token);
+  assert(Number(d2.body.data.refunded_total) === 800 && Number(d2.body.data.owner_money_left) === 0, `owner detail ${d2.body.data.refunded_total} ${d2.body.data.owner_money_left}`);
+  assert(Number(d2.body.data.refund.amount) === 500, `first refund row ${JSON.stringify(d2.body.data.refund)}`);
+  const dm = await api('GET', `/sales/${H.id}`, S.manager.token);
+  assert(dm.status === 200 && Number(dm.body.data.refunded_total) === 800, `manager refunded_total ${dm.body.data && dm.body.data.refunded_total}`);
+  assert(!('owner_money_left' in dm.body.data), 'manager sees owner_money_left');
   const o3 = await api('POST', `/sales/${H.id}/refund`, S.owner.token, { amount: 1, reason: 'test', refund_method: 'upi' });
   assert(o3.status === 409, `third refund ${o3.status}`);
   const c = await api('PUT', `/sales/${H.id}/cancel`, S.owner.token);
