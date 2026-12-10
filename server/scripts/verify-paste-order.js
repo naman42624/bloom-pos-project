@@ -387,6 +387,26 @@ check('open balance: delivery convert-payment to_credit moves the balance into d
   assert(Number(row.balance_open) === 0 && Number(row.is_credit_sale) === 1, `flags ${row.balance_open}/${row.is_credit_sale}`);
 });
 
+check('convert pickup to delivery: a credit (not open) sale keeps the COD it got before; an open one gets 0', async () => {
+  await setup();
+  const pickup = (extra) => createSale(S.owner.token, {
+    location_id: TEST_LOCATION_ID, order_type: 'pickup', channel: 'walk_in', skip_assignment: true,
+    items: [{ product_name: `${tag} credconv`, quantity: 1, unit_price: 400, tax_rate: 0 }], customer_id: S.customer.id, ...extra,
+  });
+  const credit = await pickup({ is_credit_sale: true });
+  const open = await pickup({ balance_open: true });
+  assert(credit.status === 201 && open.status === 201, `create ${credit.status}/${open.status}`);
+  for (const r of [credit, open]) {
+    const c = await api('PUT', `/sales/${r.body.data.id}/convert-type`, S.owner.token, { new_order_type: 'delivery', delivery_address: '4 Credit Road', delivery_charges: 50 });
+    assert(c.status === 200, `convert ${c.status} ${JSON.stringify(c.body)}`);
+  }
+  // 79796fa: the new delivery row took the full unpaid amount, credit or not
+  const dc = await codRow(credit.body.data.id);
+  assert(Number(dc.cod_amount) === 450 && dc.cod_status === 'pending', `credit cod ${JSON.stringify(dc)}`);
+  const dop = await codRow(open.body.data.id);
+  assert(Number(dop.cod_amount) === 0 && dop.cod_status === 'collected', `open cod ${JSON.stringify(dop)}`);
+});
+
 async function cleanup() {
   const db = await getDb();
   if (S.owner) { try { await ensureClosed(S.owner.token, TEST_LOCATION_ID); } catch (e) { console.error(`   (cleanup warning: register ${e.message})`); } }

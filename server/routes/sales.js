@@ -3725,7 +3725,9 @@ router.put(
           const existingDelivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(sale.id);
           if (!existingDelivery) {
             const totalPaid = (await db.prepare('SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE sale_id = ?').get(sale.id)).total;
-            const codAmount = allowsCod(sale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
+            // Only an open-balance order skips COD here; a credit sale keeps
+            // its old behaviour on this path (controller ruling 8)
+            const codAmount = affectsDues(sale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
             await db.prepare(`
               INSERT INTO deliveries (sale_id, location_id, delivery_address, customer_name, customer_phone,
                 scheduled_date, scheduled_time, cod_amount, cod_status, created_at)
