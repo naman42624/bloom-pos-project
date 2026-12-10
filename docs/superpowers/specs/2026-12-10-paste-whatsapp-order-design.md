@@ -1,6 +1,6 @@
 # Paste WhatsApp order + owner's order book — design
 
-Date: 2026-12-10. Status: draft for owner review.
+Date: 2026-12-10. Status: approved by the owner 2026-12-10.
 
 ## 1. Why
 
@@ -109,7 +109,9 @@ All of these are case-insensitive and allow extra spaces, dashes, colons and emo
   - **Price codes:** an UPPERCASE word of 2-5 letters, using only A-I and O, where A=1 … I=9 and O=0 (FEO = 650, AOOO = 1000, FOO = 600).
     - **Where codes are read:** only on Item lines.
     - **How codes are shown:** the decoded value always appears beside the line, so a misread is visible.
-    - **With no Total:** the item price is the sum of the codes and line prices on the item lines. Quantities written before an item ("8 dairy milk BO") are not multiplied, because a code is a hint, not a calculation. The amber summary shows the sum so the owner can correct it.
+    - **Quantity × code (owner ruling, 2026-12-10):** a code is a per-piece price when its part starts with a quantity. The item text is split on commas, "and", "&" and new lines, and each part that starts with a number is multiplied. "8 dairy milk BO" = 8 × 20 = 160, and "3 fruit n nut EE" = 3 × 55 = 165.
+    - **A part starting with words is not multiplied:** in "Standing bunch of red and pink flowers with 5 Dairy milk FEO", the code is that part's price (650), even if a number appears inside it.
+    - **With no Total:** the item price is the sum of every part's value. The summary shows the sum and each part's working ("8 × 20 = 160") in amber, so the owner can correct it.
 - **Stars:** one or more `*` on an item or the message sets Rush.
 - **Payment phrases:**
   - **Advance:** "adv", "advance" + amount.
