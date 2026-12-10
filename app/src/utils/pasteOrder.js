@@ -119,3 +119,318 @@ export function readWhen(text, { now, timeZone }) {
   }
   return Object.keys(res).length ? res : null;
 }
+
+// ---------------------------------------------------------------------------
+// Message -> labelled lines -> fields -> Log Order form.
+// ctx = { now, timeZone, words: [{phrase, meaning}], isOwner, vendors: [{id, name}] }
+
+export const LABELS = ['when', 'receiver', 'phone', 'address', 'landmark', 'card', 'from', 'item', 'total', 'advance',
+  'cod', 'pending', 'pickup_pay', 'customer', 'vendor', 'vendor_ref', 'note', 'pickup', 'ignore'];
+const OWNER_ONLY = ['vendor', 'vendor_ref'];
+const MONEY_LABELS = ['total', 'advance', 'cod', 'pending', 'pickup_pay'];
+
+// Built-in heading words: [label, phrases]. Matched case-insensitively at the start of a line.
+const HEADINGS = [
+  ['when', ['date', 'time']],
+  ['receiver', ['receiver', 'receiver name', 'name']],
+  ['phone', ['phone', 'mobile', 'number', 'receiver number', 'receiver phn. no.', 'contact']],
+  ['address', ['address', 'receiver address', 'location', 'delivery at']],
+  ['landmark', ['landmark']],
+  ['card', ['message', 'message on card', 'printed message card', 'card']],
+  ['from', ['from', 'sender']],
+  ['item', ['item', 'items', 'products', 'product']],
+  ['total', ['total']],
+  ['advance', ['adv', 'advance']],
+  ['cod', ['cod', 'payment on delivery']],
+  ['pending', ['payment pending', 'note payment pending']],
+  ['pickup_pay', ['payment on pick up', 'payment on pickup']],
+  ['customer', ['customer', 'customer name']],
+  ['pickup', ['self pick', 'self pickup', 'pickup', 'pick up']],
+];
+const BUILT_IN = HEADINGS.flatMap(([label, phrases]) => phrases.map((phrase) => ({ phrase, label, source: 'built-in' })))
+  .sort((a, b) => b.phrase.length - a.phrase.length);
+
+const ITEM_WORDS = new Set(('bunch arrangement bouquet rose roses lily lilly orchid carnation gerbera flower flowers cake '
+  + 'chocolate chocolates dairy milk ferrero kitkat balloon balloons foil box basket vase paper wrapping wrap ribbon tag '
+  + 'gajra gajre petals kg dry fruit teddy').split(' '));
+
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const stripStars = (t) => t.replace(/\s*\*+\s*$/, '');
+const trimTail = (t) => String(t || '').replace(/[\s,]+$/, '').trim();
+const hasDigit = (t) => /\d/.test(t);
+const wordCount = (t) => t.split(/\s+/).filter(Boolean).length;
+const isPureAmount = (t) => /^\s*(?:rs\.?|₹|inr)?\s*\d[\d,]*(?:\.\d+)?\s*(?:\/-)?\s*$/i.test(t);
+
+function hasItemWord(t) {
+  return t.toLowerCase().split(/[^a-z]+/).some((w) => w && (ITEM_WORDS.has(w) || (w.endsWith('s') && ITEM_WORDS.has(w.slice(0, -1)))));
+}
+
+// True when the line is a phone number (good or bad): a readPhone hit, or 11+ digits with no letters.
+function looksLikePhone(t) {
+  if (readPhone(t)) return true;
+  return !/[a-z]/i.test(t) && t.replace(/\D/g, '').length >= 11;
+}
+
+function headingList(ctx) {
+  const learned = (ctx.words || [])
+    .filter((w) => w && w.phrase && LABELS.includes(w.meaning) && (ctx.isOwner || !OWNER_ONLY.includes(w.meaning)))
+    .map((w) => ({ phrase: String(w.phrase).trim().toLowerCase(), label: w.meaning, source: 'learned' }))
+    .sort((a, b) => b.phrase.length - a.phrase.length);
+  return [...learned, ...BUILT_IN].map((h) => ({ // learned words win
+    ...h, re: new RegExp('^' + escRe(h.phrase).replace(/\s+/g, '\\s*') + '(?:\\s*([:\\-–]+)\\s*|\\s+|$)(.*)$', 'i'),
+  }));
+}
+
+// Matches a heading word at the start of the line.
+// Returns {label, source, rest, sep} or null. sep is true when ":" or "-" follows the phrase.
+function matchHeading(text, heads) {
+  const t = stripStars(text.trim());
+  for (const h of heads) {
+    const mm = t.match(h.re);
+    if (mm) return { label: h.label, source: h.source, rest: mm[2].trim(), sep: !!mm[1] };
+  }
+  return null;
+}
+
+function matchVendor(text, ctx) {
+  if (!ctx.isOwner) return null;
+  const t = text.trim().toLowerCase();
+  return (ctx.vendors || []).find((v) => {
+    const n = String(v.name || '').trim().toLowerCase();
+    return n && (t === n || (t.startsWith(n) && /^[\s:\-–]/.test(t.slice(n.length))));
+  }) || null;
+}
+
+// The label-like phrase before ":" or "-", or a whole short line. Used for "Always read X as Y?".
+export function headWord(line) {
+  const t = stripStars(String(line || '').trim());
+  const mm = t.match(/^([^:\-–]+?)\s*[:\-–]/);
+  const cand = (mm ? mm[1] : t).replace(/[.\s]+$/, '').trim();
+  if (!cand || hasDigit(cand) || wordCount(cand) > 4 || !/[a-z]/i.test(cand)) return null;
+  return cand.toLowerCase();
+}
+
+// A heading inside a block ends the block when it is clearly a heading
+// ("Location - x", a bare "Address") or a money heading ("Total 1000/-").
+const endsBlock = (h) => h.sep || h.rest === '' || MONEY_LABELS.includes(h.label);
+
+// The label a line gets as part of an open block, or null when the block does not take it.
+function blockLine(block, t) {
+  if (looksLikePhone(t) && !/[a-z]/i.test(t.replace(/^\+?91/, ''))) return 'phone';
+  if (MONEY_LABELS.includes(block.label)) return isPureAmount(t) ? block.label : null;
+  if (block.label === 'item') {
+    if (block.count++ === 0) return 'item';
+    return hasItemWord(t) || itemParts(t).some((x) => x.value != null) ? 'item' : 'note';
+  }
+  if (block.label === 'card' && /^-\s*\S/.test(t)) return 'from';
+  return block.label;
+}
+
+// Pass 1: headings, blocks, vendors and the "line before Delivery at" customer hint.
+function labelHeadings(raw, ctx) {
+  const heads = headingList(ctx);
+  const out = [];
+  let block = null;
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i].trim();
+    const put = (label, source = 'built-in') => out.push({ text: raw[i], label, source });
+    if (!t) { put('ignore'); block = null; continue; }
+    if (/^delivery\s+at\b/i.test((raw[i + 1] || '').trim()) && !looksLikePhone(t)) { put('customer'); block = null; continue; }
+    if (matchVendor(t, ctx)) { put('vendor'); block = null; continue; }
+    const h = matchHeading(t, heads);
+    if (block && !(h && endsBlock(h))) {
+      const label = blockLine(block, t);
+      if (label) { put(label, block.source); continue; }
+      block = null;
+    }
+    if (h) {
+      const label = h.label === 'total' && hasItemWord(h.rest) ? 'item' : h.label;
+      put(label, h.source);
+      block = h.rest === '' && label !== 'pickup' ? { label, source: h.source, count: 0 } : null;
+      continue;
+    }
+    block = null;
+    put(null);
+  }
+  return out;
+}
+
+// Pass 2: unlabelled lines that read as a phone, a sign-off, an item or a date/time.
+function labelByContent(lines, ctx) {
+  let last = null;
+  for (const line of lines) {
+    const t = line.text.trim();
+    if (line.label === null) {
+      if (looksLikePhone(t)) line.label = 'phone';
+      else if (/^-\s*\S/.test(t) && (last === 'card' || last === 'from') && !hasItemWord(t)) line.label = 'from';
+      else if (hasItemWord(t)) line.label = 'item';
+      else if (readWhen(t, ctx)) line.label = 'when';
+      else if (itemParts(t).some((x) => x.value != null)) line.label = 'item';
+    }
+    if (line.label && line.label !== 'ignore') last = line.label;
+  }
+}
+
+// Pass 3: the unlabelled block before the first section is the receiver and address; the rest are notes.
+function labelReceiverBlock(lines) {
+  const zone = [];
+  for (const line of lines) {
+    if (line.label === null) zone.push(line);
+    else if (!['ignore', 'when'].includes(line.label)) break;
+  }
+  if (zone.length) {
+    const first = zone[0];
+    const t = trimTail(first.text);
+    const short = zone.find((l) => { const s = trimTail(l.text); return !hasDigit(s) && wordCount(s) <= 4; });
+    const name = t.includes(',') ? first : short;
+    for (const l of zone) l.label = l === name ? 'receiver' : 'address';
+  }
+  for (const line of lines) if (line.label === null) line.label = 'note';
+}
+
+export function labelLines(text, ctx = {}) {
+  const c = withDefaults(ctx);
+  const raw = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const lines = labelHeadings(raw, c);
+  labelByContent(lines, c);
+  labelReceiverBlock(lines);
+  return lines;
+}
+
+function withDefaults(ctx) {
+  return { now: new Date(), timeZone: 'Asia/Kolkata', words: [], isOwner: false, vendors: [], ...ctx };
+}
+
+// The part of a line that is the value for its label: the text after a matching heading word,
+// or the whole line. A bare heading on its own ("Address") gives ''.
+function lineValue(lines, i, heads) {
+  const line = lines[i];
+  const t = line.text.trim();
+  const h = matchHeading(t, heads);
+  let v = t;
+  if (h && h.label === line.label) {
+    v = h.rest;
+    // "Customer name" right before "Delivery at" is the customer's name, not a heading.
+    const next = lines[i + 1];
+    if (v === '' && !h.sep && line.label === 'customer' && (!next || next.label !== 'customer')) v = t;
+  } else if (h && h.label === 'total' && line.label === 'item') v = h.rest; // "Total 4 gajre ..." is an item
+  if (['item', 'from', 'note'].includes(line.label)) v = v.replace(/^[-•]\s*/, '');
+  return trimTail(stripStars(v));
+}
+
+const firstMoney = (vals) => { for (const v of vals) { const n = readMoney(v); if (n != null) return n; } return null; };
+
+export function fieldsFromLines(lines, ctx = {}) {
+  const c = withDefaults(ctx);
+  const heads = headingList(c);
+  const by = {};
+  lines.forEach((line, i) => {
+    if (!line.label || line.label === 'ignore') return;
+    (by[line.label] = by[line.label] || []).push(lineValue(lines, i, heads));
+  });
+  const get = (label) => by[label] || [];
+  const warnings = [];
+
+  const when = {};
+  for (const v of [...get('when')]) for (const [k, val] of Object.entries(readWhen(v, c) || {})) if (when[k] == null) when[k] = val;
+
+  // Receiver; "name, address" on one line splits at the first comma.
+  let receiverName = '';
+  const addressParts = [];
+  const recv = get('receiver').find(Boolean);
+  if (recv) {
+    const at = recv.indexOf(',');
+    receiverName = at >= 0 ? recv.slice(0, at).trim() : recv;
+    if (at >= 0 && trimTail(recv.slice(at + 1))) addressParts.push(trimTail(recv.slice(at + 1)));
+  }
+  addressParts.push(...get('address').filter(Boolean));
+  let address = addressParts.join(', ');
+  const landmark = get('landmark').filter(Boolean).join(', ');
+  if (landmark) address = address ? `${address}, Landmark: ${landmark}` : `Landmark: ${landmark}`;
+
+  let receiverPhone = null;
+  for (const v of get('phone')) { receiverPhone = readPhone(v); if (receiverPhone) break; }
+  for (const line of lines) {
+    const runs = line.text.match(/\d[\d\s-]*\d/g) || [];
+    const long = runs.map((r) => r.replace(/\D/g, '')).find((d) => d.length >= 11);
+    if (long && !readPhone(line.text)) warnings.push(`Phone looks wrong: ${long}`);
+  }
+
+  const froms = get('from').filter(Boolean);
+  const card = get('card').filter(Boolean);
+  if (froms.length) card.push(`From: ${froms.join(', ')}`);
+
+  const items = get('item').filter(Boolean);
+  const parts = items.flatMap((v) => itemParts(v));
+  const total = firstMoney(get('total'));
+  const partValues = parts.map((x) => x.value).filter((x) => x != null);
+  let price = null, priceSource = null;
+  if (total != null) { price = total; priceSource = 'total'; }
+  else if (partValues.length) { price = partValues.reduce((a, b) => a + b, 0); priceSource = 'parts'; }
+
+  const advance = firstMoney(get('advance'));
+  const codAmount = firstMoney(get('cod'));
+  const pendingAmount = firstMoney(get('pending'));
+  const pickupPayAmount = firstMoney(get('pickup_pay'));
+  const plan = codAmount != null ? 'cod' : (by.pending ? 'dues' : 'open');
+  if (plan === 'cod' && price != null && codAmount !== price - (advance || 0)) {
+    warnings.push(`Collect on delivery ₹${codAmount} but the order is ₹${price}`);
+  }
+
+  const pendingName = get('pending').map((v) => v.replace(/(?:rs\.?|₹|inr)?\s*\d[\d,]*(?:\.\d+)?\s*(?:\/-)?/gi, '').trim()).find(Boolean);
+  const customerHint = get('customer').find(Boolean) || pendingName || '';
+
+  const vendor = lines.filter((l) => l.label === 'vendor').map((l) => matchVendor(l.text, c)).find(Boolean);
+
+  const fulfilment = by.pickup || by.pickup_pay ? 'pickup' : 'delivery';
+  const fulfilmentGuessed = fulfilment === 'delivery' && !address && !by.address && !by.landmark;
+
+  const asap = !!when.asap;
+  const date = when.date || readWhen('today', c).date;
+  const timeGuessed = !asap && !when.time;
+  const time = asap ? null : (when.time || '17:00');
+  const starred = lines.some((l) => { const t = l.text.trim(); return l.label !== 'ignore' && /\*$/.test(t) && !/^\*/.test(t); });
+
+  if (fulfilment === 'delivery' && !receiverPhone) warnings.push('No phone found');
+  if (!items.length) warnings.push('No item found');
+  if (price == null) warnings.push('No price found — add it on the next screen');
+
+  const fields = {
+    asap, date, time, timeGuessed, fulfilment, fulfilmentGuessed, receiverName, receiverPhone, address,
+    cardMessage: card.join('\n'), itemText: items.join(', '), itemParts: parts, price, priceSource,
+    rush: asap || starred, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
+    vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: get('note').filter(Boolean),
+  };
+  return { fields, warnings };
+}
+
+export function parseOrderMessage(text, ctx = {}) {
+  const lines = labelLines(text, ctx);
+  const { fields, warnings } = fieldsFromLines(lines, ctx);
+  return { lines, fields, warnings };
+}
+
+// Fields -> the pre-fill Log Order takes. The whole item text is one custom item.
+export function pasteToForm(f) {
+  const note = [...(f.notes || [])];
+  if (f.timeGuessed) note.push('Any time before 5 PM');
+  if (f.cardMessage) note.push(`Card message: ${f.cardMessage}`);
+  return {
+    channel: 'whatsapp',
+    fulfilment: f.fulfilment,
+    receiverName: f.receiverName,
+    receiverPhone: f.receiverPhone,
+    deliveryAddress: f.address,
+    scheduledDate: f.date,
+    scheduledTime: f.time,
+    priority: f.rush ? 'rush' : 'normal',
+    note: note.join('\n'),
+    items: f.itemText ? [{ product_id: null, product_name: f.itemText, quantity: 1, unit_price: f.price ?? 0 }] : [],
+    balancePlan: f.plan,
+    codAmount: f.codAmount,
+    ownerAdvance: f.advance ? { amount: f.advance, method: 'upi' } : null,
+    customerHint: f.customerHint,
+    vendorId: f.vendorId,
+    vendorRef: f.vendorRef,
+  };
+}

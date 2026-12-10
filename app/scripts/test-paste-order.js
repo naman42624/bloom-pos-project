@@ -64,6 +64,45 @@ test('readWhen', () => {
   eq(p.readWhen('Happy birthday', tz), null);
 });
 
+// ---- Task 2: message -> labelled lines -> fields -> Log Order form ----
+const F = require('./fixtures/paste-orders');
+const ctx = { ...tz, words: [], isOwner: true, vendors: [] };
+const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, vendors: [] }).fields;
+
+test('E1-E4: asap, labelled, unlabelled item, no date', () => {
+  m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); ok(r('e2').cardMessage.includes('From:'));
+  m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
+  m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
+});
+test('E5-E8: cod + bad phone, blocks, customer hint, comma split', () => {
+  m(r('e5'), { plan: 'cod', codAmount: 500, price: 500, receiverPhone: null }); ok(p.parseOrderMessage(F.e5, ctx).warnings.some(w => w.startsWith('Phone looks wrong')));
+  m(r('e6'), { receiverPhone: '9876543206', address: 'pims hospital' }); ok(r('e6').itemText.includes('16 Ferrero'));
+  m(r('e7'), { customerHint: 'Customer name', price: 1000, priceSource: 'total', address: 'abcd bakery' });
+  m(r('e8'), { receiverName: 'receiver_name', address: 'addrees', receiverPhone: '9876543208' });
+});
+test('E9-E12: pickup, stars, pending dues, qty x @price', () => {
+  m(r('e9'), { fulfilment: 'pickup', date: '2026-12-11', time: '10:30', price: 450, advance: 100, plan: 'open' });
+  m(r('e10'), { price: 600, rush: true, asap: true });
+  m(r('e11'), { date: '2026-12-10', time: '09:00', price: 1000, rush: true, plan: 'dues', pendingAmount: 1000, customerHint: 'Mr Abcdddd', receiverName: 'Mrs Sarika' });
+  m(r('e12'), { fulfilment: 'pickup', price: 1800, advance: 500, pickupPayAmount: 1300, receiverPhone: '9876543210', plan: 'open' });
+});
+test('learned words and owner-only vendors', () => {
+  const lw = p.parseOrderMessage('Venue - Hotel Blue\n9876543211\nBunch FOO', { ...tz, words: [{ phrase: 'venue', meaning: 'address' }], isOwner: true, vendors: [] });
+  eq(lw.fields.address, 'Hotel Blue');
+  const v = { ...tz, words: [], vendors: [{ id: 3, name: 'Rose Point' }] };
+  eq(p.parseOrderMessage('Rose Point\nBunch FOO', { ...v, isOwner: true }).fields.vendorId, 3);
+  eq(p.parseOrderMessage('Rose Point\nBunch FOO', { ...v, isOwner: false }).fields.vendorId, null);
+});
+test('relabel recompute, form mapping, headWord', () => {
+  const L = p.labelLines(F.e8, ctx); L[0].label = 'note'; L[0].source = 'manual'; eq(p.fieldsFromLines(L, ctx).fields.receiverName, '');
+  const f = p.pasteToForm(r('e9'));
+  m(f, { channel: 'whatsapp', fulfilment: 'pickup', scheduledDate: '2026-12-11', scheduledTime: '10:30', balancePlan: 'open' });
+  deq(f.ownerAdvance, { amount: 100, method: 'upi' }); eq(f.items[0].unit_price, 450);
+  ok(p.pasteToForm(r('e4')).note.includes('Any time before 5 PM'));
+  eq(p.headWord('Location - pims hospital'), 'location');
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }
