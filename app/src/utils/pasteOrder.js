@@ -82,33 +82,53 @@ function addDays({ y, mo, d }, n) {
   return iso(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
 }
 
+// Month names only as whole words ("Mayur", "Janakpuri", "Marine" are not months), or cut short with a dot.
+const MONTH = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\\.|\\b)';
+const monthNo = (name) => MONTHS.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+// True when y-mo-d is a real day (no 31 April, no 29 February outside a leap year).
+function realDay(y, mo, d) {
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+// Words that may sit next to a bare 10/12 on a line that is still just a date.
+const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send)\b/gi;
+function onlyWhenWordsLeft(rest) {
+  return rest.replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, ' ').replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g, ' ')
+    .replace(WHEN_FILLER, ' ').replace(/[^a-z0-9]+/gi, '') === '';
+}
+
 // Reads a delivery date and/or time. The shop date comes from the given time zone, never the device.
-// Returns only the keys found (date, time, asap) or null.
-export function readWhen(text, { now, timeZone }) {
+// Returns only the keys found (date, time, asap, badDate) or null. badDate is the text of a date that
+// does not exist (31/4, 31 feb); no date is set for it.
+// A bare 10/12 counts only when the line is just the date (a time and words like "evening" may sit
+// beside it), or with `lenient` (the line follows a Date / When heading): "Flat 23/4" is an address.
+export function readWhen(text, { now, timeZone, lenient = false }) {
   let t = String(text || '');
   const today = shopToday(now, timeZone);
   const todayIso = iso(today.y, today.mo, today.d);
   const res = {};
   const low = t.toLowerCase();
 
-  const mon = '(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*';
-  const dm = new RegExp('\\b(\\d{1,2})(?:st|nd|rd|th)?\\s*(?:of\\s+)?' + mon + '\\b', 'i');
-  const md = new RegExp('\\b' + mon + '\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!\\s*(?:am|pm|:))', 'i');
-  let day = null, month = null, mm;
-  if ((mm = t.match(dm))) { day = Number(mm[1]); month = MONTHS.indexOf(mm[2].toLowerCase()) + 1; t = t.replace(mm[0], ' '); }
-  else if ((mm = t.match(md))) { month = MONTHS.indexOf(mm[1].toLowerCase()) + 1; day = Number(mm[2]); t = t.replace(mm[0], ' '); }
-  else if ((mm = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?\b/)) && Number(mm[2]) >= 1 && Number(mm[2]) <= 12) {
-    day = Number(mm[1]); month = Number(mm[2]); t = t.replace(mm[0], ' '); // 10/12 = 10 December, next coming
+  const dm = new RegExp('\\b(\\d{1,2})(?:st|nd|rd|th)?\\s*(?:of\\s+)?' + MONTH, 'i');
+  const md = new RegExp('\\b' + MONTH + '\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!\\s*(?:am|pm|:))', 'i');
+  let day = null, month = null, found = null, mm;
+  if ((mm = t.match(dm))) { day = Number(mm[1]); month = monthNo(mm[2]); found = mm[0]; }
+  else if ((mm = t.match(md))) { month = monthNo(mm[1]); day = Number(mm[2]); found = mm[0]; }
+  else if ((mm = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?\b/)) && Number(mm[2]) >= 1 && Number(mm[2]) <= 12
+    && (lenient || onlyWhenWordsLeft(t.replace(mm[0], ' ')))) {
+    day = Number(mm[1]); month = Number(mm[2]); found = mm[0]; // 10/12 = 10 December, next coming
   }
+  if (found) t = t.replace(found, ' ');
 
-  if (day != null && day >= 1 && day <= 31) {
+  if (found) {
     let year = today.y;
     if (iso(year, month, day) < todayIso) year += 1;
-    res.date = iso(year, month, day);
+    if (day >= 1 && realDay(year, month, day)) res.date = iso(year, month, day);
+    else res.badDate = found.trim();
   } else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
   else if (/\b(today|aaj)\b/.test(low)) res.date = todayIso;
 
-  if (/\b(abhi|asap|urgent|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date) res.date = todayIso; }
+  if (/\b(abhi|asap|urgent|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date && !res.badDate) res.date = todayIso; }
 
   const tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
   if (tm) {
@@ -151,7 +171,7 @@ const BUILT_IN = HEADINGS.flatMap(([label, phrases]) => phrases.map((phrase) => 
 
 const ITEM_WORDS = new Set(('bunch arrangement bouquet rose roses lily lilly orchid carnation gerbera flower flowers cake '
   + 'chocolate chocolates dairy milk ferrero kitkat balloon balloons foil box basket vase paper wrapping wrap ribbon tag '
-  + 'gajra gajre petals kg dry fruit teddy').split(' '));
+  + 'gajra gajre petals kg dry fruit teddy marigold marigolds genda garland garlands').split(' '));
 
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const stripStars = (t) => t.replace(/\s*\*+\s*$/, '');
@@ -216,7 +236,8 @@ const endsBlock = (h) => h.sep || h.rest === '' || MONEY_LABELS.includes(h.label
 // The label a line gets as part of an open block, or null when the block does not take it.
 function blockLine(block, t, ctx) {
   if (looksLikePhone(t) && !/[a-z]/i.test(t.replace(/^\+?91/, ''))) return 'phone';
-  if (block.label === 'when') return readWhen(t, ctx) ? 'when' : null;
+  // The first line under a bare Date / When heading may carry a bare 10/12 beside other words.
+  if (block.label === 'when') return readWhen(t, { ...ctx, lenient: block.count++ === 0 }) ? 'when' : null;
   if (MONEY_LABELS.includes(block.label)) return isPureAmount(t) ? block.label : null;
   if (block.label === 'item') {
     if (block.count++ === 0) return 'item';
@@ -336,16 +357,23 @@ export function fieldsFromLines(lines, ctx = {}) {
   lines.forEach((line, i) => {
     if (line.label !== 'when') return;
     const v = lineValue(lines, i, heads);
-    const got = readWhen(v, c);
-    if (got) { for (const [k, val] of Object.entries(got)) if (when[k] == null) when[k] = val; return; }
-    // Only a whole line that is a learned When phrase ("jaldi bhejo", "turant") means as soon as possible.
-    // Anything else unreadable ("Time - evening") goes to the note; a bare "Date:" heading gives nothing.
     const h = matchHeading(line.text, heads);
-    if (h && h.label === 'when' && h.source === 'learned' && !h.rest) when.asap = true;
-    else if (v) {
+    const asNote = () => {
       const head = h && h.label === 'when' && h.rest ? headWord(line.text) : null;
       whenNotes.push(head ? `${head[0].toUpperCase()}${head.slice(1)}: ${v}` : v);
+    };
+    // The line already reads as When (a heading, a block, or a tap), so a bare 10/12 on it counts.
+    const got = readWhen(v, { ...c, lenient: true });
+    if (got) {
+      for (const [k, val] of Object.entries(got)) if (k !== 'badDate' && when[k] == null) when[k] = val;
+      // A day that does not exist (31/4) sets no date; the words are kept in the note.
+      if (got.badDate) { warnings.push(`Date looks wrong: ${got.badDate}`); asNote(); }
+      return;
     }
+    // Only a whole line that is a learned When phrase ("jaldi bhejo", "turant") means as soon as possible.
+    // Anything else unreadable ("Time - evening") goes to the note; a bare "Date:" heading gives nothing.
+    if (h && h.label === 'when' && h.source === 'learned' && !h.rest) when.asap = true;
+    else if (v) asNote();
   });
 
   // Receiver; "name, address" on one line splits at the first comma.
@@ -405,6 +433,7 @@ export function fieldsFromLines(lines, ctx = {}) {
   const time = asap ? null : (when.time || '17:00');
   const starred = lines.some((l) => { const t = l.text.trim(); return l.label !== 'ignore' && /\*$/.test(t) && !/^\*/.test(t); });
 
+  if (fulfilment === 'delivery' && !address) warnings.push('No address found');
   if (fulfilment === 'delivery' && !receiverPhone) warnings.push('No phone found');
   if (!items.length) warnings.push('No item found');
   if (price == null) warnings.push('No price found — add it on the next screen');
@@ -518,6 +547,8 @@ export function planSentence(f, isOwner) {
 export function warningText(w) {
   if (w === 'No phone found') return 'No phone found — tap a line to mark it Phone, or add it on the next screen';
   if (w === 'No item found') return 'No item found — tap a line to mark it Item, or add it on the next screen';
+  if (w === 'No address found') return 'No address found — tap a line to mark it Address, or add it on the next screen';
+  if (/^Date looks wrong: /.test(w)) return `${w} — pick the date on the next screen`;
   if (/^Phone looks wrong: /.test(w)) return `${w} — check the number on the next screen`;
   return w;
 }

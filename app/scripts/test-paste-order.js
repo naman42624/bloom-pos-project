@@ -181,6 +181,52 @@ test('task 8: balanceChoiceDefault', () => {
   eq(p.balanceChoiceDefault({ pasted: 'something', fulfilment: 'pickup' }), 'open');
 });
 
+// ---- Final review I2: addresses are not dates ----
+test('I2: month names only as whole words; addresses stay addresses', () => {
+  eq(p.readWhen('B-4 Mayur Vihar Phase 1', tz), null);
+  eq(p.readWhen('C-2 Janakpuri, New Delhi', tz), null);
+  eq(p.readWhen('12 Marine Drive', tz), null);
+  eq(p.readWhen('5 Octagon Tower', tz), null);
+  deq(p.readWhen('14 Feb', tz), { date: '2027-02-14' });
+  deq(p.readWhen('Sept 20', tz), { date: '2027-09-20' });
+  deq(p.readWhen('20 dec. 6 pm', tz), { date: '2026-12-20', time: '18:00' });
+  const a = p.parseOrderMessage('Ravi\nB-4 Mayur Vihar Phase 1\n9876543210\nBunch FOO', ctx);
+  m(a.fields, { receiverName: 'Ravi', address: 'B-4 Mayur Vihar Phase 1', date: '2026-12-09' });
+  const b = p.parseOrderMessage('Ravi\nC-2 Janakpuri, New Delhi\n9876543210\nBunch FOO', ctx);
+  m(b.fields, { receiverName: 'Ravi', date: '2026-12-09' }); ok(b.fields.address.includes('Janakpuri'), b.fields.address);
+});
+test('I2: marigold / genda / garlands are items', () => {
+  const g = p.parseOrderMessage('Ravi\nMG road\n9876543210\n4 marigold garlands 300/-', ctx);
+  eq(g.lines[3].label, 'item'); ok(g.fields.itemText.includes('marigold'));
+  eq(p.parseOrderMessage('genda mala', ctx).lines[0].label, 'item');
+  eq(p.parseOrderMessage('1 garland', ctx).lines[0].label, 'item');
+});
+test('I2: a bare a/b is a date only on its own line or after a Date heading', () => {
+  eq(p.readWhen('Flat 23/4, Rohini sector 7', tz), null);
+  const x = p.parseOrderMessage('Ravi\nFlat 23/4, Rohini sector 7\n9876543210\nBunch FOO', ctx);
+  m(x.fields, { date: '2026-12-09' }); ok(x.fields.address.includes('23/4'), x.fields.address);
+  deq(p.readWhen('14/2', tz), { date: '2027-02-14' });
+  deq(p.readWhen('14/2 evening 6 pm', tz), { date: '2027-02-14', time: '18:00' });
+  m(p.parseOrderMessage('Date: 14/2\nBunch FOO', ctx).fields, { date: '2027-02-14' });
+  m(p.parseOrderMessage('Date:\n14/2 deliver at gate\nBunch FOO', ctx).fields, { date: '2027-02-14' });
+});
+test('I2: impossible dates are not read; the text is kept as a note', () => {
+  const d = p.parseOrderMessage('31/4\nRavi\nMG road\n9876543210\nBunch FOO', ctx);
+  eq(d.fields.date, '2026-12-09'); ok(d.fields.notes.some((n) => n.includes('31/4')), JSON.stringify(d.fields.notes));
+  ok(d.warnings.some((w) => w.includes('31/4')), JSON.stringify(d.warnings));
+  const f = p.parseOrderMessage('Date - 31 feb\nBunch FOO', ctx);
+  eq(f.fields.date, '2026-12-09'); ok(f.fields.notes.some((n) => /31 feb/i.test(n)), JSON.stringify(f.fields.notes));
+  eq(p.readWhen('30/2', tz).date, undefined);
+  deq(p.readWhen('29/2', { now: new Date('2027-12-01T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2028-02-29' });
+});
+test('I2: a delivery with no address warns', () => {
+  const w = p.parseOrderMessage('Abhi bhejna hai\n9876543210\nBunch FOO', ctx);
+  eq(w.fields.fulfilment, 'delivery'); ok(w.warnings.includes('No address found'), JSON.stringify(w.warnings));
+  ok(p.warningText('No address found').includes('next screen'));
+  ok(!p.parseOrderMessage(F.e9, ctx).warnings.includes('No address found'));
+  ok(!p.parseOrderMessage(F.e7, ctx).warnings.includes('No address found'));
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }
