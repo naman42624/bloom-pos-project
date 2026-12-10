@@ -115,6 +115,7 @@ import TeamAttendanceScreen from '../screens/TeamAttendanceScreen';
 // Phase 9 — Reports
 import ReportsHubScreen from '../screens/ReportsHubScreen';
 import StaffSalesScreen from '../screens/StaffSalesScreen';
+import OwnerBookScreen from '../screens/OwnerBookScreen';
 import StaffSalesPersonScreen from '../screens/StaffSalesPersonScreen';
 import SpareBillsScreen from '../screens/SpareBillsScreen';
 import AccountingScreen from '../screens/AccountingScreen';
@@ -670,6 +671,8 @@ function MoreStack() {
       <Stack.Screen name="EmployeePerformance" component={EmployeePerformanceScreen} options={{ title: 'Employee Performance' }} />
       <Stack.Screen name="StaffSales" component={StaffSalesScreen} options={{ title: 'Staff sales' }} />
       <Stack.Screen name="StaffSalesPerson" component={StaffSalesPersonScreen} options={({ route }) => ({ title: route.params?.name || 'Sales' })} />
+      {/* Owner's order book (owner only; the screen renders nothing for others) */}
+      <Stack.Screen name="OwnerBook" component={OwnerBookScreen} options={{ title: 'Order book' }} />
       <Stack.Screen name="Accounting" component={AccountingScreen} options={{ title: 'Accounting' }} />
       {/* Old route: replaces itself with Accounting on the Spares tab */}
       <Stack.Screen name="SpareBills" component={SpareBillsScreen} options={{ title: 'Accounting' }} />

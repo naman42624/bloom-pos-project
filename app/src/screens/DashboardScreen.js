@@ -2226,6 +2226,20 @@ export default function DashboardScreen({ navigation }) {
                 </TouchableOpacity>
               )}
 
+              {/* Owner's order book (spec 7): orders paid to the owner, vendors, statements. Owner only. */}
+              {isOwner && (
+                <TouchableOpacity
+                  style={styles.ownerBookTile}
+                  onPress={() => navigation.navigate('More', { screen: 'OwnerBook', initial: false })}
+                  accessibilityRole="button"
+                  accessibilityLabel="Order book"
+                >
+                  <Ionicons name="book-outline" size={24} color={Colors.primaryDark} />
+                  <Text style={styles.pasteOrderTileText}>Order book</Text>
+                  <Ionicons name="chevron-forward" size={20} color={Colors.primaryDark} />
+                </TouchableOpacity>
+              )}
+
               {isOwnerOrManager && renderCustomerRows()}
 
               {isOwnerOrManager && renderRegisterExpenseRow()}
@@ -3224,6 +3238,10 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.secondary, backgroundColor: Colors.secondaryLight,
   },
   pasteOrderTileText: { flex: 1, fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
+  ownerBookTile: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 56, paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.primaryLight, backgroundColor: Colors.primaryGlow,
+  },
   codBannerCompact: {
     flexDirection: 'row',
     alignItems: 'center',

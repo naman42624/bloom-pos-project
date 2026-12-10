@@ -419,6 +419,32 @@ export default function SaleDetailScreen({ route, navigation }) {
   };
 
   const guardSubmit = useSubmitGuard();
+
+  // Owner's order book (spec 7): the owner can undo a payment marked paid
+  // from the book. Only OWNER-BOOK payments taken outside the register; the
+  // server checks the same and refuses anything else.
+  const isBookPayment = (p) => user?.role === 'owner' && p && p.id != null
+    && p.reference_number === 'OWNER-BOOK' && Number(p.outside_register) === 1;
+  const [undoingPaymentId, setUndoingPaymentId] = useState(null);
+  const handleUndoBookPayment = (p) => {
+    showConfirm(
+      'Undo this payment?',
+      `₹${Number(p.amount || 0).toFixed(2)} marked paid in the order book will show as not paid again.`,
+      guardSubmit(async () => {
+        setUndoingPaymentId(p.id);
+        try {
+          await api.undoOwnerBookPayment(p.id);
+          await fetchSale();
+        } catch (err) {
+          showAlert('Could not undo', err.message || 'Check the internet and try again.');
+        } finally {
+          setUndoingPaymentId(null);
+        }
+      }),
+      { confirmLabel: 'Undo', destructive: true }
+    );
+  };
+
   const handleSaveEdit = async () => {
     setSavingEdit(true);
     try {
@@ -1536,9 +1562,24 @@ export default function SaleDetailScreen({ route, navigation }) {
             <Ionicons name={p.method === 'write_off' ? 'remove-circle-outline' : p.method === 'cash' ? 'cash' : p.method === 'card' ? 'card' : 'phone-portrait'} size={18} color={p.method === 'write_off' ? Colors.textSecondary : Colors.primary} />
             <View style={{ flex: 1, marginLeft: Spacing.sm }}>
               <Text style={styles.payMethod}>{p.method === 'write_off' ? 'WRITTEN OFF' : p.method?.toUpperCase()}</Text>
-              {paymentRefText(p.reference_number) ? <Text style={styles.payRef}>{paymentRefText(p.reference_number)}</Text> : null}
+              {isBookPayment(p)
+                ? <Text style={styles.payRef}>Paid to you · order book</Text>
+                : paymentRefText(p.reference_number) ? <Text style={styles.payRef}>{paymentRefText(p.reference_number)}</Text> : null}
             </View>
             <Text style={styles.payAmount}>₹{Number(p.amount || 0).toFixed(2)}</Text>
+            {isBookPayment(p) && (
+              <TouchableOpacity
+                style={styles.undoBookBtn}
+                onPress={() => handleUndoBookPayment(p)}
+                disabled={undoingPaymentId === p.id}
+                accessibilityRole="button"
+                accessibilityLabel="Undo this order book payment"
+              >
+                {undoingPaymentId === p.id
+                  ? <ActivityIndicator size="small" color={Colors.primary} />
+                  : <Text style={styles.undoBookText}>Undo</Text>}
+              </TouchableOpacity>
+            )}
           </View>
         ))}
         {(sale.dues_collected || []).map((d, idx) => (
@@ -2557,6 +2598,11 @@ const styles = StyleSheet.create({
   payMethod: { fontSize: FontSize.sm, fontWeight: '600', color: Colors.text },
   payRef: { fontSize: FontSize.xs, color: Colors.textLight },
   payAmount: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.text },
+  undoBookBtn: {
+    minHeight: 44, minWidth: 64, marginLeft: Spacing.sm, paddingHorizontal: Spacing.sm, alignItems: 'center', justifyContent: 'center',
+    borderRadius: BorderRadius.sm, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.surface,
+  },
+  undoBookText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
 
   // Attachments
   attachmentPhotoRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginBottom: Spacing.sm },
