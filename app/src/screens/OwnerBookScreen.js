@@ -137,7 +137,9 @@ export default function OwnerBookScreen({ navigation }) {
   const selectGroup = selectKey ? groups.find((g) => g.key === selectKey) : null;
   const selectedTotal = selectGroup ? selectedDue(selectGroup.orders, [...selected]) : 0;
 
-  const leaveSelect = () => { setSelectKey(null); setSelected(new Set()); };
+  // Leaving select mode drops a back-dated Paid on date, so a later one-tap
+  // Mark paid never inherits it.
+  const leaveSelect = () => { setSelectKey(null); setSelected(new Set()); setPaidOn(getShopTodayStr()); };
 
   const onTab = (key) => { leaveSelect(); setTab(key); };
 
@@ -151,7 +153,8 @@ export default function OwnerBookScreen({ navigation }) {
     if (picking === 'paidOn') {
       setPicking(null);
       const s = dayStr(d);
-      setPaidOn(s > today ? today : s);
+      const nowToday = getShopTodayStr();
+      setPaidOn(s > nowToday ? nowToday : s);
       return;
     }
     if (picking === 'from') { setPendingFrom(d); setPicking('to'); return; }
@@ -185,17 +188,21 @@ export default function OwnerBookScreen({ navigation }) {
     });
   };
 
-  const paidOnLabel = paidOn === today ? 'Today' : longDate(paidOn);
+  const paidOnLabel = paidOn >= getShopTodayStr() ? 'Today' : longDate(paidOn);
 
+  // A one-tap Mark paid (outside select mode) is always today, read fresh;
+  // only select mode uses the picked Paid on date.
   const markPaid = (ids, amount, busyKey) => {
     const n = ids.length;
+    const nowToday = getShopTodayStr();
+    const day = selectKey && paidOn < nowToday ? paidOn : null;
     showConfirm(
       `Mark ${n} order${n === 1 ? '' : 's'} paid, ${formatRupees(amount)}?`,
-      `Paid to you on ${paidOn === today ? 'today' : paidOnLabel}. This does not touch the cash register. You can undo it from the order.`,
+      `Paid to you ${day ? `on ${longDate(day)}` : 'today'}. This does not touch the cash register. You can undo it from the order.`,
       guard(async () => {
         setBusyId(busyKey);
         try {
-          const res = await api.ownerBookMarkPaid(ids, paidOn === today ? undefined : paidOn);
+          const res = await api.ownerBookMarkPaid(ids, day || undefined);
           showToast(markPaidMessage(res.data));
           leaveSelect();
           await load(false);
@@ -219,8 +226,11 @@ export default function OwnerBookScreen({ navigation }) {
       guard(async () => {
         setBusyId(o.id);
         try {
-          await api.ownerBookClaim(o.id, action);
-          showToast(confirm ? `Marked paid, ${formatRupees(o.left)}.` : 'Moved back to Not paid.');
+          const res = await api.ownerBookClaim(o.id, action);
+          const d = res?.data || {};
+          showToast(confirm
+            ? (Number(d.marked) > 0 ? `Marked paid, ${formatRupees(d.amount)}.` : 'Nothing was left to pay on this order.')
+            : 'Moved back to Not paid.');
           await load(false);
         } catch (e) {
           appAlert('Could not save', e.message || 'Check the internet and try again.');

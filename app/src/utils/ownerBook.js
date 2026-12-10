@@ -169,7 +169,7 @@ export function markPaidMessage(res) {
   const skipped = Number(r.skipped) || 0;
   const parts = [];
   if (marked > 0) parts.push(`Marked ${marked} order${marked === 1 ? '' : 's'} paid, ${formatRupees(r.amount)}.`);
-  else parts.push('Nothing was left to pay on these orders.');
+  else if (skipped === 0) parts.push('Nothing was left to pay on these orders.');
   if (skipped > 0) parts.push(`${skipped} could not be marked. Pull down to see the latest.`);
   return parts.join(' ');
 }

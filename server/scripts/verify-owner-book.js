@@ -351,6 +351,45 @@ check('statement: totals equal the rows; the date range leaves out an older orde
   assert(none.status === 400, `no party ${none.status}`);
 });
 
+const OWNER_PAID_EDIT = "Part of this order was paid to the owner, so its payments can't be changed here. Undo it in the owner's order book first, or use Add Payment.";
+
+check('edit sale: a payment change on a sale with owner money is refused; an unchanged list still saves other edits', async () => {
+  await setup();
+  const db = await getDb();
+  const H = await pickupOrder(S.custB.id, 900, { balance_open: true, owner_advance: { amount: 200, method: 'upi' } });
+  const pays = async () => db.prepare('SELECT id, method, amount, outside_register, reference_number FROM payments WHERE sale_id = ? ORDER BY id').all(H.id);
+  const before = await pays();
+  assert(before.length === 1 && Number(before[0].outside_register) === 1 && before[0].reference_number === 'OWNER-ADVANCE', `advance ${JSON.stringify(before)}`);
+  const reg0 = await regRow();
+  // (a) changing the method (or adding a line) is refused, nothing changes
+  for (const payments of [[{ method: 'cash', amount: 200 }], [{ method: 'upi', amount: 200 }, { method: 'cash', amount: 700 }]]) {
+    const r = await api('PUT', `/sales/${H.id}`, S.owner.token, { payments });
+    assert(r.status === 409 && r.body.message === OWNER_PAID_EDIT, `edit ${JSON.stringify(payments)} -> ${r.status} ${r.body && r.body.message}`);
+  }
+  const nameBefore = (await saleRow(H.id)).customer_name;
+  const r2 = await api('PUT', `/sales/${H.id}`, S.owner.token, { customer_name: `${tag} Renamed`, payments: [{ method: 'cash', amount: 200 }] });
+  assert(r2.status === 409, `rename + payment change -> ${r2.status}`);
+  assert((await saleRow(H.id)).customer_name === nameBefore, 'name changed by a refused edit');
+  assert(JSON.stringify(await pays()) === JSON.stringify(before), `payments changed ${JSON.stringify(await pays())}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'register changed by a refused edit');
+  // (b) the identical list is not a change: the name saves, the owner row is kept as it was
+  const ok = await api('PUT', `/sales/${H.id}`, S.owner.token, { customer_name: `${tag} Renamed`, payments: [{ method: 'upi', amount: 200 }] });
+  assert(ok.status === 200, `identical list ${ok.status} ${JSON.stringify(ok.body)}`);
+  assert((await saleRow(H.id)).customer_name === `${tag} Renamed`, 'name not saved');
+  assert(JSON.stringify(await pays()) === JSON.stringify(before), `owner payment rewritten ${JSON.stringify(await pays())}`);
+  assert(JSON.stringify(await regRow()) === JSON.stringify(reg0), 'register changed by an identical list');
+  // (c) an order-book payment is guarded the same way and stays undoable
+  const mp = await api('POST', '/owner-book/mark-paid', S.owner.token, { sale_ids: [H.id] });
+  assert(mp.status === 200 && mp.body.data.marked === 1, `mark-paid ${mp.status}`);
+  const afterBook = await pays();
+  const bookPay = afterBook.find((p) => p.reference_number === 'OWNER-BOOK');
+  const r3 = await api('PUT', `/sales/${H.id}`, S.owner.token, { payments: [{ method: 'cash', amount: 900 }] });
+  assert(r3.status === 409 && r3.body.message === OWNER_PAID_EDIT, `book edit -> ${r3.status}`);
+  assert(JSON.stringify(await pays()) === JSON.stringify(afterBook), 'book payment changed');
+  const u = await api('DELETE', `/owner-book/payments/${bookPay.id}`, S.owner.token);
+  assert(u.status === 200, `undo after refused edit ${u.status}`);
+});
+
 async function cleanup() {
   const db = await getDb();
   if (S.owner) { try { await ensureClosed(S.owner.token, TEST_LOCATION_ID); } catch (e) { console.error(`   (cleanup warning: register ${e.message})`); } }

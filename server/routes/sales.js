@@ -848,6 +848,7 @@ function samePaymentSet(a, b) {
 }
 
 const HELD_CASH_EDIT_MESSAGE = "This sale's cash is with a helper. Undo it within 2 minutes, or refund it from the counter.";
+const OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to the owner, so its payments can't be changed here. Undo it in the owner's order book first, or use Add Payment.";
 const KM_SETTLED_EDIT_MESSAGE = "This sale's COD was settled in the rider's km account, so its payment can't be changed here. Use Refund on the sale instead.";
 
 // Register close recompute, shared by the close and its preview so the two
@@ -1398,6 +1399,21 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     // filed while the bill's month is locked. Notes still change.
     if (locked && locked.billed_at && ['customer_name', 'customer_phone', 'delivery_address', 'payments'].some((k) => req.body[k] !== undefined)) {
       await assertMonthOpen(db, locked.location_id, locked.bill_date || localToday(parseServerDate(locked.billed_at)));
+    }
+    // Owner money (an owner advance or an order-book payment) sits outside
+    // the register. The rewrite below would drop outside_register and count
+    // it as register money, so a real payment change is refused before any
+    // write, and an unchanged list is skipped so the rows stay as they are.
+    if (Array.isArray(payments)) {
+      const moneyRows = await db.prepare('SELECT method, amount, outside_register FROM payments WHERE sale_id = ? AND method != ?').all(saleId, WRITE_OFF_METHOD);
+      if (moneyRows.some((p) => Number(p.outside_register) === 1)) {
+        if (!samePaymentSet(moneyRows, payments)) {
+          const e = new Error(OWNER_PAID_EDIT_MESSAGE);
+          e.statusCode = 409;
+          throw e;
+        }
+        payments = undefined;
+      }
     }
     const updates = [];
     const params = [];

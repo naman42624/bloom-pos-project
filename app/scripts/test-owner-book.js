@@ -90,6 +90,7 @@ test('markPaidMessage does not assume marked + skipped = sent', () => {
   assert.strictEqual(b.markPaidMessage({ marked: 2, amount: 12400, skipped: 0 }), 'Marked 2 orders paid, ₹12,400.');
   assert.strictEqual(b.markPaidMessage({ marked: 1, amount: 500, skipped: 1 }), 'Marked 1 order paid, ₹500. 1 could not be marked. Pull down to see the latest.');
   assert.strictEqual(b.markPaidMessage({ marked: 0, amount: 0, skipped: 0 }), 'Nothing was left to pay on these orders.');
+  assert.strictEqual(b.markPaidMessage({ marked: 0, amount: 0, skipped: 2 }), '2 could not be marked. Pull down to see the latest.');
 });
 
 let failed = 0;
