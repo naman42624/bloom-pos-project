@@ -22,6 +22,7 @@ import CollectDuesSheet from '../components/CollectDuesSheet';
 import OpenRegisterSheet from '../components/OpenRegisterSheet';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { appAlert } from '../utils/alert';
+import { balanceChoiceDefault } from '../utils/pasteOrder';
 
 const CHANNELS = [
   { key: 'whatsapp', label: 'WhatsApp', icon: 'logo-whatsapp' },
@@ -115,6 +116,28 @@ export default function LogOrderScreen({ navigation, route }) {
   const [soldBy, setSoldBy] = useState(null);
 
   const [vendorName, setVendorName] = useState('');
+  const isOwner = user?.role === 'owner';
+  // Vendor picker (owner only): the vendors list, the picked one and their order no.
+  const [vendors, setVendors] = useState([]);
+  const [vendorId, setVendorId] = useState(null);
+  const [vendorSearch, setVendorSearch] = useState('');
+  const [vendorOrderRef, setVendorOrderRef] = useState('');
+  const [newVendorOpen, setNewVendorOpen] = useState(false);
+  const [newVendorName, setNewVendorName] = useState('');
+  const [addingVendor, setAddingVendor] = useState(false);
+
+  // "Rest of the payment": 'today' (typed orders: no chip picked, nothing extra
+  // sent) | 'open' (Counter or owner) | 'cod' (Rider collects) | 'dues'.
+  const [balanceChoice, setBalanceChoice] = useState('today');
+  const [fromPaste, setFromPaste] = useState(false);
+  const [pastedCodAmount, setPastedCodAmount] = useState(null);
+  // Advance the owner already received (owner only). Empty = nothing sent.
+  const [advanceAmount, setAdvanceAmount] = useState('');
+  const [advanceMethod, setAdvanceMethod] = useState('upi');
+  const [advanceOpen, setAdvanceOpen] = useState(false);
+  const [addingCustomer, setAddingCustomer] = useState(false);
+  const scrollRef = useRef(null);
+  const customerSectionY = useRef(0);
 
   const [sourceOrderRequestId, setSourceOrderRequestId] = useState(null);
   const prefillAppliedTokenRef = useRef(null);
@@ -200,6 +223,90 @@ export default function LogOrderScreen({ navigation, route }) {
 
     navigation.setParams({ prefillRequest: undefined, prefillToken: undefined });
   }, [route.params?.prefillToken]);
+
+  // Pre-fill from a pasted WhatsApp message (PasteOrderScreen -> pasteToForm).
+  useEffect(() => {
+    const prefillToken = route.params?.prefillToken;
+    const p = route.params?.prefillPaste;
+    if (!prefillToken || !p || prefillAppliedTokenRef.current === prefillToken) return;
+    prefillAppliedTokenRef.current = prefillToken;
+
+    // WhatsApp, not saved as the remembered channel (same trick as above).
+    channelFromRequestRef.current = true;
+    setChannel('whatsapp');
+    const ful = p.fulfilment === 'delivery' ? 'delivery' : 'pickup';
+    setFulfilment(ful);
+    setReceiverName(p.receiverName || '');
+    setReceiverPhone(p.receiverPhone || '');
+    setDeliveryAddress(p.deliveryAddress || '');
+    if (p.scheduledDate) setScheduledDate(p.scheduledDate);
+    const noteLines = p.note ? [p.note] : [];
+    if (p.scheduledTime) {
+      // Only a real HH:MM time goes to scheduled_time; anything else goes to the note.
+      const t = String(p.scheduledTime).trim();
+      if (/^\d{1,2}:\d{2}$/.test(t)) setScheduledTime(t);
+      else noteLines.push(`Time: ${t}`);
+    }
+    setPriority(p.priority === 'rush' ? 'rush' : 'normal');
+    setItems((p.items || []).map((it) => ({
+      product_id: it.product_id ?? null,
+      product_name: it.product_name,
+      quantity: it.quantity || 1,
+      unit_price: Number(it.unit_price) || 0,
+    })));
+
+    setFromPaste(true);
+    setBalanceChoice(balanceChoiceDefault({ pasted: p.balancePlan || 'open', fulfilment: ful }));
+    setPastedCodAmount(p.balancePlan === 'cod' && p.codAmount != null ? Number(p.codAmount) : null);
+
+    const adv = p.ownerAdvance && Number(p.ownerAdvance.amount) > 0 ? p.ownerAdvance : null;
+    if (adv && isOwner) {
+      setAdvanceAmount(String(adv.amount));
+      setAdvanceMethod(adv.method === 'cash' ? 'cash' : 'upi');
+    } else {
+      setAdvanceAmount('');
+      // Only the owner can record money they took; everyone else leaves a note.
+      if (adv) noteLines.push(`Advance ₹${adv.amount} — taken by owner?`);
+    }
+    setNote(noteLines.join('\n'));
+
+    if (isOwner && p.vendorId) {
+      setVendorId(p.vendorId);
+      setVendorName('');
+    }
+    if (isOwner && p.vendorRef) setVendorOrderRef(String(p.vendorRef));
+
+    // A name from the message goes in the search box; nobody is picked for them.
+    if (p.customerHint) {
+      setCustomerId(null);
+      setMatchedCustomerName('');
+      setCustomerPhone('');
+      handleNameChange(String(p.customerHint));
+    }
+
+    if (p.photoUri) {
+      setPendingAttachments((prev) => [...prev, { uri: p.photoUri, type: 'photo', durationSeconds: null }]);
+    }
+
+    navigation.setParams({ prefillPaste: undefined, prefillToken: undefined });
+  }, [route.params?.prefillToken]);
+
+  // Vendors list for the owner's vendor picker.
+  useEffect(() => {
+    if (!isOwner) return undefined;
+    let cancelled = false;
+    api.getVendors().then((res) => {
+      if (!cancelled) setVendors((res.data || []).filter((v) => v.is_active !== false && v.is_active !== 0));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOwner]);
+
+  // A vendor picked by id (from a paste) gets its name once the list is in.
+  useEffect(() => {
+    if (!vendorId || vendorName) return;
+    const v = vendors.find((x) => Number(x.id) === Number(vendorId));
+    if (v) setVendorName(v.name);
+  }, [vendorId, vendors]);
 
   useEffect(() => {
     // Remember last-used channel per staff member, per staff-ux-checklist §4
@@ -404,6 +511,74 @@ export default function LogOrderScreen({ navigation, route }) {
     setDatePickerDate(date);
   };
 
+  // Switching to pickup drops "Rider collects": a rider only collects on a delivery.
+  const chooseFulfilment = (f) => {
+    setFulfilment(f);
+    if (f !== 'delivery' && balanceChoice === 'cod') {
+      setBalanceChoice(balanceChoiceDefault({ pasted: fromPaste ? 'cod' : null, fulfilment: f }));
+    }
+  };
+
+  // Tapping the picked chip again un-picks it (back to the usual behaviour).
+  const chooseBalance = (key) => setBalanceChoice((prev) => (prev === key ? 'today' : key));
+
+  const pickVendor = (v) => {
+    setVendorId(v.id);
+    setVendorName(v.name || '');
+    setVendorSearch('');
+    setNewVendorOpen(false);
+  };
+
+  const clearVendor = () => {
+    setVendorId(null);
+    setVendorName('');
+  };
+
+  const addNewVendor = async () => {
+    const name = newVendorName.trim();
+    if (!name || addingVendor) return;
+    setAddingVendor(true);
+    try {
+      const res = await api.createVendor({ name });
+      const v = res.data;
+      if (v && v.id) {
+        setVendors((prev) => [...prev, v].sort((a, b) => String(a.name).localeCompare(String(b.name))));
+        pickVendor(v);
+        setNewVendorName('');
+      }
+    } catch (err) {
+      const msg = /already exists/i.test(err.message || '')
+        ? 'A vendor with that name is already saved. Type the name in the vendor search and pick it.'
+        : 'Could not add the vendor. Check the name and try again.';
+      showAlert('Vendor not added', msg);
+    } finally {
+      setAddingVendor(false);
+    }
+  };
+
+  // Customer's phone as 10 digits (a leading 91 dropped), for "Add new customer".
+  const typedPhone10 = (() => {
+    const d = customerPhone.replace(/\D/g, '');
+    return d.length === 12 && d.startsWith('91') ? d.slice(2) : d;
+  })();
+  const canAddNewCustomer = !customerId && /^[6-9]\d{9}$/.test(typedPhone10) && customerName.trim().length > 0;
+
+  const addNewCustomer = async () => {
+    if (!canAddNewCustomer || addingCustomer) return;
+    setAddingCustomer(true);
+    try {
+      const res = await api.createCustomer({ name: customerName.trim(), phone: typedPhone10 });
+      if (res.data && res.data.id) selectCustomer(res.data);
+    } catch (err) {
+      const msg = /already exists/i.test(err.message || '')
+        ? 'This phone number is already saved. Type it in the phone box above and pick the customer from the list.'
+        : 'Could not add the customer. Check the phone number and name, then try again.';
+      showAlert('Customer not added', msg);
+    } finally {
+      setAddingCustomer(false);
+    }
+  };
+
   // Matches QuickCheckoutScreen's checkRegisterStatus exactly.
   const checkRegisterStatus = async (locId) => {
     if (!locId) return false;
@@ -433,6 +608,25 @@ export default function LogOrderScreen({ navigation, route }) {
         showAlert('Enter payment amount', 'Please enter how much was paid, or switch back to "Not paid yet".');
         return;
       }
+    }
+
+    // "Rest of the payment" only applies while the order isn't paid in full.
+    const restChoice = paymentMode !== 'paid_full' ? balanceChoice : 'today';
+    if (restChoice === 'dues' && !customerId) {
+      scrollRef.current?.scrollTo({ y: Math.max(0, customerSectionY.current - Spacing.md), animated: true });
+      showAlert('Pick the customer', 'Pick the customer who owes this. Search by phone or name above.');
+      return;
+    }
+
+    // Advance the owner already received: sent only when the owner typed an amount.
+    let ownerAdvance = null;
+    if (isOwner && advanceAmount.trim()) {
+      const adv = Math.round((parseFloat(advanceAmount) || 0) * 100) / 100;
+      if (adv <= 0) {
+        showAlert('Check the advance', 'Type how much you received, or clear the advance box.');
+        return;
+      }
+      ownerAdvance = { amount: adv, method: advanceMethod === 'cash' ? 'cash' : 'upi' };
     }
 
     // Old dues added to this order (from the Old dues panel) are taken in the
@@ -488,6 +682,11 @@ export default function LogOrderScreen({ navigation, route }) {
         ...(paymentMode !== 'unpaid' ? { payments: [{ method: paymentMethod, amount: parseFloat(paymentAmount) || 0 }] } : {}),
         ...(skipAssignment ? { skip_assignment: true } : {}),
         ...(user?.role === 'owner' || user?.role === 'manager' ? { vendor_name: vendorName || null } : {}),
+        ...(isOwner && vendorId ? { vendor_id: vendorId } : {}),
+        ...(isOwner && vendorOrderRef.trim() ? { vendor_order_ref: vendorOrderRef.trim() } : {}),
+        ...(restChoice === 'open' ? { balance_open: true } : {}),
+        ...(restChoice === 'dues' ? { is_credit_sale: true } : {}),
+        ...(ownerAdvance ? { owner_advance: ownerAdvance } : {}),
         ...(sourceOrderRequestId ? { source_order_request_id: sourceOrderRequestId } : {}),
         ...(soldBy != null ? { sold_by: soldBy } : {}),
         ...occasionPayload(occasion),
@@ -567,7 +766,7 @@ export default function LogOrderScreen({ navigation, route }) {
 
   return (
     <>
-      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <ScrollView ref={scrollRef} style={styles.container} contentContainerStyle={styles.content}>
         <TouchableOpacity
           style={styles.pasteOrderButton}
           onPress={() => navigation.navigate('PasteOrder')}
@@ -592,7 +791,12 @@ export default function LogOrderScreen({ navigation, route }) {
           ))}
         </View>
 
-        <Text style={styles.sectionLabel}>Customer (optional for now)</Text>
+        <Text
+          style={styles.sectionLabel}
+          onLayout={(e) => { customerSectionY.current = e.nativeEvent.layout.y; }}
+        >
+          Customer (optional for now)
+        </Text>
         <TextInput
           style={styles.input}
           placeholder="Phone number"
@@ -717,16 +921,85 @@ export default function LogOrderScreen({ navigation, route }) {
           multiline
         />
 
-        {(user?.role === 'owner' || user?.role === 'manager') && (
+        {isOwner && (
           <View style={styles.field}>
             <Text style={styles.label}>Vendor (optional)</Text>
-            <TextInput
-              style={styles.input}
-              value={vendorName}
-              onChangeText={setVendorName}
-              placeholder="Who referred this order?"
-              placeholderTextColor={Colors.textLight}
-            />
+            {vendorId ? (
+              <View style={styles.chipRow}>
+                <TouchableOpacity
+                  style={[styles.chip, styles.chipSelected]}
+                  onPress={clearVendor}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Vendor ${vendorName || ''}. Tap to remove`}
+                >
+                  <Ionicons name="storefront-outline" size={18} color={Colors.white} />
+                  <Text style={[styles.chipText, styles.chipTextSelected]}>{vendorName || 'Vendor'}</Text>
+                  <Ionicons name="close" size={18} color={Colors.white} />
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View>
+                {vendors.length > 0 && (
+                  <TextInput
+                    style={styles.input}
+                    value={vendorSearch}
+                    onChangeText={setVendorSearch}
+                    placeholder="Find a vendor"
+                    placeholderTextColor={Colors.textLight}
+                  />
+                )}
+                <View style={styles.chipRow}>
+                  {vendors
+                    .filter((v) => !vendorSearch.trim() || String(v.name).toLowerCase().includes(vendorSearch.trim().toLowerCase()))
+                    .slice(0, 8)
+                    .map((v) => (
+                      <TouchableOpacity key={v.id} style={styles.chip} onPress={() => pickVendor(v)} accessibilityRole="button">
+                        <Text style={styles.chipText}>{v.name}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  <TouchableOpacity
+                    style={styles.chip}
+                    onPress={() => { setNewVendorOpen(true); setNewVendorName(vendorSearch.trim()); }}
+                    accessibilityRole="button"
+                  >
+                    <Ionicons name="add" size={18} color={Colors.text} />
+                    <Text style={styles.chipText}>New vendor</Text>
+                  </TouchableOpacity>
+                </View>
+                {newVendorOpen && (
+                  <View style={[styles.customItemRow, { marginTop: Spacing.sm }]}>
+                    <TextInput
+                      style={[styles.input, styles.customItemInput]}
+                      value={newVendorName}
+                      onChangeText={setNewVendorName}
+                      placeholder="New vendor's name"
+                      placeholderTextColor={Colors.textLight}
+                      autoFocus
+                    />
+                    <TouchableOpacity
+                      style={[styles.smallActionButton, (!newVendorName.trim() || addingVendor) && styles.saveButtonDisabled]}
+                      onPress={addNewVendor}
+                      disabled={!newVendorName.trim() || addingVendor}
+                      accessibilityRole="button"
+                    >
+                      {addingVendor ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.smallActionButtonText}>Add</Text>}
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+            )}
+            {(vendorId || vendorOrderRef) ? (
+              <View style={{ marginTop: Spacing.sm }}>
+                <Text style={styles.label}>Their order no. (optional)</Text>
+                <TextInput
+                  style={styles.input}
+                  value={vendorOrderRef}
+                  onChangeText={setVendorOrderRef}
+                  placeholder="e.g. 1234"
+                  placeholderTextColor={Colors.textLight}
+                />
+              </View>
+            ) : null}
           </View>
         )}
 
@@ -769,12 +1042,118 @@ export default function LogOrderScreen({ navigation, route }) {
           </View>
         )}
 
+        {isOwner && (fromPaste || advanceOpen || advanceAmount !== '') && (
+          <View style={{ marginTop: Spacing.sm }}>
+            <Text style={styles.label}>Advance you received (optional)</Text>
+            <View style={styles.customItemRow}>
+              <TextInput
+                style={[styles.input, styles.priceInput]}
+                placeholder="₹ amount"
+                placeholderTextColor={Colors.textLight}
+                keyboardType="numeric"
+                value={advanceAmount}
+                onChangeText={setAdvanceAmount}
+              />
+              {[{ key: 'cash', label: 'Cash' }, { key: 'upi', label: 'UPI' }].map((m) => (
+                <TouchableOpacity
+                  key={m.key}
+                  style={[styles.chip, styles.advanceChip, advanceMethod === m.key && styles.chipSelected]}
+                  onPress={() => setAdvanceMethod(m.key)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: advanceMethod === m.key }}
+                >
+                  <Text style={[styles.chipText, advanceMethod === m.key && styles.chipTextSelected]}>{m.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={styles.paymentNote}>Money you took yourself. It does not go in the cash register.</Text>
+          </View>
+        )}
+        {isOwner && !(fromPaste || advanceOpen || advanceAmount !== '') && (
+          <TouchableOpacity onPress={() => setAdvanceOpen(true)} style={styles.linkButton} accessibilityRole="button">
+            <Text style={styles.linkButtonText}>+ Advance you received</Text>
+          </TouchableOpacity>
+        )}
+
+        {paymentMode !== 'paid_full' && (
+          <View>
+            <Text style={styles.sectionLabel}>Rest of the payment</Text>
+            <View style={styles.chipRow}>
+              {[
+                { key: 'open', label: 'Counter or owner' },
+                ...(fulfilment === 'delivery' ? [{ key: 'cod', label: 'Rider collects on delivery' }] : []),
+                { key: 'dues', label: "Add to customer's dues" },
+              ].map((c) => (
+                <TouchableOpacity
+                  key={c.key}
+                  style={[styles.chip, balanceChoice === c.key && styles.chipSelected]}
+                  onPress={() => chooseBalance(c.key)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: balanceChoice === c.key }}
+                >
+                  <Text style={[styles.chipText, balanceChoice === c.key && styles.chipTextSelected]}>{c.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            {balanceChoice === 'today' && (
+              <Text style={styles.paymentNote}>Optional — skip it if you're not sure.</Text>
+            )}
+            {balanceChoice === 'open' && (
+              <Text style={styles.restNote}>Whoever is paid takes it: the counter or the owner. The rider does not collect.</Text>
+            )}
+            {balanceChoice === 'cod' && fulfilment === 'delivery' && (() => {
+              const total = computeItemsTotal();
+              const paidNow = paymentMode !== 'unpaid' ? (parseFloat(paymentAmount) || 0) : 0;
+              const adv = isOwner ? (parseFloat(advanceAmount) || 0) : 0;
+              const left = Math.max(0, Math.round((total - paidNow - adv) * 100) / 100);
+              if (pastedCodAmount == null || Math.abs(pastedCodAmount - left) < 1) {
+                return <Text style={styles.restNote}>The rider collects ₹{left.toFixed(0)} on delivery.</Text>;
+              }
+              return (
+                <View style={styles.warningBox}>
+                  <Ionicons name="warning-outline" size={20} color={Colors.text} />
+                  <Text style={styles.warningText}>
+                    The message says the rider collects ₹{pastedCodAmount.toFixed(0)}, but ₹{left.toFixed(0)} is left on this order. Check the price and the payment.
+                  </Text>
+                </View>
+              );
+            })()}
+            {balanceChoice === 'dues' && (
+              customerId ? (
+                <View style={styles.duesCustomerBox}>
+                  <Ionicons name="person" size={18} color={Colors.primary} />
+                  <Text style={styles.duesCustomerText}>
+                    {customerName || matchedCustomerName || 'Customer'}{customerPhone ? ` · ${customerPhone}` : ''} · {customerDues > 0 ? `Owes ₹${Math.round(customerDues)}` : 'No old dues'}
+                  </Text>
+                </View>
+              ) : (
+                <View>
+                  <Text style={styles.restNote}>Pick the customer who owes this. Search by phone or name above.</Text>
+                  {canAddNewCustomer && (
+                    <TouchableOpacity
+                      style={[styles.photoButton, addingCustomer && { opacity: 0.5 }]}
+                      onPress={addNewCustomer}
+                      disabled={addingCustomer}
+                      accessibilityRole="button"
+                    >
+                      {addingCustomer
+                        ? <ActivityIndicator color={Colors.primary} />
+                        : <Ionicons name="person-add-outline" size={20} color={Colors.text} />}
+                      <Text style={styles.photoButtonText}>Add {customerName.trim()} as a new customer</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )
+            )}
+          </View>
+        )}
+
         <Text style={styles.sectionLabel}>Pickup or delivery?</Text>
         <View style={styles.chipRow}>
-          <TouchableOpacity style={[styles.chip, fulfilment === 'pickup' && styles.chipSelected]} onPress={() => setFulfilment('pickup')}>
+          <TouchableOpacity style={[styles.chip, fulfilment === 'pickup' && styles.chipSelected]} onPress={() => chooseFulfilment('pickup')}>
             <Text style={[styles.chipText, fulfilment === 'pickup' && styles.chipTextSelected]}>Pickup</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={[styles.chip, fulfilment === 'delivery' && styles.chipSelected]} onPress={() => setFulfilment('delivery')}>
+          <TouchableOpacity style={[styles.chip, fulfilment === 'delivery' && styles.chipSelected]} onPress={() => chooseFulfilment('delivery')}>
             <Text style={[styles.chipText, fulfilment === 'delivery' && styles.chipTextSelected]}>Delivery</Text>
           </TouchableOpacity>
         </View>
@@ -978,5 +1357,15 @@ const styles = StyleSheet.create({
   clearLink: { fontSize: FontSize.sm, color: Colors.error, marginTop: -4, marginBottom: Spacing.sm },
 
   field: { marginBottom: Spacing.md },
+  smallActionButton: { backgroundColor: Colors.primary, borderRadius: BorderRadius.md, minWidth: 72, height: 48, paddingHorizontal: Spacing.md, justifyContent: 'center', alignItems: 'center', marginBottom: Spacing.sm },
+  smallActionButtonText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '700' },
+  advanceChip: { marginBottom: Spacing.sm },
+  linkButton: { minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start', marginTop: Spacing.xs },
+  linkButtonText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
+  restNote: { fontSize: FontSize.md, color: Colors.textSecondary, marginTop: Spacing.sm, marginBottom: Spacing.sm },
+  warningBox: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.sm, backgroundColor: Colors.warningLight, borderWidth: 1, borderColor: Colors.warning, borderRadius: BorderRadius.md, padding: Spacing.md, marginTop: Spacing.sm },
+  warningText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
+  duesCustomerBox: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, padding: Spacing.md, marginTop: Spacing.sm },
+  duesCustomerText: { flex: 1, fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
   label: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary, marginBottom: 4 },
 });

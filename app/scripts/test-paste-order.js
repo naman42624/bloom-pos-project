@@ -171,6 +171,16 @@ test('task 7: duplicate check (same date, last 10 minutes)', () => {
   deq(p.recentDuplicate([{ id: 4, scheduled_date: '2026-12-10', created_at: '2026-12-09T10:01:00.000Z' }], { date: '2026-12-10', now }), { minutes: 0, saleId: 4 });
 });
 
+test('task 8: balanceChoiceDefault', () => {
+  eq(p.balanceChoiceDefault({ pasted: 'open', fulfilment: 'delivery' }), 'open');
+  eq(p.balanceChoiceDefault({ pasted: 'cod', fulfilment: 'pickup' }), 'open');
+  eq(p.balanceChoiceDefault({ pasted: 'cod', fulfilment: 'delivery' }), 'cod');
+  eq(p.balanceChoiceDefault({ pasted: 'dues', fulfilment: 'pickup' }), 'dues');
+  eq(p.balanceChoiceDefault({ pasted: null, fulfilment: 'delivery' }), 'today');
+  eq(p.balanceChoiceDefault({ fulfilment: 'pickup' }), 'today');
+  eq(p.balanceChoiceDefault({ pasted: 'something', fulfilment: 'pickup' }), 'open');
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }

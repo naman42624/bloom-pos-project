@@ -456,6 +456,17 @@ export function pasteToForm(f) {
   };
 }
 
+// Log Order's "Rest of the payment" starting choice. `pasted` is the pasted plan
+// ('open' | 'cod' | 'dues'), or null for an order typed by hand. A typed order gets
+// 'today' (no chip picked, nothing extra sent, exactly as before). The rider can only
+// collect on a delivery, so a pasted COD on a pickup becomes 'open'.
+export function balanceChoiceDefault({ pasted, fulfilment } = {}) {
+  if (!pasted) return 'today';
+  if (pasted === 'cod') return fulfilment === 'delivery' ? 'cod' : 'open';
+  if (pasted === 'dues') return 'dues';
+  return 'open';
+}
+
 // ---------------------------------------------------------------------------
 // Words the paste screen and the "WhatsApp order words" settings show.
 
