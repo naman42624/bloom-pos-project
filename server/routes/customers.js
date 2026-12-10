@@ -768,7 +768,20 @@ router.post(
         if (woErr) return res.status(403).json({ success: false, message: woErr });
       }
 
-      if (totalReduction > customer.credit_balance + 0.01) {
+      // A "Counter or owner" order (sales.balance_open) never sits on the
+      // customer's dues: money aimed at one is capped by what is left on that
+      // order instead, and dues stay as they are.
+      const targetSale = sale_id
+        ? db.prepare('SELECT id, grand_total, balance_open FROM sales WHERE id = ? AND (customer_id = ? OR sender_customer_id = ?)').get(sale_id, customerId, customerId)
+        : null;
+      const targetOpen = !!(targetSale && Number(targetSale.balance_open) === 1);
+      if (targetOpen) {
+        const paidRow = db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE sale_id = ?').get(targetSale.id);
+        const left = Math.round((Number(targetSale.grand_total) - Number(paidRow.total)) * 100) / 100;
+        if (totalReduction > left + 0.01) {
+          return res.status(400).json({ success: false, message: `Only ₹${Math.max(0, left)} is left on this order. Change the amount and try again.` });
+        }
+      } else if (totalReduction > customer.credit_balance + 0.01) {
         return res.status(400).json({ success: false, message: `Total reduction (₹${totalReduction}) exceeds outstanding balance (₹${customer.credit_balance})` });
       }
 
@@ -795,6 +808,7 @@ router.post(
           : (await db.prepare(`
               SELECT s.id FROM sales s
               WHERE (s.customer_id = ? OR s.sender_customer_id = ?) AND s.status != 'cancelled' AND s.payment_status != 'paid' AND s.id <> ?
+                AND COALESCE(s.balance_open, 0) = 0
               ORDER BY s.id
             `).all(customerId, customerId, excludeSaleId)).map((r) => Number(r.id));
         for (const sid of [...new Set(lockSaleIds)].sort((a, b) => a - b)) {
@@ -803,7 +817,14 @@ router.post(
         const register = paymentList.length > 0 ? await lockOpenRegister(db, numLocationId) : null;
         if (paymentList.some((p) => p.method === 'cash') && !register) throw registerClosedError();
         const lockedCustomer = await db.prepare('SELECT credit_balance FROM users WHERE id = ? FOR UPDATE').get(customerId);
-        if (totalReduction > Number(lockedCustomer.credit_balance) + 0.01) {
+        if (targetOpen) {
+          const paidNow = Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE sale_id = ?').get(targetSale.id)).total);
+          if (totalReduction > Number(targetSale.grand_total) - paidNow + 0.01) {
+            const e = new Error('This order was paid in the meantime. Refresh and try again.');
+            e.statusCode = 400;
+            throw e;
+          }
+        } else if (totalReduction > Number(lockedCustomer.credit_balance) + 0.01) {
           const e = new Error(`Total reduction (₹${totalReduction}) exceeds outstanding balance (₹${lockedCustomer.credit_balance})`);
           e.statusCode = 400;
           throw e;
@@ -825,8 +846,10 @@ router.post(
           lastInsertId = lastInsertId || result.lastInsertRowid;
         }
 
-        // Reduce customer credit balance
-        await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(totalReduction, customerId);
+        // Reduce customer credit balance (not for a "Counter or owner" order: it was never on the dues)
+        if (!targetOpen) {
+          await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(totalReduction, customerId);
+        }
 
         // If linked to a sale, also add as a payment on that sale
         if (sale_id) {
@@ -862,6 +885,7 @@ router.post(
             SELECT s.id, s.grand_total, COALESCE((SELECT SUM(amount) FROM payments WHERE sale_id = s.id), 0) as total_paid
             FROM sales s
             WHERE (s.customer_id = ? OR s.sender_customer_id = ?) AND s.status != 'cancelled' AND s.payment_status != 'paid' AND s.id <> ?
+              AND COALESCE(s.balance_open, 0) = 0
             ORDER BY s.created_at ASC
           `).all(customerId, customerId, excludeSaleId);
 
@@ -1009,6 +1033,10 @@ router.get('/:id/credits', authenticate, async (req, res, next) => {
     const customerId = req.params.id;
 
     // The sales filter ensures that if we don't include all orders, we only include credit orders.
+    // Owner money (an advance the owner took, OWNER-... references) is owner
+    // wording: hide who took it and its reference from everyone else. A fixed
+    // true/false literal, never user input.
+    const hideOwner = req.user.role === 'owner' ? 'FALSE' : 'TRUE';
     const saleFilter = !includeAll 
       ? `AND (s.is_credit_sale = 1 OR s.payment_status != 'paid')` 
       : ``;
@@ -1075,15 +1103,15 @@ router.get('/:id/credits', authenticate, async (req, res, next) => {
           p.sale_id,
           p.amount,
           p.method,
-          p.reference_number,
+          CASE WHEN ${hideOwner} AND p.reference_number LIKE 'OWNER-%' THEN NULL ELSE p.reference_number END as reference_number,
           'Order Payment' as notes,
-          p.received_by as recorded_by,
+          CASE WHEN ${hideOwner} AND p.outside_register = 1 THEN NULL ELSE p.received_by END as recorded_by,
           p.created_at,
           NULL as allocation_details,
           NULL as remaining_due,
           s.sale_number as sale_number,
           'payments' as source_table,
-          u.name as received_by_name,
+          CASE WHEN ${hideOwner} AND p.outside_register = 1 THEN NULL ELSE u.name END as received_by_name,
           l.name as location_name
         FROM payments p
         JOIN sales s ON p.sale_id = s.id

@@ -37,6 +37,9 @@ const slipPublicRoutes = require('./routes/slip-public');
 const orderRequestPublicRoutes = require('./routes/order-request-public');
 const deliveryRoutesRoutes = require('./routes/delivery-routes');
 const recurringOrdersRoutes = require('./routes/recurring-orders');
+const vendorsRoutes = require('./routes/vendors');
+const pasteWordsRoutes = require('./routes/paste-words');
+const ownerBookRoutes = require('./routes/owner-book');
 const { processRecurringOrders } = require('./routes/recurring-orders');
 const attendanceRoutes = require('./routes/attendance');
 const staffManagementRoutes = require('./routes/staff-management');
@@ -145,6 +148,12 @@ app.use('/api/delivery-routes', liveChanges(LIVE_ROUTE_KINDS['/api/delivery-rout
 app.use('/api/delivery-routes', deliveryRoutesRoutes);
 app.use('/api/recurring-orders', liveChanges(LIVE_ROUTE_KINDS['/api/recurring-orders']));
 app.use('/api/recurring-orders', recurringOrdersRoutes);
+// Paste WhatsApp order: owner-only vendors, learned words
+app.use('/api/vendors', vendorsRoutes);
+app.use('/api/paste-words', pasteWordsRoutes);
+// Owner's order book (owner only): mark paid, undo, claims, statements
+app.use('/api/owner-book', liveChanges(LIVE_ROUTE_KINDS['/api/owner-book']));
+app.use('/api/owner-book', ownerBookRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/staff', staffManagementRoutes);
 app.use('/api/delivery-tracking', deliveryTrackingRoutes);

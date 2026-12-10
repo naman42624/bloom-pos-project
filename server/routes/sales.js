@@ -14,6 +14,8 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
 const { assertValidSeller } = require('../utils/seller');
+const { affectsDues, allowsCod } = require('../utils/open-balance');
+const { stripOwnerOnly, stripOwnerPayments } = require('../utils/owner-only');
 const { occasionByKey, isYearly } = require('../utils/occasions');
 const { helperSaleGate, answerClientRefConflict, approveHelperDiscount } = require('../utils/helper-sale');
 const { verifyApprovalPin } = require('../utils/approval-pin');
@@ -344,7 +346,7 @@ router.get('/', authenticate, async (req, res, next) => {
       // Pass the viewer's role — nextAction is gated on each endpoint's real
       // authorize() list so we never render a one-tap button that 403s.
       normalized.display_stage = computeOrderStage(normalized, req.user.role, stageFlags);
-      if (req.user.role !== 'owner') delete normalized.vendor_name;
+      stripOwnerOnly(normalized, req.user.role);
       normalized.tracking_url = buildTrackingUrl(normalized.id);
       normalized.has_bill = !!normalized.invoice_number;
       return normalized;
@@ -846,6 +848,28 @@ function samePaymentSet(a, b) {
 }
 
 const HELD_CASH_EDIT_MESSAGE = "This sale's cash is with a helper. Undo it within 2 minutes, or refund it from the counter.";
+// Edit Sale refusal on a sale holding owner money (Ruling 12): the owner
+// reads how to fix it; everyone else is told to ask, with no order book words.
+const OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to you, so its payments can't be changed here. For an order book payment, tap Undo on it first; for an advance, add a correcting payment.";
+const STAFF_OWNER_PAID_EDIT_MESSAGE = "Part of this order was paid to the owner, so its payments can't be changed here. Ask the owner.";
+// Refund and cancel with owner money still on the sale (Ruling 11)
+const OWNER_REFUND_MESSAGE = 'Part of this was paid to the owner. Ask the owner to give that part back.';
+const OWNER_CANCEL_MESSAGE = 'Part of this was paid to the owner. Ask the owner to cancel it.';
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const ownerLeftMessage = (left) => `Only ₹${round2(left)} of owner money is left on this order. Refund ₹${round2(left)} or less.`;
+
+// Owner money still held on a sale: owner advance and order book payments
+// (kept outside the register), less what the owner already gave back.
+// Works on the sync db (a number) and on a money transaction (a promise).
+const OWNER_MONEY_SQL = `
+  SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE sale_id = ? AND COALESCE(outside_register, 0) = 1
+      AND reference_number LIKE 'OWNER-%' AND method != 'write_off'), 0)
+    - COALESCE((SELECT SUM(owner_amount) FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed'), 0) AS total`;
+function ownerMoneyOn(db, saleId) {
+  const row = db.prepare(OWNER_MONEY_SQL).get(saleId, saleId);
+  if (row && typeof row.then === 'function') return row.then((r) => round2(r && r.total));
+  return round2(row && row.total);
+}
 const KM_SETTLED_EDIT_MESSAGE = "This sale's COD was settled in the rider's km account, so its payment can't be changed here. Use Refund on the sale instead.";
 
 // Register close recompute, shared by the close and its preview so the two
@@ -1227,7 +1251,7 @@ router.get(
       }
 
       if (req.user.role !== 'owner') {
-        for (const order of orders) delete order.vendor_name;
+        for (const order of orders) stripOwnerOnly(order, req.user.role);
       }
 
       res.json({ success: true, data: orders });
@@ -1251,8 +1275,7 @@ router.get('/:id/audit-logs', authenticate, authorize('owner', 'manager'), async
     // the JSON snapshots here, at read time only, never touching the DB.
     if (req.user.role !== 'owner') {
       for (const log of logs) {
-        if (log.previous_state && typeof log.previous_state === 'object') delete log.previous_state.vendor_name;
-        if (log.new_state && typeof log.new_state === 'object') delete log.new_state.vendor_name;
+        stripOwnerOnly(log, req.user.role);
       }
     }
 
@@ -1398,6 +1421,21 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     if (locked && locked.billed_at && ['customer_name', 'customer_phone', 'delivery_address', 'payments'].some((k) => req.body[k] !== undefined)) {
       await assertMonthOpen(db, locked.location_id, locked.bill_date || localToday(parseServerDate(locked.billed_at)));
     }
+    // Owner money (an owner advance or an order-book payment) sits outside
+    // the register. The rewrite below would drop outside_register and count
+    // it as register money, so a real payment change is refused before any
+    // write, and an unchanged list is skipped so the rows stay as they are.
+    if (Array.isArray(payments)) {
+      const moneyRows = await db.prepare('SELECT method, amount, outside_register FROM payments WHERE sale_id = ? AND method != ?').all(saleId, WRITE_OFF_METHOD);
+      if (moneyRows.some((p) => Number(p.outside_register) === 1)) {
+        if (!samePaymentSet(moneyRows, payments)) {
+          const e = new Error(req.user.role === 'owner' ? OWNER_PAID_EDIT_MESSAGE : STAFF_OWNER_PAID_EDIT_MESSAGE);
+          e.statusCode = 409;
+          throw e;
+        }
+        payments = undefined;
+      }
+    }
     const updates = [];
     const params = [];
 
@@ -1518,7 +1556,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       const oldPaid = lockedOldPayments.reduce((t, p) => t + (Number(p.amount) || 0), 0) + writtenOff;
       const newPaid = payments.reduce((t, p) => t + (Number(p.amount) || 0), 0) + writtenOff;
       if (!(items && Array.isArray(items))) {
-        const cur = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, is_credit_sale FROM sales WHERE id = ?').get(saleId);
+        const cur = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, is_credit_sale, balance_open FROM sales WHERE id = ?').get(saleId);
         const gt = Number(cur.grand_total) || 0;
         if (newPaid - gt > 0.009 && newPaid - oldPaid > 0.009) {
           const e = new Error(`The payment (₹${newPaid.toFixed(2)}) is more than the bill (₹${gt.toFixed(2)}). Enter only the bill amount and give change from the drawer.`);
@@ -1531,12 +1569,12 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
           const duesCustomerId = (cur.order_type === 'delivery' && cur.sender_customer_id) ? cur.sender_customer_id : cur.customer_id;
           const unpaidBefore = Math.max(0, gt - oldPaid);
           const unpaidAfter = Math.max(0, gt - newPaid);
-          if (duesCustomerId && Math.abs(unpaidBefore - unpaidAfter) > 0.009) {
+          if (duesCustomerId && affectsDues(cur) && Math.abs(unpaidBefore - unpaidAfter) > 0.009) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ? + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
               .run(unpaidBefore, unpaidAfter, duesCustomerId);
           }
           if (cur.order_type === 'delivery' || cur.order_type === 'pre_order') {
-            const cod = cur.is_credit_sale ? 0 : unpaidAfter;
+            const cod = allowsCod(cur) ? unpaidAfter : 0;
             await db.prepare("UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ? AND status NOT IN ('delivered', 'cancelled')")
               .run(cod, cod > 0.01 ? 'pending' : 'collected', saleId);
           }
@@ -1591,7 +1629,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
         // The old (pre-GST) maths keeps writing its own figures below
         legacyTotals = { newSubtotal, newTaxTotal, newDiscountAmount };
       }
-      const currentSale = await db.prepare('SELECT order_type, is_credit_sale FROM sales WHERE id = ?').get(saleId);
+      const currentSale = await db.prepare('SELECT order_type, is_credit_sale, balance_open FROM sales WHERE id = ?').get(saleId);
 
       // Recalculate payment status by comparing total paid against the new grand total
       const totalPaidRow = await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(saleId);
@@ -1612,12 +1650,13 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       }
       // Dues and total spent follow the new total (same rule as a new sale:
       // the unpaid part sits on the sender for a delivery, else the customer)
-      const before = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id FROM sales WHERE id = ?').get(saleId);
+      const before = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, balance_open FROM sales WHERE id = ?').get(saleId);
       const duesCustomerId = (before.order_type === 'delivery' && before.sender_customer_id) ? before.sender_customer_id : before.customer_id;
       const oldTotal = Number(before.grand_total) || 0;
       if (duesCustomerId && Math.abs(oldTotal - newGrandTotal) > 0.009) {
-        const unpaidBefore = Math.max(0, oldTotal - totalPaid);
-        const unpaidAfter = Math.max(0, newGrandTotal - totalPaid);
+        // An open-balance order keeps its unpaid part out of dues (utils/open-balance.js)
+        const unpaidBefore = affectsDues(before) ? Math.max(0, oldTotal - totalPaid) : 0;
+        const unpaidAfter = affectsDues(before) ? Math.max(0, newGrandTotal - totalPaid) : 0;
         await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ? + ?), credit_balance = GREATEST(0, credit_balance - ? + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run(oldTotal, newGrandTotal, unpaidBefore, unpaidAfter, duesCustomerId);
       }
@@ -1632,7 +1671,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
 
       // Keep the delivery's COD amount in sync with the new outstanding balance
       if (currentSale.order_type === 'delivery' || currentSale.order_type === 'pre_order') {
-        const newCodAmount = currentSale.is_credit_sale ? 0 : Math.max(0, newGrandTotal - totalPaid);
+        const newCodAmount = allowsCod(currentSale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
         const codStatus = newCodAmount > 0.01 ? 'pending' : 'collected';
         await db.prepare('UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ?').run(newCodAmount, codStatus, saleId);
       }
@@ -1653,7 +1692,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     return newState;
     });
 
-    if (req.user.role !== 'owner') delete newState.vendor_name;
+    stripOwnerOnly(newState, req.user.role);
 
     res.json({ success: true, message: 'Sale updated successfully', data: newState });
   } catch (err) { next(err); }
@@ -1959,7 +1998,11 @@ router.get('/:id', authenticate, async (req, res, next) => {
     if (sale.order_type === 'pre_order') {
       sale.pre_order = preOrder;
     }
-    sale.refund = refund;
+    sale.refund = refund; // the first refund row (older screens read it)
+    // Every processed refund (the owner may add one for owner money), and,
+    // for the owner only, owner money still held on the sale.
+    sale.refunded_total = round2((await db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE sale_id = ? AND COALESCE(status, 'processed') = 'processed'").get(req.params.id)).total);
+    if (req.user.role === 'owner') sale.owner_money_left = await ownerMoneyOn(db, req.params.id);
     sale.delivery = delivery;
     // Old dues the customer paid together with this order (not part of its total).
     sale.dues_collected = (await db.prepare(`
@@ -1999,7 +2042,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
       total_paid: totalPaidForStage,
     }, req.user.role, stageFlags);
 
-    if (req.user.role !== 'owner') delete sale.vendor_name;
+    stripOwnerOnly(sale, req.user.role);
 
     sale.tracking_url = buildTrackingUrl(sale.id);
 
@@ -2129,6 +2172,10 @@ router.post(
     body('source_order_request_id').optional({ nullable: true }).isInt(),
     body('entry_mode').optional({ nullable: true }).isString(),
     body('sold_by').optional({ nullable: true }).isInt(),
+    // Paste WhatsApp order (spec 2026-12-10 §6, §7)
+    body('balance_open').optional({ nullable: true }).isBoolean().toBoolean(),
+    body('vendor_id').optional({ nullable: true }).isInt(),
+    body('vendor_order_ref').optional({ nullable: true }).trim(),
   ],
   async (req, res, next) => {
     try {
@@ -2179,9 +2226,40 @@ router.post(
       }
       // Mutable alias — may be set by auto-create logic below
       let customer_id = customer_id_from_body || null;
-      // Owner-only field, but only owner/manager may set it at creation —
-      // silently dropped (not rejected) from any other role's request body.
-      const vendorNameToStore = ['owner', 'manager'].includes(req.user.role) ? (vendor_name || null) : null;
+      // Vendor fields are owner-only (paste-order spec §7): silently dropped
+      // (not rejected) from any other role's request body. Managers could
+      // set vendor_name before; that is a deliberate change.
+      const isOwner = req.user.role === 'owner';
+      const vendorNameToStore = isOwner ? (vendor_name || null) : null;
+      const vendorIdToStore = isOwner && req.body.vendor_id != null && req.body.vendor_id !== '' ? Number(req.body.vendor_id) : null;
+      const vendorRefToStore = isOwner ? (String(req.body.vendor_order_ref || '').trim().slice(0, 80) || null) : null;
+      if (vendorIdToStore) {
+        const vendorRow = await (await getAsyncDb()).prepare('SELECT id FROM vendors WHERE id = ?').get(vendorIdToStore);
+        if (!vendorRow) return res.status(400).json({ success: false, message: 'That vendor was not found. Pick the vendor again.' });
+      }
+
+      // "Counter or owner" balance (spec §6.1): no rider COD, no customer dues.
+      const balanceOpen = req.body.balance_open === true;
+      if (balanceOpen && is_credit_sale) {
+        return res.status(400).json({ success: false, message: "Pick one: Counter or owner, or Add to customer's dues." });
+      }
+
+      // Advance the owner already received (spec §6.2). Kept outside the
+      // register: it never needs, locks or touches one.
+      let ownerAdvance = null;
+      if (req.body.owner_advance != null) {
+        if (!isOwner) return res.status(403).json({ success: false, message: 'Only the owner can record money they received.' });
+        const oa = req.body.owner_advance;
+        const amount = Math.round(Number(oa && oa.amount) * 100) / 100;
+        const method = oa && oa.method;
+        if (!['cash', 'upi'].includes(method)) {
+          return res.status(400).json({ success: false, message: 'Pick Cash or UPI for the advance.' });
+        }
+        if (!Number.isFinite(amount) || amount <= 0) {
+          return res.status(400).json({ success: false, message: "Advance can't be more than the order total." });
+        }
+        ownerAdvance = { amount, method };
+      }
 
       // Bag mode (helper sales only): the helper keeps the cash, so it is
       // stored with payments.held_by and never written to cash_registers.
@@ -2379,8 +2457,15 @@ router.post(
 
         const grandTotal = bill.payableP / 100;
 
-        // Determine payment status
-        const totalPaid = (payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+        if (ownerAdvance && Math.round(ownerAdvance.amount * 100) > bill.payableP) {
+          const e = new Error("Advance can't be more than the order total.");
+          e.statusCode = 400;
+          throw e;
+        }
+
+        // Determine payment status (the owner advance counts as paid)
+        const totalPaid = (payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0)
+          + (ownerAdvance ? ownerAdvance.amount : 0);
         const roundedTotalPaid = Math.round(Number(totalPaid || 0) * 100) / 100;
         // A helper sale is paid in full, to the paisa (checked before any write)
         if (req.helperSale && Math.round(totalPaid * 100) !== Math.round(grandTotal * 100)) {
@@ -2588,6 +2673,10 @@ router.post(
           billedAt, billedBy, billDate
         );
         const saleId = saleResult.lastInsertRowid;
+        if (balanceOpen || vendorIdToStore || vendorRefToStore) {
+          await db.prepare('UPDATE sales SET balance_open = ?, vendor_id = ?, vendor_order_ref = ? WHERE id = ?')
+            .run(balanceOpen ? 1 : 0, vendorIdToStore, vendorRefToStore, saleId);
+        }
         if (occasionToStore) {
           await db.prepare('UPDATE sales SET occasion = ?, occasion_label = ?, occasion_yearly = ? WHERE id = ?')
             .run(occasionToStore, occasionLabelToStore, occasionYearlyToStore, saleId);
@@ -2747,6 +2836,13 @@ router.post(
           }
         }
 
+        // Owner advance: outside the register, received by the owner
+        if (ownerAdvance) {
+          await db.prepare(
+            'INSERT INTO payments (sale_id, method, amount, reference_number, received_by, created_at, outside_register) VALUES (?, ?, ?, ?, ?, ?, 1)'
+          ).run(saleId, ownerAdvance.method, ownerAdvance.amount, 'OWNER-ADVANCE', req.user.id, nowLocal());
+        }
+
         // Pre-order record
         if (order_type === 'pre_order' && scheduled_date) {
           const advPmt = advance_amount || totalPaid;
@@ -2759,7 +2855,8 @@ router.post(
         // Auto-create delivery record for delivery orders
         const needsDeliveryRecord = order_type === 'delivery' || (order_type === 'pre_order' && delivery_address);
         if (needsDeliveryRecord && delivery_address) {
-          const codAmount = is_credit_sale ? 0 : Math.max(0, grandTotal - totalPaid);
+          const codAmount = allowsCod({ is_credit_sale: is_credit_sale ? 1 : 0, balance_open: balanceOpen ? 1 : 0 })
+            ? Math.max(0, grandTotal - totalPaid) : 0;
           await db.prepare(`
             INSERT INTO deliveries (sale_id, location_id, delivery_address, customer_name, customer_phone,
               scheduled_date, scheduled_time, cod_amount, cod_status, route_id, created_at)
@@ -2814,7 +2911,7 @@ router.post(
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(grandTotal, duesCustomerId);
           // If not fully paid, add remaining to credit balance
           const unpaid = grandTotal - totalPaid;
-          if (unpaid > 0) {
+          if (unpaid > 0 && affectsDues({ balance_open: balanceOpen ? 1 : 0 })) {
             await db.prepare('UPDATE users SET credit_balance = credit_balance + ? WHERE id = ?').run(unpaid, duesCustomerId);
           }
         }
@@ -2886,7 +2983,7 @@ router.post(
 
       // vendor_name is owner-only on read, even for the manager who just set it —
       // strip from the create response too, not just GET /, GET /:id.
-      if (req.user.role !== 'owner') delete sale.vendor_name;
+      stripOwnerOnly(sale, req.user.role);
 
       res.status(201).json({ success: true, data: sale });
 
@@ -2996,8 +3093,9 @@ router.post(
           // Dues sit on the sender for a delivery (same rule as sale creation)
           const writeOffCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
           if (writeOffCustomerId) {
+            // An open-balance order never put the amount in dues
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), total_spent = GREATEST(0, total_spent - ?) WHERE id = ?')
-              .run(write_off_amount, write_off_amount, writeOffCustomerId);
+              .run(affectsDues(sale) ? write_off_amount : 0, write_off_amount, writeOffCustomerId);
           }
         }
 
@@ -3016,12 +3114,12 @@ router.post(
 
         // Decrement customer credit balance for the payments made
         const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
-        if (duesCustomerId && totalAmountPaidNow > 0) {
+        if (duesCustomerId && totalAmountPaidNow > 0 && affectsDues(sale)) {
           await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?) WHERE id = ?').run(totalAmountPaidNow, duesCustomerId);
         }
 
         if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
-          const newCodAmount = sale.is_credit_sale ? 0 : Math.max(0, updatedSale.grand_total - totalPaid);
+          const newCodAmount = allowsCod(sale) ? Math.max(0, updatedSale.grand_total - totalPaid) : 0;
           const codStatus = newCodAmount > 0.01 ? 'pending' : 'collected';
           await db.prepare('UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ?').run(newCodAmount, codStatus, sale.id);
         }
@@ -3031,7 +3129,7 @@ router.post(
 
       const { paymentStatus, totalPaid } = await tx();
 
-      const allPayments = db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(sale.id);
+      const allPayments = stripOwnerPayments(db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(sale.id), req.user.role);
       res.status(201).json({ success: true, data: { payments: allPayments, payment_status: paymentStatus, total_paid: totalPaid } });
     } catch (err) { next(err); }
   }
@@ -3075,6 +3173,10 @@ router.put(
       const paymentTotal = Number(db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'`).get(sale.id).total);
       const refundTotal = Number(db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM refunds WHERE sale_id = ?').get(sale.id).total);
       const unrefundedBalance = paymentTotal - refundTotal;
+      // Owner money still held: only the owner can give it back (Ruling 11)
+      if (req.user.role !== 'owner' && ownerMoneyOn(db, sale.id) > 0.009) {
+        return res.status(400).json({ success: false, message: OWNER_CANCEL_MESSAGE });
+      }
       if (unrefundedBalance > 0.01) {
         return res.status(400).json({
           success: false,
@@ -3112,6 +3214,9 @@ router.put(
         const paidNow = Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(sale.id)).total);
         const takenNow = Number((await db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'").get(sale.id)).total);
         const refundedNow = Number((await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM refunds WHERE sale_id = ?').get(sale.id)).total);
+        if (req.user.role !== 'owner' && await ownerMoneyOn(db, sale.id) > 0.009) {
+          const e = new Error(OWNER_CANCEL_MESSAGE); e.statusCode = 400; throw e;
+        }
         if (takenNow - refundedNow > 0.01) {
           const e = new Error('This sale has an unrefunded balance — refund it first, then cancel.'); e.statusCode = 400; throw e;
         }
@@ -3345,7 +3450,7 @@ router.put(
       if (status === 'completed' && sale.order_type !== 'delivery') {
         const totalPaid = db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(sale.id).total;
         const balanceDue = sale.grand_total - totalPaid;
-        if (balanceDue > 0.01 && !sale.is_credit_sale) {
+        if (balanceDue > 0.01 && !sale.is_credit_sale && !(Number(sale.balance_open) === 1 && sale.owner_paid_claim_at)) {
           return res.status(400).json({
             success: false,
             message: `Cannot complete — ₹${balanceDue.toFixed(2)} is still due. Please collect payment first.`,
@@ -3396,7 +3501,7 @@ router.put(
       }
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, data: updated });
 
       settleAlerts({ saleId: sale.id });
@@ -3491,7 +3596,7 @@ router.post(
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, message: 'Item fulfilled from stock', data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
@@ -3612,13 +3717,15 @@ router.put(
         const duesAfter = (new_order_type === 'delivery' && senderCustomerId) ? senderCustomerId : newCustomerId;
         const unpaidBefore = Math.max(0, Number(sale.grand_total) - paidSoFar);
         const unpaidAfter = Math.max(0, newGrandTotal - paidSoFar);
+        // An open-balance order keeps its unpaid part out of dues (utils/open-balance.js)
+        const duesOn = affectsDues(sale);
         if (duesBefore) {
           await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ?), credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(Number(sale.grand_total) || 0, unpaidBefore, duesBefore);
+            .run(Number(sale.grand_total) || 0, duesOn ? unpaidBefore : 0, duesBefore);
         }
         if (duesAfter) {
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(newGrandTotal, unpaidAfter, duesAfter);
+            .run(newGrandTotal, duesOn ? unpaidAfter : 0, duesAfter);
         }
         await db.prepare(`
           UPDATE sales
@@ -3666,7 +3773,9 @@ router.put(
           const existingDelivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(sale.id);
           if (!existingDelivery) {
             const totalPaid = (await db.prepare('SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE sale_id = ?').get(sale.id)).total;
-            const codAmount = Math.max(0, newGrandTotal - totalPaid);
+            // Only an open-balance order skips COD here; a credit sale keeps
+            // its old behaviour on this path (controller ruling 8)
+            const codAmount = affectsDues(sale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
             await db.prepare(`
               INSERT INTO deliveries (sale_id, location_id, delivery_address, customer_name, customer_phone,
                 scheduled_date, scheduled_time, cod_amount, cod_status, created_at)
@@ -3680,7 +3789,7 @@ router.put(
             // Update existing delivery record, and its COD to the new balance
             await db.prepare('UPDATE deliveries SET delivery_address = ?, customer_name = ?, customer_phone = ?, updated_at = CURRENT_TIMESTAMP WHERE sale_id = ?')
               .run(addr, receiverNameFinal || senderNameFinal || sale.customer_name || null, receiverPhoneFinal || senderPhoneFinal || sale.customer_phone || null, sale.id);
-            const codNow = sale.is_credit_sale ? 0 : unpaidAfter;
+            const codNow = allowsCod(sale) ? unpaidAfter : 0;
             await db.prepare("UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ? AND status NOT IN ('delivered', 'cancelled')")
               .run(codNow, codNow > 0.01 ? 'pending' : 'collected', sale.id);
           }
@@ -3736,7 +3845,7 @@ router.put(
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
       const delivery = db.prepare('SELECT * FROM deliveries WHERE sale_id = ?').get(sale.id);
       if (delivery) updated.delivery = delivery;
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, message: `Order converted to ${new_order_type}`, data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
@@ -3766,23 +3875,42 @@ router.post(
       const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(req.params.id);
       if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
 
-      const existing = db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id);
-      if (existing) return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
-
       const { amount, reason, refund_method } = req.body;
+      // One refund per sale, except that the owner may then give back owner
+      // money still held (after staff refunded the register part, so the
+      // order can still be cancelled). That follow-up is all owner money.
+      const existing = db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id);
+      const isFollowUp = !!existing;
+      if (existing && req.user.role !== 'owner') return res.status(409).json({ success: false, message: 'Refund already exists for this sale' });
+      if (existing) {
+        const left = ownerMoneyOn(db, req.params.id);
+        if (Number(amount) > left + 0.009) {
+          return res.status(409).json({ success: false, message: left > 0.009 ? ownerLeftMessage(left) : 'Refund already exists for this sale' });
+        }
+      }
       // Capped against what was actually PAID, not the sale's grand_total —
       // those two only match on a fully-paid sale. A sale paid ₹100 of ₹300
       // could previously be "refunded" ₹300, pulling ₹200 more out of
       // expected_cash than that drawer ever actually held for this sale
-      // (found live during the 2026-09-04 order-flow audit). Only one refund
-      // row is ever allowed per sale (see the `existing` check above), so
-      // there's no prior refund to net out here — paymentTotal alone is the
-      // real ceiling.
+      // (found live during the 2026-09-04 order-flow audit). A second refund
+      // is only ever owner money still held (capped above), so paymentTotal
+      // stays the outer ceiling.
       // A write-off line is not money taken, so it can never be refunded
       const paymentTotal = Number(db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ? AND method != 'write_off'").get(req.params.id).total);
       if (Number(amount) > paymentTotal) {
         return res.status(400).json({ success: false, message: `Refund amount cannot exceed what was actually paid (₹${paymentTotal.toFixed(2)}).` });
       }
+      // Owner money (an owner advance or an order-book payment) never went
+      // into the drawer, so only the owner can give it back (Ruling 11).
+      // Everyone else is capped at the register money.
+      const ownerMoney = ownerMoneyOn(db, req.params.id);
+      if (req.user.role !== 'owner' && ownerMoney > 0.009 && Number(amount) > round2(paymentTotal - ownerMoney) + 0.009) {
+        return res.status(400).json({ success: false, message: OWNER_REFUND_MESSAGE });
+      }
+      // The owner gives back owner money first; the rest is register money.
+      const ownerPart = isFollowUp ? round2(Number(amount))
+        : (req.user.role === 'owner' ? round2(Math.min(Number(amount), ownerMoney)) : 0);
+      const registerPart = round2(Number(amount) - ownerPart);
 
       // Enforce refund limit for managers and counter staff (same cap —
       // counter_staff granted refund/cancel access 2026-08-31, reusing this
@@ -3803,19 +3931,30 @@ router.post(
       // same-day and past-day branches below (a past-day refund is real
       // cash leaving TODAY's drawer, logged as an expense instead of a
       // same-day refund line, but it's still today's physical cash).
-      if (refund_method === 'cash' && !hasOpenRegister(db, sale.location_id)) {
+      const drawerCash = refund_method === 'cash' && registerPart > 0.009;
+      if (drawerCash && !hasOpenRegister(db, sale.location_id)) {
         return res.status(400).json({ success: false, message: REGISTER_CLOSED_MESSAGE });
       }
 
       // One transaction. Lock order: the sale row, then the open register.
       await withMoneyTx(async (db) => {
         await db.prepare('SELECT id FROM sales WHERE id = ? FOR UPDATE').get(req.params.id);
-        // Re-checked under the lock, so two taps can't refund twice
-        if (await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id)) {
+        // Re-checked under the lock, so two taps can't refund twice and the
+        // owner share can't be given back twice
+        const hasRefund = !!(await db.prepare('SELECT id FROM refunds WHERE sale_id = ?').get(req.params.id));
+        const ownerNow = await ownerMoneyOn(db, req.params.id);
+        if (hasRefund && !isFollowUp) {
           const e = new Error('Refund already exists for this sale'); e.statusCode = 409; throw e;
         }
-        const register = refund_method === 'cash' ? await lockOpenRegister(db, sale.location_id) : null;
-        if (refund_method === 'cash' && !register) throw registerClosedError();
+        if (hasRefund && Number(amount) > ownerNow + 0.009) {
+          const e = new Error(ownerNow > 0.009 ? ownerLeftMessage(ownerNow) : 'Refund already exists for this sale'); e.statusCode = 409; throw e;
+        }
+        if (ownerPart > ownerNow + 0.009
+          || (req.user.role !== 'owner' && Number(amount) > round2(paymentTotal - ownerNow) + 0.009)) {
+          const e = new Error('This order changed in the meantime. Refresh and try again.'); e.statusCode = 409; throw e;
+        }
+        const register = drawerCash ? await lockOpenRegister(db, sale.location_id) : null;
+        if (drawerCash && !register) throw registerClosedError();
 
         // A refund on a sale that has a bill gets a credit note number (new
         // bill series, old bills too; taken in this transaction so a failed
@@ -3824,9 +3963,9 @@ router.post(
         if (sale.invoice_number) await assertMonthOpen(db, sale.location_id, localToday());
         const creditNote = sale.invoice_number ? await nextInvoiceNumber(db, sale.location_id, 'credit_note', localToday(), { series: 'bill' }) : null;
         await db.prepare(
-          `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number)
-           VALUES (?, ?, ?, 'processed', ?, ?, ?, ?)`
-        ).run(req.params.id, amount, reason, req.user.id, req.user.id, refund_method, creditNote ? creditNote.number : null);
+          `INSERT INTO refunds (sale_id, amount, reason, status, requested_by, approved_by, refund_method, credit_note_number, owner_amount)
+           VALUES (?, ?, ?, 'processed', ?, ?, ?, ?, ?)`
+        ).run(req.params.id, amount, reason, req.user.id, req.user.id, refund_method, creditNote ? creditNote.number : null, ownerPart > 0 ? ownerPart : null);
 
         await db.prepare("UPDATE sales SET payment_status = 'refunded', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(req.params.id);
 
@@ -3842,12 +3981,13 @@ router.post(
         // was. It is recorded once, as this refund row: close subtracts cash
         // refunds made in the session. (It used to add an expense row too for
         // a past-day sale, and close subtracted both.)
-        if (refund_method === 'cash') {
-          await db.prepare('UPDATE cash_registers SET total_refunds_cash = total_refunds_cash + ?, expected_cash = expected_cash - ? WHERE id = ?').run(amount, amount, register.id);
+        // Only the register part: owner money given back never leaves the drawer.
+        if (drawerCash) {
+          await db.prepare('UPDATE cash_registers SET total_refunds_cash = total_refunds_cash + ?, expected_cash = expected_cash - ? WHERE id = ?').run(registerPart, registerPart, register.id);
         }
       });
 
-      const refund = db.prepare('SELECT * FROM refunds WHERE sale_id = ?').get(req.params.id);
+      const refund = db.prepare('SELECT * FROM refunds WHERE sale_id = ? ORDER BY id DESC LIMIT 1').get(req.params.id);
       res.status(201).json({ success: true, data: refund });
     } catch (err) { next(err); }
   }
@@ -4144,7 +4284,12 @@ router.post('/:id/resolve-balance', authenticate, authorize('owner', 'manager'),
         if (!sale.customer_id) {
           return { status: 400, body: { success: false, message: 'Cannot convert to credit sale: No customer attached to this order. Please edit the sale to add a customer first.' } };
         }
-        await db.prepare('UPDATE sales SET is_credit_sale = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(sale.id);
+        await db.prepare('UPDATE sales SET is_credit_sale = 1, balance_open = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(sale.id);
+        // An open-balance order never put its balance in dues: it goes in now
+        if (!affectsDues(sale)) {
+          const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
+          await db.prepare('UPDATE users SET credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(balanceDue, duesCustomerId);
+        }
         if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
           await db.prepare("UPDATE deliveries SET cod_amount = 0, cod_status = 'collected' WHERE sale_id = ?").run(sale.id);
         }
@@ -4157,8 +4302,9 @@ router.post('/:id/resolve-balance', authenticate, authorize('owner', 'manager'),
       // Dues sit on the sender for a delivery (same rule as sale creation)
       const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
       if (duesCustomerId) {
+        // An open-balance order never put the balance in dues
         await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), total_spent = GREATEST(0, total_spent - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(balanceDue, balanceDue, duesCustomerId);
+          .run(affectsDues(sale) ? balanceDue : 0, balanceDue, duesCustomerId);
       }
       if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
         await db.prepare("UPDATE deliveries SET cod_amount = 0, cod_status = 'collected' WHERE sale_id = ?").run(sale.id);

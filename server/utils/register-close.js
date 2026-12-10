@@ -116,17 +116,18 @@ async function computeRegisterClose(db, register, location_id, { until = null } 
   // and close then expected Rs 55 less than the drawer held (found
   // 2026-11-06). Cash held by a helper is still left out of payments
   // (held_by) while its refund counts, as before.
+  // Owner money given back (refunds.owner_amount) never left the drawer.
   let refundTotal = 0;
   try {
     refundTotal = (await db.prepare(`
-      SELECT COALESCE(SUM(r.amount), 0) as total
+      SELECT COALESCE(SUM(r.amount - COALESCE(r.owner_amount, 0)), 0) as total
       FROM refunds r
       JOIN sales s ON r.sale_id = s.id
       WHERE s.location_id = ? AND r.created_at >= ?${endSql('r.created_at')} AND r.refund_method = 'cash' AND COALESCE(r.status, 'processed') = 'processed'
     `).get(location_id, sessionStart)).total;
   } catch (err) {
     const msg = String(err?.message || '').toLowerCase();
-    if (!msg.includes('refund_method')) throw err;
+    if (!msg.includes('refund_method') && !msg.includes('owner_amount')) throw err;
     refundTotal = (await db.prepare(`
       SELECT COALESCE(SUM(r.amount), 0) as total
       FROM refunds r

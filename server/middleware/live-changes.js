@@ -14,6 +14,7 @@ const LIVE_ROUTE_KINDS = {
   '/api/recurring-orders': ['order'],
   '/api/bill-spares': ['order'],
   '/api/rider-km': ['delivery', 'order'],
+  '/api/owner-book': ['order', 'delivery'],
 };
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);

@@ -342,6 +342,8 @@ pm2 restart bloomcart-api
 pm2 logs bloomcart-api --lines 100
 ```
 
+**Paste WhatsApp order and the owner's order book (2026-12):** no new public paths and no Nginx change (`/api/vendors`, `/api/paste-words` and `/api/owner-book` are ordinary logged-in API routes). Deploy the server before the app: the server adds its new columns and tables on boot, and the new app screens call routes an older server does not have.
+
 ### 12.2 Backups (daily)
 
 Create backup script `/usr/local/bin/bloomcart-backup.sh`:

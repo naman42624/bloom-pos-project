@@ -1157,6 +1157,66 @@ class ApiService {
     return this.request(`/order-requests/${id}/decline`, { method: 'PUT', body: JSON.stringify({ reason }) });
   }
 
+  // ─── Paste WhatsApp order ───────────────────────────────
+  // Vendors (owner only): shops or people who pass orders to us.
+  getVendors() {
+    return this.request('/vendors');
+  }
+
+  createVendor(data) {
+    return this.request('/vendors', { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  updateVendor(id, data) {
+    return this.request(`/vendors/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  // Owner's order book (owner only). params: { tab: unpaid|check|paid, from, to, q }
+  getOwnerBook(params = {}) {
+    const query = new URLSearchParams(params).toString();
+    return this.request(`/owner-book${query ? `?${query}` : ''}`);
+  }
+
+  // params: one of vendor_id | vendor_name | customer_id, plus from, to
+  getOwnerBookStatement(params = {}) {
+    const query = new URLSearchParams(params).toString();
+    return this.request(`/owner-book/statement${query ? `?${query}` : ''}`);
+  }
+
+  // -> { marked, amount, skipped }. paidOn: YYYY-MM-DD (optional, today when left out)
+  ownerBookMarkPaid(saleIds, paidOn) {
+    const body = { sale_ids: saleIds };
+    if (paidOn) body.paid_on = paidOn;
+    return this.request('/owner-book/mark-paid', { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  // Deletes one OWNER-BOOK payment. -> { sale_id, payment_status, left }
+  undoOwnerBookPayment(paymentId) {
+    return this.request(`/owner-book/payments/${paymentId}`, { method: 'DELETE' });
+  }
+
+  // action: 'confirm' (records the payment) | 'reject' (clears the claim)
+  ownerBookClaim(saleId, action) {
+    return this.request(`/owner-book/${saleId}/claim`, { method: 'POST', body: JSON.stringify({ action }) });
+  }
+
+  // Learned words: staff read them; owner and managers change them. body: { phrase, meaning }
+  getPasteWords() {
+    return this.request('/paste-words');
+  }
+
+  addPasteWord(data) {
+    return this.request('/paste-words', { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  updatePasteWord(id, data) {
+    return this.request(`/paste-words/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  deletePasteWord(id) {
+    return this.request(`/paste-words/${id}`, { method: 'DELETE' });
+  }
+
   // Addresses
   addCustomerAddress(customerId, data) {
     return this.request(`/customers/${customerId}/addresses`, { method: 'POST', body: JSON.stringify(data) });

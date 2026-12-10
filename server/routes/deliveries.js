@@ -18,6 +18,8 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { alertAssigned, alertFailed, settleAlerts } = require('../utils/alert-events');
 const { lateDeliveriesSql, shopNow } = require('../utils/late-deliveries');
 const { setCheck, loadSaleForChecks } = require('../utils/load-checks');
+const { affectsDues } = require('../utils/open-balance');
+const { stripOwnerPayments } = require('../utils/owner-only');
 
 // Use todayStr() from time.js for timezone-aware date strings
 
@@ -520,6 +522,7 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
       FROM payments p LEFT JOIN users u ON p.received_by = u.id
       WHERE p.sale_id = ?
     `).all(delivery.sale_id);
+    stripOwnerPayments(delivery.payments, req.user.role);
 
     // Refunded so far: with payments above, the panel works out whether the
     // order still holds money (PUT /sales/:id/cancel refuses if it does).
@@ -850,9 +853,9 @@ router.put(
           ).run(delivery.sale_id, cod_method || 'cash', cod_collected, cod_reference ? `COD-${cod_reference}` : 'COD', req.user.id, nowLocal());
 
           // Reduce customer credit balance
-          const saleData = await db.prepare('SELECT customer_id, sender_customer_id, order_type FROM sales WHERE id = ?').get(delivery.sale_id);
+          const saleData = await db.prepare('SELECT customer_id, sender_customer_id, order_type, balance_open FROM sales WHERE id = ?').get(delivery.sale_id);
           const duesCustomerId = (saleData.order_type === 'delivery' && saleData.sender_customer_id) ? saleData.sender_customer_id : saleData.customer_id;
-          if (duesCustomerId) {
+          if (duesCustomerId && affectsDues(saleData)) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
               .run(cod_collected, duesCustomerId);
           }
@@ -1091,10 +1094,14 @@ router.post('/:id(\\d+)/convert-payment', authenticate, authorize('owner', 'mana
           // Add to customer credit balance since it was never added during sale creation
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
             .run(sale.grand_total, unpaidAmount, customerId);
+        } else if (!affectsDues(sale)) {
+          // An open-balance order never put its balance in dues: it goes in now
+          await db.prepare('UPDATE users SET credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .run(unpaidAmount, customerId);
         }
 
         // Update sale
-        await db.prepare('UPDATE sales SET is_credit_sale = 1, payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        await db.prepare('UPDATE sales SET is_credit_sale = 1, balance_open = 0, payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run('pending', sale.id); 
 
         // Update delivery COD
@@ -1624,6 +1631,8 @@ router.put(
   }
 );
 
+const PAY_AT_COUNTER_MESSAGE = 'This order has to be paid at the counter. Collect the money first.';
+
 // ─── PUT /api/deliveries/pickup/:saleId/picked-up ────────────
 // Customer has picked up the order
 router.put(
@@ -1659,6 +1668,7 @@ router.put(
       }
 
       const { payment_method, payment_amount, payment_reference } = req.body || {};
+      const ownerPaidClaim = req.body && req.body.owner_paid_claim === true;
 
       const pickupTx = () => withMoneyTx(async (db) => {
         // Lock order: the sale row, then the register. Re-check under the lock
@@ -1675,7 +1685,16 @@ router.put(
         // gate; this route was the one place it was missed, so a credit order's
         // own "Confirm Pickup" one-tap action (which the stage layer correctly
         // offers) 400'd the moment it was tapped. Found live, 2026-09-04.
-        if (balanceDue > 0.01 && !sale.is_credit_sale) {
+        let claimedOwnerPaid = false;
+        if (ownerPaidClaim) {
+          // Customer says they paid the owner: only a counter or owner order
+          // with a balance still due may be handed over this way. No money is
+          // taken here and the register is not touched.
+          if (Number(sale.balance_open) !== 1 || balanceDue <= 0.01) {
+            throw new Error(PAY_AT_COUNTER_MESSAGE);
+          }
+          claimedOwnerPaid = true;
+        } else if (balanceDue > 0.01 && !sale.is_credit_sale) {
           // The route's own authorize() already allows counter_staff, but
           // this inline check was never updated to match — missed by
           // sub-project 2's counter_staff parity pass. Extended to match
@@ -1727,7 +1746,7 @@ router.put(
 
           // Update customer credit if applicable (a pickup has no sender, so
           // the dues customer is the customer)
-          if (sale.customer_id && paidNow > 0) {
+          if (sale.customer_id && paidNow > 0 && affectsDues(sale)) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(paidNow, sale.customer_id);
           }
         }
@@ -1737,6 +1756,10 @@ router.put(
             status = 'completed', updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
         `).run(nowLocal(), sale.id);
+        if (claimedOwnerPaid) {
+          await db.prepare('UPDATE sales SET owner_paid_claim_at = ?, owner_paid_claim_by = ? WHERE id = ?')
+            .run(nowLocal(), req.user.id, sale.id);
+        }
       });
 
       await pickupTx();
@@ -1744,7 +1767,7 @@ router.put(
       res.json({ success: true, message: 'Order picked up by customer' });
       settleAlerts({ saleId: sale.id });
     } catch (err) {
-      if (err.message.includes('Balance due') || err.message.includes('Only manager') || err.message.includes("Register isn't open")) {
+      if (err.message.includes('Balance due') || err.message === PAY_AT_COUNTER_MESSAGE || err.message.includes('Only manager') || err.message.includes("Register isn't open")) {
         return res.status(400).json({ success: false, message: err.message });
       }
       next(err);

@@ -1,0 +1,235 @@
+// Plain-node tests for src/utils/pasteOrder.js. Run: NODE_PATH="$PWD/node_modules" node scripts/test-paste-order.js
+const assert = require('assert');
+const path = require('path');
+const Module = require('module');
+const babel = require('@babel/core');
+
+function loadModule(file) {
+  const { code } = babel.transformFileSync(file, { presets: ['babel-preset-expo'], babelrc: false, configFile: false });
+  const m = new Module(file, module);
+  m.filename = file;
+  m.paths = Module._nodeModulePaths(path.dirname(file));
+  m._compile(code, file);
+  return m.exports;
+}
+const p = loadModule(path.join(__dirname, '../src/utils/pasteOrder.js'));
+const eq = assert.strictEqual, deq = assert.deepStrictEqual, ok = assert.ok;
+const m = (actual, expected) => { for (const k of Object.keys(expected)) eq(actual[k], expected[k]); };
+const tests = [];
+const test = (n, f) => tests.push({ n, f });
+
+const NOW = new Date('2026-12-09T04:30:00Z'); // 10:00 Asia/Kolkata
+const tz = { now: NOW, timeZone: 'Asia/Kolkata' };
+
+test('decodePriceCode', () => {
+  eq(p.decodePriceCode('FEO'), 650); eq(p.decodePriceCode('AOOO'), 1000); eq(p.decodePriceCode('FOO'), 600);
+  eq(p.decodePriceCode('EE'), 55); eq(p.decodePriceCode('BO'), 20);
+  eq(p.decodePriceCode('Feo'), null); eq(p.decodePriceCode('OK'), null); eq(p.decodePriceCode('A'), null); eq(p.decodePriceCode('ABCDEF'), null);
+});
+test('readPhone', () => {
+  eq(p.readPhone('+91 98765 43210'), '9876543210'); eq(p.readPhone('09876543210'), '9876543210');
+  eq(p.readPhone('99999999999'), null);
+  eq(p.readPhone('call 98765-43210 please'), '9876543210');
+});
+test('readMoney', () => {
+  eq(p.readMoney('Bunch @500/-'), 500); eq(p.readMoney('Total 1000/-'), 1000); eq(p.readMoney('₹ 450'), 450);
+  eq(p.readMoney('Rs 500'), 500); eq(p.readMoney('500'), 500); eq(p.readMoney('5 red roses'), null);
+  eq(p.readMoney('2 bunches total 1,200/-'), 1200);
+});
+test('itemParts', () => {
+  deq(p.itemParts('One sided bunch of 1 dairy milk silk, 3 fruit n nut EE, 8 dairy milk BO,  5 red roses').map(x => x.value), [null, 165, 160, null]);
+  deq(p.itemParts('Standing bunch of red and pink flowers with 5 Dairy milk FEO*').map(x => x.value), [650]);
+  deq(p.itemParts('4 gajre gypso and pink carnations petals @450/-').map(x => x.value), [1800]);
+  eq(p.itemParts('BE happy, call HI ACE').every(x => x.value === null), true);
+  m(p.itemParts('3 fruit n nut EE')[0], { qty: 3, unit: 55, value: 165 });
+});
+test('fix round 1: spaced star, 5 letters, code anywhere', () => {
+  eq(p.itemParts('Standing bunch FOO *')[0].value, 600);
+  eq(p.itemParts('Arrangement AOOO **')[0].value, 1000);
+  eq(p.decodePriceCode('AOOOO'), 10000); eq(p.decodePriceCode('ABCDEF'), null);
+  m(p.itemParts('3 FEO dairy milk')[0], { unit: 650, value: 1950 });
+  eq(p.itemParts('3 Feo dairy milk')[0].value, null);
+});
+test('readWhen', () => {
+  deq(p.readWhen('Abhi bhejna hai', tz), { asap: true, date: '2026-12-09' });
+  deq(p.readWhen('Date - 10th December', tz), { date: '2026-12-10' });
+  deq(p.readWhen('Date - 10th dec 10 am', tz), { date: '2026-12-10', time: '10:00' });
+  deq(p.readWhen('11th December', tz), { date: '2026-12-11' }); deq(p.readWhen('10:30 AM', tz), { time: '10:30' });
+  deq(p.readWhen('For tomorrow', tz), { date: '2026-12-10' }); deq(p.readWhen('Tomorrow 10 AM', tz), { date: '2026-12-10', time: '10:00' });
+  deq(p.readWhen('10th Dec', { now: new Date('2026-12-11T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2027-12-10' });
+  // 23:30 IST on the 9th: still the 9th in the shop, so tomorrow is the 10th (UTC would also say 9th here)
+  deq(p.readWhen('tomorrow', { now: new Date('2026-12-09T18:00:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-10' });
+  // 00:30 IST on the 10th, but still the 9th in UTC: tomorrow must be the 11th
+  deq(p.readWhen('tomorrow', { now: new Date('2026-12-09T19:00:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-11' });
+  eq(p.readWhen('Happy birthday', tz), null);
+});
+
+// ---- Task 2: message -> labelled lines -> fields -> Log Order form ----
+const F = require('./fixtures/paste-orders');
+const ctx = { ...tz, words: [], isOwner: true, vendors: [] };
+const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, vendors: [] }).fields;
+
+test('E1-E4: asap, labelled, unlabelled item, no date', () => {
+  m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); ok(r('e2').cardMessage.includes('From:'));
+  m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
+  m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
+});
+test('E5-E8: cod + bad phone, blocks, customer hint, comma split', () => {
+  m(r('e5'), { plan: 'cod', codAmount: 500, price: 500, receiverPhone: null }); ok(p.parseOrderMessage(F.e5, ctx).warnings.some(w => w.startsWith('Phone looks wrong')));
+  m(r('e6'), { receiverPhone: '9876543206', address: 'pims hospital' }); ok(r('e6').itemText.includes('16 Ferrero'));
+  m(r('e7'), { customerHint: 'Customer name', price: 1000, priceSource: 'total', address: 'abcd bakery' });
+  m(r('e8'), { receiverName: 'receiver_name', address: 'addrees', receiverPhone: '9876543208' });
+});
+test('E9-E12: pickup, stars, pending dues, qty x @price', () => {
+  m(r('e9'), { fulfilment: 'pickup', date: '2026-12-11', time: '10:30', price: 450, advance: 100, plan: 'open' });
+  m(r('e10'), { price: 600, rush: true, asap: true });
+  m(r('e11'), { date: '2026-12-10', time: '09:00', price: 1000, rush: true, plan: 'dues', pendingAmount: 1000, customerHint: 'Mr Abcdddd', receiverName: 'Mrs Sarika' });
+  m(r('e12'), { fulfilment: 'pickup', price: 1800, advance: 500, pickupPayAmount: 1300, receiverPhone: '9876543210', plan: 'open' });
+});
+test('learned words and owner-only vendors', () => {
+  const lw = p.parseOrderMessage('Venue - Hotel Blue\n9876543211\nBunch FOO', { ...tz, words: [{ phrase: 'venue', meaning: 'address' }], isOwner: true, vendors: [] });
+  eq(lw.fields.address, 'Hotel Blue');
+  const v = { ...tz, words: [], vendors: [{ id: 3, name: 'Rose Point' }] };
+  eq(p.parseOrderMessage('Rose Point\nBunch FOO', { ...v, isOwner: true }).fields.vendorId, 3);
+  eq(p.parseOrderMessage('Rose Point\nBunch FOO', { ...v, isOwner: false }).fields.vendorId, null);
+});
+test('relabel recompute, form mapping, headWord', () => {
+  const L = p.labelLines(F.e8, ctx); L[0].label = 'note'; L[0].source = 'manual'; eq(p.fieldsFromLines(L, ctx).fields.receiverName, '');
+  const f = p.pasteToForm(r('e9'));
+  m(f, { channel: 'whatsapp', fulfilment: 'pickup', scheduledDate: '2026-12-11', scheduledTime: '10:30', balancePlan: 'open' });
+  deq(f.ownerAdvance, { amount: 100, method: 'upi' }); eq(f.items[0].unit_price, 450);
+  ok(p.pasteToForm(r('e4')).note.includes('Any time before 5 PM'));
+  eq(p.headWord('Location - pims hospital'), 'location');
+});
+
+// ---- Fix round 1 (Task 2 review) ----
+test('fix 1: learned when word means ASAP and does not swallow lines', () => {
+  for (const phrase of ['jaldi bhejo', 'turant']) {
+    const fx = p.parseOrderMessage(`${phrase}\nRavi\nMG road\n9876543210\nBunch FOO`, { ...ctx, words: [{ phrase, meaning: 'when' }] }).fields;
+    m(fx, { asap: true, rush: true, date: '2026-12-09', receiverName: 'Ravi', address: 'MG road', price: 600 });
+  }
+});
+test('fix 2: Total with an amount is a total, Total with @ is an item', () => {
+  m(p.parseOrderMessage('Total 2 bouquets 1000/-', ctx).fields, { price: 1000, priceSource: 'total' });
+  eq(r('e12').price, 1800);
+});
+test('fix 3: price with no item text gives one custom line', () => {
+  deq(p.pasteToForm(p.parseOrderMessage('Ravi\n9876543210\nTotal 700/-', ctx).fields).items,
+    [{ product_id: null, product_name: 'Order from WhatsApp', quantity: 1, unit_price: 700 }]);
+});
+test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
+  deq(p.readWhen('Kal 10 am', tz), { date: '2026-12-10', time: '10:00' });
+  m(p.parseOrderMessage('Kal 10 am\nBunch FOO', ctx).fields, { date: '2026-12-10', time: '10:00' });
+  for (const w of ['urgent', 'asap']) m(p.parseOrderMessage(`${w}\nBunch FOO`, ctx).fields, { asap: true, rush: true, date: '2026-12-09', time: null });
+  deq(p.readWhen('10/12', tz), { date: '2026-12-10' });
+  deq(p.readWhen('5/12 6 pm', tz), { date: '2027-12-05', time: '18:00' });
+  eq(p.readPhone('9876543210 9876543211'), '9876543210');
+  const two = p.parseOrderMessage('Ravi\n9876543210 9876543211\nBunch FOO', ctx);
+  eq(two.fields.receiverPhone, '9876543210'); ok(!two.warnings.some(w => w.startsWith('Phone looks wrong')));
+});
+
+test('fix 4a: an unreadable Date/Time heading is a note, not ASAP', () => {
+  const fx = p.parseOrderMessage('Time - evening\nRavi\n9876543210\nBunch FOO', ctx).fields;
+  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true });
+  ok(fx.notes.includes('Time: evening'));
+  const dx = p.parseOrderMessage('Date - after diwali\nBunch FOO', ctx).fields;
+  m(dx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true }); ok(dx.notes.includes('Date: after diwali'));
+});
+
+test('task 7: chip names, choices and built-in words', () => {
+  for (const l of p.LABELS) ok(p.LABEL_NAMES[l], 'name for ' + l);
+  eq(p.LABEL_NAMES.cod, 'Collect on delivery'); eq(p.LABEL_NAMES.pickup_pay, 'Pay at pickup'); eq(p.LABEL_NAMES.vendor_ref, 'Their order no.');
+  ok(p.labelChoices(true).includes('vendor')); ok(!p.labelChoices(false).includes('vendor')); ok(!p.labelChoices(false).includes('vendor_ref'));
+  ok(p.BUILT_IN_WORDS.find((w) => w.label === 'address').phrases.includes('location'));
+});
+test('task 7: price working and plan sentence', () => {
+  const f = { priceSource: 'parts', price: 325, itemParts: [{ text: 'x', qty: 8, unit: 20, value: 160 }, { text: 'y', qty: null, unit: null, value: null }, { text: 'z', qty: 3, unit: 55, value: 165 }] };
+  eq(p.priceWorking(f), '8 × 20 + 3 × 55 = ₹325');
+  eq(p.priceWorking({ priceSource: 'parts', price: 600, itemParts: [{ qty: null, unit: 600, value: 600 }] }), null);
+  eq(p.priceWorking({ priceSource: 'total', price: 1000, itemParts: [{ qty: 2, unit: 500, value: 1000 }] }), null);
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 100 }, true), '₹350 left — paid at the counter or to you');
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 100 }, false), '₹350 left — paid at the counter or to the owner');
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 450 }, true), 'Paid in full');
+  eq(p.planSentence({ plan: 'cod', codAmount: 500 }, true), 'Rider collects ₹500');
+  eq(p.planSentence({ plan: 'dues', pendingAmount: 1000, price: 1000 }, true), "₹1,000 added to the customer's dues");
+  ok(p.planSentence({ plan: 'open', price: null }, true).startsWith('Price not known'));
+  eq(p.planSentence(p.parseOrderMessage(F.e9, ctx).fields, true), '₹350 left — paid at the counter or to you');
+  ok(p.warningText('No phone found').includes('next screen'));
+});
+test('task 7: duplicate check (same date, last 10 minutes)', () => {
+  const now = new Date('2026-12-09T10:00:00Z');
+  const sales = [
+    { id: 1, scheduled_date: '2026-12-10', created_at: '2026-12-09T09:45:00.000Z' }, // 15 min ago
+    { id: 2, scheduled_date: '2026-12-11', created_at: '2026-12-09T09:58:00.000Z' }, // other date
+    { id: 3, scheduled_date: '2026-12-10', created_at: '2026-12-09T09:57:00.000Z' }, // 3 min ago
+  ];
+  deq(p.recentDuplicate(sales, { date: '2026-12-10', now }), { minutes: 3, saleId: 3 });
+  eq(p.recentDuplicate(sales, { date: '2026-12-12', now }), null);
+  eq(p.recentDuplicate(sales.slice(0, 2), { date: '2026-12-10', now }), null);
+  eq(p.recentDuplicate([], { date: '2026-12-10', now }), null);
+  deq(p.recentDuplicate([{ id: 4, scheduled_date: '2026-12-10', created_at: '2026-12-09T10:01:00.000Z' }], { date: '2026-12-10', now }), { minutes: 0, saleId: 4 });
+});
+
+test('task 8: balanceChoiceDefault', () => {
+  eq(p.balanceChoiceDefault({ pasted: 'open', fulfilment: 'delivery' }), 'open');
+  eq(p.balanceChoiceDefault({ pasted: 'cod', fulfilment: 'pickup' }), 'open');
+  eq(p.balanceChoiceDefault({ pasted: 'cod', fulfilment: 'delivery' }), 'cod');
+  eq(p.balanceChoiceDefault({ pasted: 'dues', fulfilment: 'pickup' }), 'dues');
+  eq(p.balanceChoiceDefault({ pasted: null, fulfilment: 'delivery' }), 'today');
+  eq(p.balanceChoiceDefault({ fulfilment: 'pickup' }), 'today');
+  eq(p.balanceChoiceDefault({ pasted: 'something', fulfilment: 'pickup' }), 'open');
+});
+
+// ---- Final review I2: addresses are not dates ----
+test('I2: month names only as whole words; addresses stay addresses', () => {
+  eq(p.readWhen('B-4 Mayur Vihar Phase 1', tz), null);
+  eq(p.readWhen('C-2 Janakpuri, New Delhi', tz), null);
+  eq(p.readWhen('12 Marine Drive', tz), null);
+  eq(p.readWhen('5 Octagon Tower', tz), null);
+  deq(p.readWhen('14 Feb', tz), { date: '2027-02-14' });
+  deq(p.readWhen('Sept 20', tz), { date: '2027-09-20' });
+  deq(p.readWhen('20 dec. 6 pm', tz), { date: '2026-12-20', time: '18:00' });
+  const a = p.parseOrderMessage('Ravi\nB-4 Mayur Vihar Phase 1\n9876543210\nBunch FOO', ctx);
+  m(a.fields, { receiverName: 'Ravi', address: 'B-4 Mayur Vihar Phase 1', date: '2026-12-09' });
+  const b = p.parseOrderMessage('Ravi\nC-2 Janakpuri, New Delhi\n9876543210\nBunch FOO', ctx);
+  m(b.fields, { receiverName: 'Ravi', date: '2026-12-09' }); ok(b.fields.address.includes('Janakpuri'), b.fields.address);
+});
+test('I2: marigold / genda / garlands are items', () => {
+  const g = p.parseOrderMessage('Ravi\nMG road\n9876543210\n4 marigold garlands 300/-', ctx);
+  eq(g.lines[3].label, 'item'); ok(g.fields.itemText.includes('marigold'));
+  eq(p.parseOrderMessage('genda mala', ctx).lines[0].label, 'item');
+  eq(p.parseOrderMessage('1 garland', ctx).lines[0].label, 'item');
+});
+test('I2: a bare a/b is a date only on its own line or after a Date heading', () => {
+  eq(p.readWhen('Flat 23/4, Rohini sector 7', tz), null);
+  const x = p.parseOrderMessage('Ravi\nFlat 23/4, Rohini sector 7\n9876543210\nBunch FOO', ctx);
+  m(x.fields, { date: '2026-12-09' }); ok(x.fields.address.includes('23/4'), x.fields.address);
+  deq(p.readWhen('14/2', tz), { date: '2027-02-14' });
+  deq(p.readWhen('14/2 evening 6 pm', tz), { date: '2027-02-14', time: '18:00' });
+  m(p.parseOrderMessage('Date: 14/2\nBunch FOO', ctx).fields, { date: '2027-02-14' });
+  m(p.parseOrderMessage('Date:\n14/2 deliver at gate\nBunch FOO', ctx).fields, { date: '2027-02-14' });
+});
+test('I2: impossible dates are not read; the text is kept as a note', () => {
+  const d = p.parseOrderMessage('31/4\nRavi\nMG road\n9876543210\nBunch FOO', ctx);
+  eq(d.fields.date, '2026-12-09'); ok(d.fields.notes.some((n) => n.includes('31/4')), JSON.stringify(d.fields.notes));
+  ok(d.warnings.some((w) => w.includes('31/4')), JSON.stringify(d.warnings));
+  const f = p.parseOrderMessage('Date - 31 feb\nBunch FOO', ctx);
+  eq(f.fields.date, '2026-12-09'); ok(f.fields.notes.some((n) => /31 feb/i.test(n)), JSON.stringify(f.fields.notes));
+  eq(p.readWhen('30/2', tz).date, undefined);
+  deq(p.readWhen('29/2', { now: new Date('2027-12-01T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2028-02-29' });
+});
+test('I2: a delivery with no address warns', () => {
+  const w = p.parseOrderMessage('Abhi bhejna hai\n9876543210\nBunch FOO', ctx);
+  eq(w.fields.fulfilment, 'delivery'); ok(w.warnings.includes('No address found'), JSON.stringify(w.warnings));
+  ok(p.warningText('No address found').includes('next screen'));
+  ok(!p.parseOrderMessage(F.e9, ctx).warnings.includes('No address found'));
+  ok(!p.parseOrderMessage(F.e7, ctx).warnings.includes('No address found'));
+});
+
+let failed = 0;
+for (const { n, f } of tests) {
+  try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }
+}
+console.log(`${tests.length - failed}/${tests.length} passed`);
+process.exit(failed ? 1 : 0);

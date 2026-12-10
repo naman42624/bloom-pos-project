@@ -14,8 +14,11 @@ const REFUND_METHODS = [
 ];
 
 export default function RefundSaleScreen({ route, navigation }) {
-  const { saleId, grandTotal, locationId } = route.params;
-  const [amount, setAmount] = useState(String(grandTotal || 0));
+  const { saleId, grandTotal, locationId, ownerShare } = route.params;
+  // ownerShare: the owner giving back money paid to them, after a refund
+  // already exists. Capped at that amount; it never touches the register.
+  const cap = ownerShare != null ? Number(ownerShare) : Number(grandTotal || 0);
+  const [amount, setAmount] = useState(String(cap || 0));
   const [reason, setReason] = useState('');
   const [method, setMethod] = useState('cash');
   const [submitting, setSubmitting] = useState(false);
@@ -26,16 +29,16 @@ export default function RefundSaleScreen({ route, navigation }) {
   // awareness of that at all before submitting (2026-09-04 audit).
   const registerStatus = useRegisterStatus(locationId);
   useEffect(() => {
-    if (!registerStatus.loading && !registerStatus.isOpen && method === 'cash') {
+    if (ownerShare == null && !registerStatus.loading && !registerStatus.isOpen && method === 'cash') {
       setMethod('card');
     }
-  }, [registerStatus.loading, registerStatus.isOpen, method]);
+  }, [registerStatus.loading, registerStatus.isOpen, method, ownerShare]);
 
   const handleRefund = async () => {
     setError(null);
     const refundAmt = parseFloat(amount);
-    if (!refundAmt || refundAmt <= 0 || refundAmt > grandTotal) {
-      setError(`Amount must be between ₹1 and ₹${grandTotal}`);
+    if (!refundAmt || refundAmt <= 0 || refundAmt > cap + 0.001) {
+      setError(`Amount must be between ₹1 and ₹${cap}`);
       return;
     }
     if (!reason.trim()) {
@@ -67,10 +70,14 @@ export default function RefundSaleScreen({ route, navigation }) {
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <View style={styles.card}>
-        <Text style={styles.title}>Process Refund</Text>
-        <Text style={styles.hint}>Sale total: ₹{Number(grandTotal || 0).toFixed(2)}</Text>
+        <Text style={styles.title}>{ownerShare != null ? 'Give back owner share' : 'Process Refund'}</Text>
+        <Text style={styles.hint}>
+          {ownerShare != null
+            ? `Paid to you and not given back yet: ₹${cap.toFixed(2)}. The cash register is not touched.`
+            : `Sale total: ₹${Number(grandTotal || 0).toFixed(2)}`}
+        </Text>
 
-        {!registerStatus.loading && (
+        {ownerShare == null && !registerStatus.loading && (
           <RegisterStatusBanner
             isOpen={registerStatus.isOpen}
             isStale={registerStatus.isStale}

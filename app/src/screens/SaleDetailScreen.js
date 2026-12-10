@@ -419,6 +419,32 @@ export default function SaleDetailScreen({ route, navigation }) {
   };
 
   const guardSubmit = useSubmitGuard();
+
+  // Owner's order book (spec 7): the owner can undo a payment marked paid
+  // from the book. Only OWNER-BOOK payments taken outside the register; the
+  // server checks the same and refuses anything else.
+  const isBookPayment = (p) => user?.role === 'owner' && p && p.id != null
+    && p.reference_number === 'OWNER-BOOK' && Number(p.outside_register) === 1;
+  const [undoingPaymentId, setUndoingPaymentId] = useState(null);
+  const handleUndoBookPayment = (p) => {
+    showConfirm(
+      'Undo this payment?',
+      `₹${Number(p.amount || 0).toFixed(2)} marked paid in the order book will show as not paid again.`,
+      guardSubmit(async () => {
+        setUndoingPaymentId(p.id);
+        try {
+          await api.undoOwnerBookPayment(p.id);
+          await fetchSale();
+        } catch (err) {
+          showAlert('Could not undo', err.message || 'Check the internet and try again.');
+        } finally {
+          setUndoingPaymentId(null);
+        }
+      }),
+      { confirmLabel: 'Undo', destructive: true }
+    );
+  };
+
   const handleSaveEdit = async () => {
     setSavingEdit(true);
     try {
@@ -501,7 +527,15 @@ export default function SaleDetailScreen({ route, navigation }) {
     }
   };
 
+  // The owner may give back money paid to them after a refund already exists
+  // (the server allows that one follow-up, capped at owner money left).
+  const ownerShareLeft = user?.role === 'owner' && sale && sale.refund && sale.status !== 'cancelled'
+    ? Number(sale.owner_money_left || 0) : 0;
   const goToRefund = () => {
+    if (ownerShareLeft > 0.009) {
+      navigation.navigate('RefundSale', { saleId, grandTotal: sale.grand_total, locationId: sale.location_id, ownerShare: ownerShareLeft });
+      return;
+    }
     navigation.navigate('RefundSale', { saleId, grandTotal: sale.grand_total, locationId: sale.location_id });
   };
 
@@ -513,9 +547,15 @@ export default function SaleDetailScreen({ route, navigation }) {
     // a dead-end error with no next step (staff-ux-checklist #6, added
     // 2026-09-01 after exactly that happened in live testing).
     const paidTotal = (sale.payments || []).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-    const refundedTotal = Number(sale.refund?.amount || 0);
+    const refundedTotal = Number(sale.refunded_total ?? sale.refund?.amount ?? 0);
     const unrefundedBalance = paidTotal - refundedTotal;
 
+    // A refund exists and money is still held: only the owner can give back
+    // what was paid to them, so staff are not sent to a refund that fails.
+    if (unrefundedBalance > 0.01 && sale.refund && user?.role !== 'owner') {
+      showAlert('Ask the owner', 'Part of this was paid to the owner. Ask the owner to cancel it.');
+      return;
+    }
     if (unrefundedBalance > 0.01) {
       const message = `This order was paid ₹${unrefundedBalance.toFixed(2)}. Cancelling won't return that money on its own — refund the customer first, then cancel.`;
       showConfirm(
@@ -664,6 +704,22 @@ export default function SaleDetailScreen({ route, navigation }) {
       showAlert('Order Update', msg);
     } finally {
       setQuickActionLoading(false);
+    }
+  };
+
+  // "Customer says they paid the owner": hands a pickup over with no money
+  // taken here. The server only allows it for counter-or-owner pickup orders.
+  const handleOwnerPaidClaim = async () => {
+    setConfirmingPickup(true);
+    try {
+      await api.markPickedUp(saleId, { owner_paid_claim: true });
+      setPickupPayModalVisible(false);
+      fetchSale();
+      showAlert('Done', 'Handed over. The owner will check the payment.');
+    } catch (err) {
+      showAlert('Could not hand over', err.message || 'Something went wrong. Check your connection and try again.');
+    } finally {
+      setConfirmingPickup(false);
     }
   };
 
@@ -1520,9 +1576,24 @@ export default function SaleDetailScreen({ route, navigation }) {
             <Ionicons name={p.method === 'write_off' ? 'remove-circle-outline' : p.method === 'cash' ? 'cash' : p.method === 'card' ? 'card' : 'phone-portrait'} size={18} color={p.method === 'write_off' ? Colors.textSecondary : Colors.primary} />
             <View style={{ flex: 1, marginLeft: Spacing.sm }}>
               <Text style={styles.payMethod}>{p.method === 'write_off' ? 'WRITTEN OFF' : p.method?.toUpperCase()}</Text>
-              {paymentRefText(p.reference_number) ? <Text style={styles.payRef}>{paymentRefText(p.reference_number)}</Text> : null}
+              {isBookPayment(p)
+                ? <Text style={styles.payRef}>Paid to you · order book</Text>
+                : paymentRefText(p.reference_number) ? <Text style={styles.payRef}>{paymentRefText(p.reference_number)}</Text> : null}
             </View>
             <Text style={styles.payAmount}>₹{Number(p.amount || 0).toFixed(2)}</Text>
+            {isBookPayment(p) && (
+              <TouchableOpacity
+                style={styles.undoBookBtn}
+                onPress={() => handleUndoBookPayment(p)}
+                disabled={undoingPaymentId === p.id}
+                accessibilityRole="button"
+                accessibilityLabel="Undo this order book payment"
+              >
+                {undoingPaymentId === p.id
+                  ? <ActivityIndicator size="small" color={Colors.primary} />
+                  : <Text style={styles.undoBookText}>Undo</Text>}
+              </TouchableOpacity>
+            )}
           </View>
         ))}
         {(sale.dues_collected || []).map((d, idx) => (
@@ -1876,6 +1947,21 @@ export default function SaleDetailScreen({ route, navigation }) {
               <Text style={styles.actionBtnText}>Cancel</Text>
             </TouchableOpacity>
           )}
+        </View>
+      )}
+
+      {/* Owner only: money paid to the owner is still held after a refund */}
+      {ownerShareLeft > 0.009 && (
+        <View style={styles.actions}>
+          <TouchableOpacity
+            style={[styles.actionBtn, { backgroundColor: Colors.error, flex: 1 }]}
+            onPress={goToRefund}
+            accessibilityRole="button"
+            accessibilityLabel={`Give back owner share ₹${ownerShareLeft.toFixed(2)}`}
+          >
+            <Ionicons name="arrow-undo" size={18} color={Colors.white} />
+            <Text style={styles.actionBtnText}>Give back owner share ₹{ownerShareLeft.toFixed(2)}</Text>
+          </TouchableOpacity>
         </View>
       )}
 
@@ -2235,6 +2321,16 @@ export default function SaleDetailScreen({ route, navigation }) {
                 </>
               )}
             </TouchableOpacity>
+            {Number(sale.balance_open) === 1 && sale.order_type === 'pickup' && due > 0.01 && (
+              <TouchableOpacity
+                style={[styles.claimBtn, confirmingPickup && { opacity: 0.6 }]}
+                onPress={guardSubmit(handleOwnerPaidClaim)}
+                disabled={confirmingPickup}
+                accessibilityRole="button"
+              >
+                <Text style={styles.claimBtnText}>Customer says they paid the owner</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </KeyboardAvoidingView>
       </Modal>
@@ -2531,6 +2627,11 @@ const styles = StyleSheet.create({
   payMethod: { fontSize: FontSize.sm, fontWeight: '600', color: Colors.text },
   payRef: { fontSize: FontSize.xs, color: Colors.textLight },
   payAmount: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.text },
+  undoBookBtn: {
+    minHeight: 44, minWidth: 64, marginLeft: Spacing.sm, paddingHorizontal: Spacing.sm, alignItems: 'center', justifyContent: 'center',
+    borderRadius: BorderRadius.sm, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.surface,
+  },
+  undoBookText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
 
   // Attachments
   attachmentPhotoRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, marginBottom: Spacing.sm },
@@ -2586,6 +2687,8 @@ const styles = StyleSheet.create({
   convertInfo: { fontSize: FontSize.sm, color: Colors.textSecondary, marginTop: Spacing.md, lineHeight: 20 },
   confirmBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: Colors.primary, paddingVertical: 14, borderRadius: BorderRadius.md, marginTop: Spacing.lg },
   confirmBtnText: { color: '#fff', fontSize: FontSize.md, fontWeight: '700' },
+  claimBtn: { alignItems: 'center', justifyContent: 'center', minHeight: 48, borderRadius: BorderRadius.md, borderWidth: 1.5, borderColor: Colors.primary, marginTop: Spacing.md, paddingVertical: Spacing.md },
+  claimBtnText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '700' },
 
   // Pickup Modal Specifics
   modalSubtitle: { fontSize: FontSize.sm, color: Colors.textSecondary, marginBottom: Spacing.md },
