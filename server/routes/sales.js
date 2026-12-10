@@ -14,6 +14,7 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
 const { assertValidSeller } = require('../utils/seller');
+const { affectsDues, allowsCod, stripOwnerOnlySaleFields } = require('../utils/open-balance');
 const { occasionByKey, isYearly } = require('../utils/occasions');
 const { helperSaleGate, answerClientRefConflict, approveHelperDiscount } = require('../utils/helper-sale');
 const { verifyApprovalPin } = require('../utils/approval-pin');
@@ -344,7 +345,7 @@ router.get('/', authenticate, async (req, res, next) => {
       // Pass the viewer's role — nextAction is gated on each endpoint's real
       // authorize() list so we never render a one-tap button that 403s.
       normalized.display_stage = computeOrderStage(normalized, req.user.role, stageFlags);
-      if (req.user.role !== 'owner') delete normalized.vendor_name;
+      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(normalized);
       normalized.tracking_url = buildTrackingUrl(normalized.id);
       normalized.has_bill = !!normalized.invoice_number;
       return normalized;
@@ -1227,7 +1228,7 @@ router.get(
       }
 
       if (req.user.role !== 'owner') {
-        for (const order of orders) delete order.vendor_name;
+        for (const order of orders) stripOwnerOnlySaleFields(order);
       }
 
       res.json({ success: true, data: orders });
@@ -1251,8 +1252,8 @@ router.get('/:id/audit-logs', authenticate, authorize('owner', 'manager'), async
     // the JSON snapshots here, at read time only, never touching the DB.
     if (req.user.role !== 'owner') {
       for (const log of logs) {
-        if (log.previous_state && typeof log.previous_state === 'object') delete log.previous_state.vendor_name;
-        if (log.new_state && typeof log.new_state === 'object') delete log.new_state.vendor_name;
+        stripOwnerOnlySaleFields(log.previous_state);
+        stripOwnerOnlySaleFields(log.new_state);
       }
     }
 
@@ -1653,7 +1654,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     return newState;
     });
 
-    if (req.user.role !== 'owner') delete newState.vendor_name;
+    if (req.user.role !== 'owner') stripOwnerOnlySaleFields(newState);
 
     res.json({ success: true, message: 'Sale updated successfully', data: newState });
   } catch (err) { next(err); }
@@ -1999,7 +2000,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
       total_paid: totalPaidForStage,
     }, req.user.role, stageFlags);
 
-    if (req.user.role !== 'owner') delete sale.vendor_name;
+    if (req.user.role !== 'owner') stripOwnerOnlySaleFields(sale);
 
     sale.tracking_url = buildTrackingUrl(sale.id);
 
@@ -2129,6 +2130,10 @@ router.post(
     body('source_order_request_id').optional({ nullable: true }).isInt(),
     body('entry_mode').optional({ nullable: true }).isString(),
     body('sold_by').optional({ nullable: true }).isInt(),
+    // Paste WhatsApp order (spec 2026-12-10 §6, §7)
+    body('balance_open').optional({ nullable: true }).isBoolean().toBoolean(),
+    body('vendor_id').optional({ nullable: true }).isInt(),
+    body('vendor_order_ref').optional({ nullable: true }).trim(),
   ],
   async (req, res, next) => {
     try {
@@ -2179,9 +2184,40 @@ router.post(
       }
       // Mutable alias — may be set by auto-create logic below
       let customer_id = customer_id_from_body || null;
-      // Owner-only field, but only owner/manager may set it at creation —
-      // silently dropped (not rejected) from any other role's request body.
-      const vendorNameToStore = ['owner', 'manager'].includes(req.user.role) ? (vendor_name || null) : null;
+      // Vendor fields are owner-only (paste-order spec §7): silently dropped
+      // (not rejected) from any other role's request body. Managers could
+      // set vendor_name before; that is a deliberate change.
+      const isOwner = req.user.role === 'owner';
+      const vendorNameToStore = isOwner ? (vendor_name || null) : null;
+      const vendorIdToStore = isOwner && req.body.vendor_id != null && req.body.vendor_id !== '' ? Number(req.body.vendor_id) : null;
+      const vendorRefToStore = isOwner ? (String(req.body.vendor_order_ref || '').trim().slice(0, 80) || null) : null;
+      if (vendorIdToStore) {
+        const vendorRow = await (await getAsyncDb()).prepare('SELECT id FROM vendors WHERE id = ?').get(vendorIdToStore);
+        if (!vendorRow) return res.status(400).json({ success: false, message: 'That vendor was not found. Pick the vendor again.' });
+      }
+
+      // "Counter or owner" balance (spec §6.1): no rider COD, no customer dues.
+      const balanceOpen = req.body.balance_open === true;
+      if (balanceOpen && is_credit_sale) {
+        return res.status(400).json({ success: false, message: "Pick one: Counter or owner, or Add to customer's dues." });
+      }
+
+      // Advance the owner already received (spec §6.2). Kept outside the
+      // register: it never needs, locks or touches one.
+      let ownerAdvance = null;
+      if (req.body.owner_advance != null) {
+        if (!isOwner) return res.status(403).json({ success: false, message: 'Only the owner can record money they received.' });
+        const oa = req.body.owner_advance;
+        const amount = Math.round(Number(oa && oa.amount) * 100) / 100;
+        const method = oa && oa.method;
+        if (!['cash', 'upi'].includes(method)) {
+          return res.status(400).json({ success: false, message: 'Pick Cash or UPI for the advance.' });
+        }
+        if (!Number.isFinite(amount) || amount <= 0) {
+          return res.status(400).json({ success: false, message: "Advance can't be more than the order total." });
+        }
+        ownerAdvance = { amount, method };
+      }
 
       // Bag mode (helper sales only): the helper keeps the cash, so it is
       // stored with payments.held_by and never written to cash_registers.
@@ -2379,8 +2415,15 @@ router.post(
 
         const grandTotal = bill.payableP / 100;
 
-        // Determine payment status
-        const totalPaid = (payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+        if (ownerAdvance && Math.round(ownerAdvance.amount * 100) > bill.payableP) {
+          const e = new Error("Advance can't be more than the order total.");
+          e.statusCode = 400;
+          throw e;
+        }
+
+        // Determine payment status (the owner advance counts as paid)
+        const totalPaid = (payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0)
+          + (ownerAdvance ? ownerAdvance.amount : 0);
         const roundedTotalPaid = Math.round(Number(totalPaid || 0) * 100) / 100;
         // A helper sale is paid in full, to the paisa (checked before any write)
         if (req.helperSale && Math.round(totalPaid * 100) !== Math.round(grandTotal * 100)) {
@@ -2588,6 +2631,10 @@ router.post(
           billedAt, billedBy, billDate
         );
         const saleId = saleResult.lastInsertRowid;
+        if (balanceOpen || vendorIdToStore || vendorRefToStore) {
+          await db.prepare('UPDATE sales SET balance_open = ?, vendor_id = ?, vendor_order_ref = ? WHERE id = ?')
+            .run(balanceOpen ? 1 : 0, vendorIdToStore, vendorRefToStore, saleId);
+        }
         if (occasionToStore) {
           await db.prepare('UPDATE sales SET occasion = ?, occasion_label = ?, occasion_yearly = ? WHERE id = ?')
             .run(occasionToStore, occasionLabelToStore, occasionYearlyToStore, saleId);
@@ -2747,6 +2794,13 @@ router.post(
           }
         }
 
+        // Owner advance: outside the register, received by the owner
+        if (ownerAdvance) {
+          await db.prepare(
+            'INSERT INTO payments (sale_id, method, amount, reference_number, received_by, created_at, outside_register) VALUES (?, ?, ?, ?, ?, ?, 1)'
+          ).run(saleId, ownerAdvance.method, ownerAdvance.amount, 'OWNER-ADVANCE', req.user.id, nowLocal());
+        }
+
         // Pre-order record
         if (order_type === 'pre_order' && scheduled_date) {
           const advPmt = advance_amount || totalPaid;
@@ -2759,7 +2813,8 @@ router.post(
         // Auto-create delivery record for delivery orders
         const needsDeliveryRecord = order_type === 'delivery' || (order_type === 'pre_order' && delivery_address);
         if (needsDeliveryRecord && delivery_address) {
-          const codAmount = is_credit_sale ? 0 : Math.max(0, grandTotal - totalPaid);
+          const codAmount = allowsCod({ is_credit_sale: is_credit_sale ? 1 : 0, balance_open: balanceOpen ? 1 : 0 })
+            ? Math.max(0, grandTotal - totalPaid) : 0;
           await db.prepare(`
             INSERT INTO deliveries (sale_id, location_id, delivery_address, customer_name, customer_phone,
               scheduled_date, scheduled_time, cod_amount, cod_status, route_id, created_at)
@@ -2814,7 +2869,7 @@ router.post(
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(grandTotal, duesCustomerId);
           // If not fully paid, add remaining to credit balance
           const unpaid = grandTotal - totalPaid;
-          if (unpaid > 0) {
+          if (unpaid > 0 && affectsDues({ balance_open: balanceOpen ? 1 : 0 })) {
             await db.prepare('UPDATE users SET credit_balance = credit_balance + ? WHERE id = ?').run(unpaid, duesCustomerId);
           }
         }
@@ -2886,7 +2941,7 @@ router.post(
 
       // vendor_name is owner-only on read, even for the manager who just set it —
       // strip from the create response too, not just GET /, GET /:id.
-      if (req.user.role !== 'owner') delete sale.vendor_name;
+      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(sale);
 
       res.status(201).json({ success: true, data: sale });
 
@@ -3396,7 +3451,7 @@ router.put(
       }
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
       res.json({ success: true, data: updated });
 
       settleAlerts({ saleId: sale.id });
@@ -3491,7 +3546,7 @@ router.post(
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
       res.json({ success: true, message: 'Item fulfilled from stock', data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }
@@ -3736,7 +3791,7 @@ router.put(
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
       const delivery = db.prepare('SELECT * FROM deliveries WHERE sale_id = ?').get(sale.id);
       if (delivery) updated.delivery = delivery;
-      if (req.user.role !== 'owner') delete updated.vendor_name;
+      if (req.user.role !== 'owner') stripOwnerOnlySaleFields(updated);
       res.json({ success: true, message: `Order converted to ${new_order_type}`, data: updated });
       settleAlerts({ saleId: sale.id });
     } catch (err) { next(err); }

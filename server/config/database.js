@@ -1929,6 +1929,35 @@ function ensureCompatibilityColumns() {
     }
   }
 
+  // Paste WhatsApp order (spec 2026-12-10): owner-only vendors, learned
+  // words, and the open balance / owner claim columns on sales. All additive.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS vendors (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(150) NOT NULL,
+      phone VARCHAR(20),
+      note TEXT,
+      is_active INTEGER DEFAULT 1,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_vendors_name_unique ON vendors (LOWER(BTRIM(name)))');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS paste_order_words (
+      id SERIAL PRIMARY KEY,
+      phrase VARCHAR(60) NOT NULL,
+      meaning VARCHAR(20) NOT NULL,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_paste_order_words_phrase ON paste_order_words (LOWER(phrase))');
+  ensureColumn('sales', 'balance_open', 'INTEGER DEFAULT 0');
+  ensureColumn('sales', 'vendor_id', 'INTEGER REFERENCES vendors(id) ON DELETE SET NULL');
+  ensureColumn('sales', 'vendor_order_ref', 'VARCHAR(80)');
+  ensureColumn('sales', 'owner_paid_claim_at', 'TIMESTAMP');
+  ensureColumn('sales', 'owner_paid_claim_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
 }
