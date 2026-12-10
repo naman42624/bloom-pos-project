@@ -21,8 +21,13 @@ const router = express.Router();
 const BOOK_REF = 'OWNER-BOOK';
 const MAX_IDS = 500;
 const ITEMS_SHORT_LEN = 60;
-// Delivery states in which the rider may still be asked to collect.
-const DELIVERY_CLOSED = "('delivered', 'cancelled', 'failed')";
+// Delivery states that are finished for good. A failed delivery is NOT
+// closed: reattempt sends it back to the rider with its COD.
+const DELIVERY_CLOSED = "('delivered', 'cancelled')";
+// Only a payment this book made: owner reference, outside the register,
+// taken by an owner. A shop payment typed with the same reference never matches.
+const BOOK_PAYMENT_SQL = `p.reference_number = ? AND p.outside_register = 1
+  AND EXISTS (SELECT 1 FROM users ou WHERE ou.id = p.received_by AND ou.role = 'owner')`;
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -246,10 +251,10 @@ router.delete('/payments/:paymentId', authenticate, authorize('owner'), async (r
     const notFound = 'That payment was not found. Refresh and try again.';
     if (!Number.isInteger(paymentId) || paymentId <= 0) throw httpError(404, notFound);
     const result = await withTransaction(async (tx) => {
-      const first = await tx.prepare('SELECT sale_id FROM payments WHERE id = ? AND reference_number = ?').get(paymentId, BOOK_REF);
+      const first = await tx.prepare(`SELECT p.sale_id FROM payments p WHERE p.id = ? AND ${BOOK_PAYMENT_SQL}`).get(paymentId, BOOK_REF);
       if (!first) throw httpError(404, notFound);
       const sale = await tx.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(first.sale_id);
-      const pay = await tx.prepare('SELECT id, amount FROM payments WHERE id = ? AND sale_id = ? AND reference_number = ? FOR UPDATE')
+      const pay = await tx.prepare(`SELECT p.id, p.amount FROM payments p WHERE p.id = ? AND p.sale_id = ? AND ${BOOK_PAYMENT_SQL} FOR UPDATE OF p`)
         .get(paymentId, first.sale_id, BOOK_REF);
       if (!sale || !pay) throw httpError(404, notFound);
       if (sale.status === 'cancelled') throw httpError(400, 'This order was cancelled, so there is nothing to undo.');

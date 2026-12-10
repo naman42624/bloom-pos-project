@@ -293,6 +293,36 @@ check('claims: confirm marks paid and clears the claim; reject clears the claim 
   assert(bad2.status === 400, `bad action ${bad2.status}`);
 });
 
+check('undo refuses a payment that only looks like a book payment (shop payment or non-owner) and keeps it', async () => {
+  await setup();
+  const db = await getDb();
+  const H = await createSale(deliveryOrder(S.custA.id, { vendor_id: S.vendor.id }));
+  const shop = await db.prepare("INSERT INTO payments (sale_id, method, amount, outside_register, received_by, reference_number) VALUES (?, 'upi', 100, 0, ?, 'OWNER-BOOK')").run(H.id, S.owner.id);
+  const mgr = await db.prepare("INSERT INTO payments (sale_id, method, amount, outside_register, received_by, reference_number) VALUES (?, 'upi', 50, 1, ?, 'OWNER-BOOK')").run(H.id, S.manager.id);
+  for (const pid of [shop.lastInsertRowid, mgr.lastInsertRowid]) {
+    const r = await api('DELETE', `/owner-book/payments/${pid}`, S.owner.token);
+    assert(r.status === 404, `undo look-alike ${pid} -> ${r.status}`);
+    assert(await db.prepare('SELECT id FROM payments WHERE id = ?').get(pid), `payment ${pid} was deleted`);
+  }
+});
+
+check('failed delivery: mark-paid clears its COD so a reattempt cannot collect again; undo puts it back', async () => {
+  await setup();
+  const db = await getDb();
+  const I = await createSale(deliveryOrder(S.custA.id, { vendor_id: S.vendor.id }));
+  assert(Number((await codRow(I.id)).cod_amount) === 1000, 'COD not 1000 at start');
+  await db.prepare("UPDATE deliveries SET status = 'failed' WHERE sale_id = ?").run(I.id);
+  const m = await api('POST', '/owner-book/mark-paid', S.owner.token, { sale_ids: [I.id] });
+  assert(m.status === 200 && m.body.data.marked === 1, `mark ${m.status} ${JSON.stringify(m.body)}`);
+  const cod = await codRow(I.id);
+  assert(Number(cod.cod_amount) === 0 && cod.cod_status === 'collected', `failed delivery COD ${JSON.stringify(cod)}`);
+  const pay = await db.prepare("SELECT id FROM payments WHERE sale_id = ? AND reference_number = 'OWNER-BOOK'").get(I.id);
+  const u = await api('DELETE', `/owner-book/payments/${pay.id}`, S.owner.token);
+  assert(u.status === 200, `undo ${u.status}`);
+  const back = await codRow(I.id);
+  assert(Number(back.cod_amount) === 1000 && back.cod_status === 'pending', `COD after undo ${JSON.stringify(back)}`);
+});
+
 check('statement: totals equal the rows; the date range leaves out an older order', async () => {
   await setup();
   const r = await api('GET', `/owner-book/statement?vendor_id=${S.vendor.id}&from=${FY_FROM}&to=${FY_TO}`, S.owner.token);
