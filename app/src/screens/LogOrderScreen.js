@@ -141,6 +141,8 @@ export default function LogOrderScreen({ navigation, route }) {
 
   const [sourceOrderRequestId, setSourceOrderRequestId] = useState(null);
   const prefillAppliedTokenRef = useRef(null);
+  // The photo the last paste added, so a second paste replaces it (photos added by hand stay).
+  const pastePhotoUriRef = useRef(null);
   const channelFromRequestRef = useRef(false);
 
   useEffect(() => {
@@ -234,6 +236,8 @@ export default function LogOrderScreen({ navigation, route }) {
     // WhatsApp, not saved as the remembered channel (same trick as above).
     channelFromRequestRef.current = true;
     setChannel('whatsapp');
+    // A paste is a new order: never tie it to an order request opened earlier.
+    setSourceOrderRequestId(null);
     const ful = p.fulfilment === 'delivery' ? 'delivery' : 'pickup';
     setFulfilment(ful);
     setReceiverName(p.receiverName || '');
@@ -277,16 +281,20 @@ export default function LogOrderScreen({ navigation, route }) {
     if (isOwner && p.vendorRef) setVendorOrderRef(String(p.vendorRef));
 
     // A name from the message goes in the search box; nobody is picked for them.
-    if (p.customerHint) {
-      setCustomerId(null);
-      setMatchedCustomerName('');
-      setCustomerPhone('');
-      handleNameChange(String(p.customerHint));
-    }
+    // With no name in the message, a customer picked before the paste is cleared too.
+    setCustomerId(null);
+    setMatchedCustomerName('');
+    setCustomerPhone('');
+    if (p.customerHint) handleNameChange(String(p.customerHint));
+    else setCustomerName('');
 
-    if (p.photoUri) {
-      setPendingAttachments((prev) => [...prev, { uri: p.photoUri, type: 'photo', durationSeconds: null }]);
-    }
+    // Replace the earlier paste photo, keep any photo or voice note added by hand.
+    const oldPastePhoto = pastePhotoUriRef.current;
+    pastePhotoUriRef.current = p.photoUri || null;
+    setPendingAttachments((prev) => {
+      const kept = oldPastePhoto ? prev.filter((a) => a.uri !== oldPastePhoto) : prev;
+      return p.photoUri ? [...kept, { uri: p.photoUri, type: 'photo', durationSeconds: null }] : kept;
+    });
 
     navigation.setParams({ prefillPaste: undefined, prefillToken: undefined });
   }, [route.params?.prefillToken]);
