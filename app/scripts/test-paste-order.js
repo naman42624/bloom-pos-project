@@ -43,6 +43,13 @@ test('itemParts', () => {
   eq(p.itemParts('BE happy, call HI ACE').every(x => x.value === null), true);
   m(p.itemParts('3 fruit n nut EE')[0], { qty: 3, unit: 55, value: 165 });
 });
+test('fix round 1: spaced star, 5 letters, code anywhere', () => {
+  eq(p.itemParts('Standing bunch FOO *')[0].value, 600);
+  eq(p.itemParts('Arrangement AOOO **')[0].value, 1000);
+  eq(p.decodePriceCode('AOOOO'), 10000); eq(p.decodePriceCode('ABCDEF'), null);
+  m(p.itemParts('3 FEO dairy milk')[0], { unit: 650, value: 1950 });
+  eq(p.itemParts('3 Feo dairy milk')[0].value, null);
+});
 test('readWhen', () => {
   deq(p.readWhen('Abhi bhejna hai', tz), { asap: true, date: '2026-12-09' });
   deq(p.readWhen('Date - 10th December', tz), { date: '2026-12-10' });

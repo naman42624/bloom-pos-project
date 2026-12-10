@@ -1,11 +1,11 @@
 // Readers for the "Paste WhatsApp order" feature: price codes, phone numbers, money, item lines, dates.
 // Pure functions, no I/O.
 
-// Shop price code: letters A-I are digits 1-9, O is 0. Upper case only, 2 to 4 letters, no leading O.
+// Shop price code: letters A-I are digits 1-9, O is 0. Upper case only, 2 to 5 letters, no leading O.
 const CODE_DIGITS = { A: 1, B: 2, C: 3, D: 4, E: 5, F: 6, G: 7, H: 8, I: 9, O: 0 };
 
 export function decodePriceCode(token) {
-  if (typeof token !== 'string' || !/^[A-IO]{2,4}$/.test(token) || token[0] === 'O') return null;
+  if (typeof token !== 'string' || !/^[A-IO]{2,5}$/.test(token) || token[0] === 'O') return null;
   let n = 0;
   for (const ch of token) n = n * 10 + CODE_DIGITS[ch];
   return n;
@@ -59,14 +59,12 @@ export function itemParts(text) {
     const at = t.match(/@\s*(?:rs\.?|₹)?\s*(\d[\d,]*)/i) || t.match(/(\d[\d,]*)\s*\/-/);
     if (at) unit = num(at[1]);
     else {
-      // Trailing code word, optional * or punctuation. An upper case word right before it
-      // means the line is just shouting (HI ACE), not a code.
-      const words = t.replace(/[*.!]+$/, '').split(/\s+/);
-      const last = words[words.length - 1];
-      const prev = words.length > 1 ? words[words.length - 2] : '';
-      const prevShouts = /^[A-Z]{2,}$/.test(prev);
-      const code = prevShouts ? null : decodePriceCode(last);
-      if (code != null) unit = code;
+      // A code is an upper case token anywhere on the line (stars and punctuation around it are ignored).
+      // Two or more candidates (HI ACE) are ambiguous, and a candidate that opens the line
+      // next to other words (BE happy) is just a word, so neither counts as a code.
+      const words = t.split(/\s+/).map((w) => w.replace(/^[*.,!()]+|[*.,!()]+$/g, '')).filter(Boolean);
+      const cands = words.map((w, i) => ({ i, c: decodePriceCode(w) })).filter((x) => x.c != null);
+      if (cands.length === 1 && (cands[0].i > 0 || words.length === 1)) unit = cands[0].c;
     }
     const value = unit == null ? null : (qty != null ? qty * unit : unit);
     out.push({ text: t, qty, unit, value });
