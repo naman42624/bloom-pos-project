@@ -1757,8 +1757,8 @@ router.put(
           WHERE id = ?
         `).run(nowLocal(), sale.id);
         if (claimedOwnerPaid) {
-          await db.prepare('UPDATE sales SET owner_paid_claim_at = CURRENT_TIMESTAMP, owner_paid_claim_by = ? WHERE id = ?')
-            .run(req.user.id, sale.id);
+          await db.prepare('UPDATE sales SET owner_paid_claim_at = ?, owner_paid_claim_by = ? WHERE id = ?')
+            .run(nowLocal(), req.user.id, sale.id);
         }
       });
 

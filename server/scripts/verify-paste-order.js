@@ -426,6 +426,9 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
     .run(id, S.staff.id, JSON.stringify({ vendor_name: vname, vendor_order_ref: vref, vendor_id: v.id, payments: [{ outside_register: 1, received_by: 1 }] }), JSON.stringify({ vendor_name: vname, owner_paid_claim_at: 'x' }));
   const delivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(id);
   const sale = await db.prepare('SELECT sale_number FROM sales WHERE id = ?').get(id);
+  // Non-vacuous: the owner advance row really exists before anything is checked for leaks
+  const advRow = await db.prepare("SELECT id, received_by FROM payments WHERE sale_id = ? AND outside_register = 1 AND reference_number = 'OWNER-ADVANCE'").get(id);
+  assert(advRow && advRow.received_by != null, `no owner advance payment row to check (${JSON.stringify(advRow)})`);
   const bad = [vname, vref, 'vendor_id', 'owner_paid_claim', 'vendor_order_ref', 'vendor_name', `${tag}VendorRow`, 'OWNER-'];
   const paths = [
     '/sales', '/sales?search=9000000001', `/sales?search=${encodeURIComponent(sale.sale_number)}`, '/sales?order_type=pickup',
@@ -434,6 +437,7 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
     `/customers/${S.customer.id}`, `/customers/${S.customer.id}/orders`, `/customers/${S.customer.id}/credits?includeAllOrders=true`, `/customers/${S.customer.id}/credits`, `/track/${''}`,
   ].filter(Boolean);
   const seen = [];
+  let detailChecked = 0;
   for (const who of ['manager', 'staff']) {
     for (const path of paths) {
       if (path === '/track/') continue;
@@ -445,12 +449,14 @@ check('owner-only fields never appear in any non-owner response (lists, detail, 
         assert(res.status === 200, `${who} detail ${res.status}`);
         const outside = (res.body.data.payments || []).filter((pay) => Number(pay.outside_register) === 1);
         assert(outside.length >= 1, `${who} detail has no outside-register payment to check`);
+        detailChecked += 1;
         for (const pay of outside) {
           assert(!('received_by' in pay) && !('received_by_name' in pay), `${who} sees who took the advance`);
         }
       }
     }
   }
+  assert(detailChecked === 2, `payment leak check ran ${detailChecked} times, not 2`);
   // the credits ledger must carry the advance row for staff too, minus the owner wording
   for (const who of ['manager', 'staff']) {
     const led = await api('GET', `/customers/${S.customer.id}/credits?includeAllOrders=true`, S[who].token);
@@ -497,6 +503,9 @@ check('claim: counter staff hands over an open order with 350 due; no money move
   const row = await saleRow(id);
   assert(row.pickup_status === 'picked_up' && row.status === 'completed', 'not picked up');
   assert(row.owner_paid_claim_at && Number(row.owner_paid_claim_by) === S.staff.id, 'claim not stamped');
+  // Stamped in UTC like every other server time stamp (nowLocal), not the DB session clock
+  const skew = await (await getDb()).prepare("SELECT ABS(EXTRACT(EPOCH FROM (owner_paid_claim_at - (NOW() AT TIME ZONE 'UTC')))) AS s FROM sales WHERE id = ?").get(id);
+  assert(Number(skew.s) < 120, `claim stamp is ${Math.round(Number(skew.s) / 60)} minutes off UTC now`);
   assert(await dues(S.customer.id) === duesBefore, 'dues changed');
   const regAfter = await regRow();
   assert(Number(regAfter.expected_cash) === Number(regBefore.expected_cash), 'register changed');
