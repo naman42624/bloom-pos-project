@@ -568,6 +568,16 @@ export default function LogOrderScreen({ navigation, route }) {
   return (
     <>
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+        <TouchableOpacity
+          style={styles.pasteOrderButton}
+          onPress={() => navigation.navigate('PasteOrder')}
+          accessibilityRole="button"
+          accessibilityLabel="Paste WhatsApp order"
+        >
+          <Ionicons name="logo-whatsapp" size={22} color={Colors.secondaryDark} />
+          <Text style={styles.pasteOrderButtonText}>Paste WhatsApp order</Text>
+          <Ionicons name="chevron-forward" size={20} color={Colors.secondaryDark} />
+        </TouchableOpacity>
         <Text style={styles.sectionLabel}>Where did this order come from?</Text>
         <View style={styles.chipRow}>
           {CHANNELS.map((c) => (
@@ -914,6 +924,11 @@ export default function LogOrderScreen({ navigation, route }) {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   content: { padding: Spacing.md, paddingBottom: 60, alignSelf: 'center', maxWidth: 800, width: '100%' },
+  pasteOrderButton: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 52, paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.secondary, backgroundColor: Colors.secondaryLight,
+  },
+  pasteOrderButtonText: { flex: 1, fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   sectionLabel: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.textSecondary, marginTop: Spacing.lg, marginBottom: Spacing.sm, textTransform: 'uppercase' },
   sectionHint: { fontSize: FontSize.xs, color: Colors.textLight, marginBottom: Spacing.sm },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },

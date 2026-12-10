@@ -1157,6 +1157,37 @@ class ApiService {
     return this.request(`/order-requests/${id}/decline`, { method: 'PUT', body: JSON.stringify({ reason }) });
   }
 
+  // ─── Paste WhatsApp order ───────────────────────────────
+  // Vendors (owner only): shops or people who pass orders to us.
+  getVendors() {
+    return this.request('/vendors');
+  }
+
+  createVendor(data) {
+    return this.request('/vendors', { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  updateVendor(id, data) {
+    return this.request(`/vendors/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  // Learned words: staff read them; owner and managers change them. body: { phrase, meaning }
+  getPasteWords() {
+    return this.request('/paste-words');
+  }
+
+  addPasteWord(data) {
+    return this.request('/paste-words', { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  updatePasteWord(id, data) {
+    return this.request(`/paste-words/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  deletePasteWord(id) {
+    return this.request(`/paste-words/${id}`, { method: 'DELETE' });
+  }
+
   // Addresses
   addCustomerAddress(customerId, data) {
     return this.request(`/customers/${customerId}/addresses`, { method: 'POST', body: JSON.stringify(data) });

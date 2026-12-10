@@ -99,6 +99,8 @@ import OrdersHubScreen from '../screens/OrdersHubScreen';
 import OrdersInboxScreen from '../screens/OrdersInboxScreen';
 import LogOrderScreen from '../screens/LogOrderScreen';
 import OrderRequestsScreen from '../screens/OrderRequestsScreen';
+import PasteOrderScreen from '../screens/PasteOrderScreen';
+import PasteWordsScreen from '../screens/PasteWordsScreen';
 
 // Recurring Orders
 import RecurringOrdersScreen from '../screens/RecurringOrdersScreen';
@@ -494,6 +496,7 @@ function OrdersStack() {
       <Stack.Screen name="OrdersHub" component={OrdersHubScreen} options={{ title: 'Orders' }} />
       <Stack.Screen name="OrdersInbox" component={OrdersInboxScreen} options={{ title: 'Orders Inbox' }} />
       <Stack.Screen name="LogOrder" component={LogOrderScreen} options={{ title: 'Log Order' }} />
+      <Stack.Screen name="PasteOrder" component={PasteOrderScreen} options={{ title: 'Paste WhatsApp order' }} />
       <Stack.Screen name="OrderRequests" component={OrderRequestsScreen} options={{ title: 'Order Requests' }} />
       <Stack.Screen name="SalesList" component={SalesScreen} options={{ title: 'Sales' }} />
       <Stack.Screen name="DeliveriesList" component={DeliveriesScreen} options={{ title: 'Deliveries' }} />
@@ -529,6 +532,7 @@ function EmployeeOrdersStack() {
     <Stack.Navigator screenOptions={stackScreenOptions}>
       <Stack.Screen name="OrdersInbox" component={OrdersInboxScreen} options={{ title: 'Orders Inbox' }} />
       <Stack.Screen name="LogOrder" component={LogOrderScreen} options={{ title: 'Log Order' }} />
+      <Stack.Screen name="PasteOrder" component={PasteOrderScreen} options={{ title: 'Paste WhatsApp order' }} />
       <Stack.Screen name="OrderRequests" component={OrderRequestsScreen} options={{ title: 'Order Requests' }} />
       <Stack.Screen name="SaleDetail" component={SaleDetailScreen} options={{ title: 'Sale Details' }} />
       {/* Counter staff gained the Cancel/Refund buttons on SaleDetail
@@ -635,6 +639,7 @@ function MoreStack() {
       <Stack.Screen name="ExpenseItems" component={ExpenseItemsScreen} options={{ title: 'Expense items' }} />
       <Stack.Screen name="SortExpenses" component={SortExpensesScreen} options={{ title: 'Sort older entries' }} />
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
+      <Stack.Screen name="PasteWords" component={PasteWordsScreen} options={{ title: 'WhatsApp order words' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
       <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />

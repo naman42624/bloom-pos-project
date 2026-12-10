@@ -137,6 +137,40 @@ test('fix 4a: an unreadable Date/Time heading is a note, not ASAP', () => {
   m(dx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true }); ok(dx.notes.includes('Date: after diwali'));
 });
 
+test('task 7: chip names, choices and built-in words', () => {
+  for (const l of p.LABELS) ok(p.LABEL_NAMES[l], 'name for ' + l);
+  eq(p.LABEL_NAMES.cod, 'Collect on delivery'); eq(p.LABEL_NAMES.pickup_pay, 'Pay at pickup'); eq(p.LABEL_NAMES.vendor_ref, 'Their order no.');
+  ok(p.labelChoices(true).includes('vendor')); ok(!p.labelChoices(false).includes('vendor')); ok(!p.labelChoices(false).includes('vendor_ref'));
+  ok(p.BUILT_IN_WORDS.find((w) => w.label === 'address').phrases.includes('location'));
+});
+test('task 7: price working and plan sentence', () => {
+  const f = { priceSource: 'parts', price: 325, itemParts: [{ text: 'x', qty: 8, unit: 20, value: 160 }, { text: 'y', qty: null, unit: null, value: null }, { text: 'z', qty: 3, unit: 55, value: 165 }] };
+  eq(p.priceWorking(f), '8 × 20 + 3 × 55 = ₹325');
+  eq(p.priceWorking({ priceSource: 'parts', price: 600, itemParts: [{ qty: null, unit: 600, value: 600 }] }), null);
+  eq(p.priceWorking({ priceSource: 'total', price: 1000, itemParts: [{ qty: 2, unit: 500, value: 1000 }] }), null);
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 100 }, true), '₹350 left — paid at the counter or to you');
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 100 }, false), '₹350 left — paid at the counter or to the owner');
+  eq(p.planSentence({ plan: 'open', price: 450, advance: 450 }, true), 'Paid in full');
+  eq(p.planSentence({ plan: 'cod', codAmount: 500 }, true), 'Rider collects ₹500');
+  eq(p.planSentence({ plan: 'dues', pendingAmount: 1000, price: 1000 }, true), "₹1,000 added to the customer's dues");
+  ok(p.planSentence({ plan: 'open', price: null }, true).startsWith('Price not known'));
+  eq(p.planSentence(p.parseOrderMessage(F.e9, ctx).fields, true), '₹350 left — paid at the counter or to you');
+  ok(p.warningText('No phone found').includes('next screen'));
+});
+test('task 7: duplicate check (same date, last 10 minutes)', () => {
+  const now = new Date('2026-12-09T10:00:00Z');
+  const sales = [
+    { id: 1, scheduled_date: '2026-12-10', created_at: '2026-12-09T09:45:00.000Z' }, // 15 min ago
+    { id: 2, scheduled_date: '2026-12-11', created_at: '2026-12-09T09:58:00.000Z' }, // other date
+    { id: 3, scheduled_date: '2026-12-10', created_at: '2026-12-09T09:57:00.000Z' }, // 3 min ago
+  ];
+  deq(p.recentDuplicate(sales, { date: '2026-12-10', now }), { minutes: 3, saleId: 3 });
+  eq(p.recentDuplicate(sales, { date: '2026-12-12', now }), null);
+  eq(p.recentDuplicate(sales.slice(0, 2), { date: '2026-12-10', now }), null);
+  eq(p.recentDuplicate([], { date: '2026-12-10', now }), null);
+  deq(p.recentDuplicate([{ id: 4, scheduled_date: '2026-12-10', created_at: '2026-12-09T10:01:00.000Z' }], { date: '2026-12-10', now }), { minutes: 0, saleId: 4 });
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }

@@ -20,7 +20,7 @@ import { useAuth } from '../context/AuthContext';
 import useBreakpoint from '../hooks/useBreakpoint';
 import api from '../services/api';
 import { showAlert } from '../utils/alert';
-import { Colors, FontSize, Spacing } from '../constants/theme';
+import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { parseServerDate, getShopNow, getShopTodayStr, getShopTomorrowStr, DEFAULT_TZ, formatTimeString, formatDateLabel } from '../utils/datetime';
 import { isRegisterStale } from '../hooks/useRegisterStatus';
 import { OrderQuickModal } from '../components/QuickModals';
@@ -2212,6 +2212,20 @@ export default function DashboardScreen({ navigation }) {
                 </TouchableOpacity>
               )}
 
+              {/* Paste WhatsApp order (spec 5.1): the owner's quickest way to log a forwarded order. */}
+              {isOwner && (
+                <TouchableOpacity
+                  style={styles.pasteOrderTile}
+                  onPress={() => navigation.navigate('Orders', { screen: 'PasteOrder', initial: false })}
+                  accessibilityRole="button"
+                  accessibilityLabel="Paste WhatsApp order"
+                >
+                  <Ionicons name="logo-whatsapp" size={24} color={Colors.secondaryDark} />
+                  <Text style={styles.pasteOrderTileText}>Paste WhatsApp order</Text>
+                  <Ionicons name="chevron-forward" size={20} color={Colors.secondaryDark} />
+                </TouchableOpacity>
+              )}
+
               {isOwnerOrManager && renderCustomerRows()}
 
               {isOwnerOrManager && renderRegisterExpenseRow()}
@@ -3205,6 +3219,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
+  pasteOrderTile: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 56, paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.secondary, backgroundColor: Colors.secondaryLight,
+  },
+  pasteOrderTileText: { flex: 1, fontSize: FontSize.md, fontWeight: '700', color: Colors.text },
   codBannerCompact: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -455,3 +455,74 @@ export function pasteToForm(f) {
     vendorRef: f.vendorRef,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Words the paste screen and the "WhatsApp order words" settings show.
+
+// Chip names, exactly as staff see them.
+export const LABEL_NAMES = {
+  when: 'When', receiver: 'Receiver', phone: 'Phone', address: 'Address', landmark: 'Landmark',
+  card: 'Card message', from: 'From', item: 'Item', total: 'Total', advance: 'Advance',
+  cod: 'Collect on delivery', pending: 'Payment pending', pickup_pay: 'Pay at pickup', customer: 'Customer',
+  vendor: 'Vendor', vendor_ref: 'Their order no.', note: 'Note', pickup: 'Pickup', ignore: 'Ignore',
+};
+export const OWNER_ONLY_LABELS = [...OWNER_ONLY];
+
+// The labels a person may pick for a line: owner-only ones only for the owner.
+export function labelChoices(isOwner) {
+  return LABELS.filter((l) => isOwner || !OWNER_ONLY.includes(l));
+}
+
+// The built-in heading words, for the read-only list in settings: [{label, phrases}].
+export const BUILT_IN_WORDS = HEADINGS.map(([label, phrases]) => ({ label, phrases: [...phrases] }));
+
+const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
+
+// "8 × 20 + 3 × 55 = ₹325" when the price came from adding up item parts; null otherwise
+// (a Total line, no price, or a single part with no quantity has nothing to show).
+export function priceWorking(f) {
+  if (!f || f.priceSource !== 'parts') return null;
+  const valued = (f.itemParts || []).filter((x) => x.value != null);
+  if (!valued.length) return null;
+  if (valued.length === 1 && valued[0].qty == null) return null;
+  const terms = valued.map((x) => (x.qty != null ? `${x.qty} × ${x.unit}` : String(x.value)));
+  return `${terms.join(' + ')} = ${rupees(f.price)}`;
+}
+
+// The payment plan in one sentence. The owner reads "to you"; everyone else "to the owner".
+export function planSentence(f, isOwner) {
+  if (!f) return '';
+  if (f.plan === 'cod') return `Rider collects ${rupees(f.codAmount || 0)}`;
+  const left = f.price != null ? Math.max(0, f.price - (f.advance || 0)) : null;
+  if (f.plan === 'dues') {
+    const amt = f.pendingAmount != null ? f.pendingAmount : left;
+    return amt != null ? `${rupees(amt)} added to the customer's dues` : "The rest is added to the customer's dues";
+  }
+  if (left == null) return 'Price not known yet — add it on the next screen';
+  if (left === 0) return 'Paid in full';
+  return `${rupees(left)} left — paid at the counter or to ${isOwner ? 'you' : 'the owner'}`;
+}
+
+// A parser warning in words that say what to do next.
+export function warningText(w) {
+  if (w === 'No phone found') return 'No phone found — tap a line to mark it Phone, or add it on the next screen';
+  if (w === 'No item found') return 'No item found — tap a line to mark it Item, or add it on the next screen';
+  if (/^Phone looks wrong: /.test(w)) return `${w} — check the number on the next screen`;
+  return w;
+}
+
+// Minutes since the newest sale in the list that was made within `windowMin` minutes
+// and is for the same scheduled date, or null. `parse` turns created_at into a Date.
+export function recentDuplicate(sales, { date, now = new Date(), windowMin = 10, parse = (v) => new Date(v) } = {}) {
+  let best = null;
+  for (const s of sales || []) {
+    if (!s || !date || String(s.scheduled_date || '').slice(0, 10) !== date) continue;
+    const at = parse(s.created_at);
+    if (!at || Number.isNaN(at.getTime())) continue;
+    const raw = Math.floor((now.getTime() - at.getTime()) / 60000);
+    if (raw < -2 || raw >= windowMin) continue; // a clock a minute or two ahead still counts as just now
+    const mins = Math.max(0, raw);
+    if (!best || mins < best.minutes) best = { minutes: mins, saleId: s.id };
+  }
+  return best;
+}

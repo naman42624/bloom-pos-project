@@ -340,6 +340,22 @@ export default function SettingsScreen() {
             </TouchableOpacity>
           )}
 
+          {/* ─── WhatsApp order words (Owner and manager): how pasted messages are read ─── */}
+          {(isOwner || user?.role === 'manager') && (
+            <TouchableOpacity
+              style={[styles.settingRow, { flexDirection: 'row', alignItems: 'center', minHeight: 56 }]}
+              onPress={() => navigation.navigate('PasteWords')}
+              accessibilityRole="button"
+              accessibilityLabel="WhatsApp order words"
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>WhatsApp order words</Text>
+                <Text style={styles.settingDesc}>Words the app learns when reading a pasted WhatsApp order, like "Venue" meaning Address</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+            </TouchableOpacity>
+          )}
+
           {/* ─── Km rate (Owner only): rider km account, and the Rider petrol items ─── */}
           {isOwner && <KmRateCard navigation={navigation} />}
 
