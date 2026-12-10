@@ -231,14 +231,174 @@ check('words: counter_staff can read but not add; manager adds; vendor meaning a
   assert(md.status === 200, `manager DELETE ${md.status}`);
 });
 
+// ── Task 4: no other route may change dues or COD on an open-balance order ──
+
+async function openOrder(extra = {}) {
+  const r = await createSale(S.owner.token, deliveryOrder({ balance_open: true, ...extra }));
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  return r.body.data;
+}
+async function codRow(saleId) {
+  const db = await getDb();
+  return db.prepare('SELECT id, cod_amount, cod_status, status FROM deliveries WHERE sale_id = ?').get(saleId);
+}
+async function saleRow(saleId) {
+  const db = await getDb();
+  return db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId);
+}
+
+check('open balance: pickup with a 200 cash payment leaves dues alone, register cash +200', async () => {
+  await setup();
+  const r = await createSale(S.owner.token, {
+    location_id: TEST_LOCATION_ID, order_type: 'pickup', channel: 'whatsapp', skip_assignment: true, balance_open: true,
+    items: [{ product_name: `${tag} pickup`, quantity: 1, unit_price: 200, tax_rate: 0 }], customer_id: S.customer.id,
+  });
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const db = await getDb();
+  await db.prepare("UPDATE sales SET status = 'ready', pickup_status = 'ready_for_pickup', stock_deducted = 1 WHERE id = ?").run(r.body.data.id);
+  const duesBefore = await dues(S.customer.id);
+  const regBefore = await regRow();
+  const p = await api('PUT', `/deliveries/pickup/${r.body.data.id}/picked-up`, S.owner.token, { payment_method: 'cash', payment_amount: 200 });
+  assert(p.status === 200, `pickup ${p.status} ${JSON.stringify(p.body)}`);
+  assert(Number((await regRow()).expected_cash) === Number(regBefore.expected_cash) + 200, 'register cash did not rise by 200');
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+});
+
+check('open balance: a 100 UPI payment leaves dues alone and adds no COD', async () => {
+  await setup();
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const p = await api('POST', `/sales/${sale.id}/payments`, S.owner.token, { method: 'upi', amount: 100, reference_number: 'T4' });
+  assert(p.status === 201, `payment ${p.status} ${JSON.stringify(p.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+  const del = await codRow(sale.id);
+  assert(Number(del.cod_amount) === 0 && del.cod_status === 'collected', `cod ${JSON.stringify(del)}`);
+});
+
+check('open balance: a write-off leaves dues alone', async () => {
+  await setup();
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const r = await api('POST', `/sales/${sale.id}/resolve-balance`, S.owner.token, { action: 'write_off' });
+  assert(r.status === 200, `write-off ${r.status} ${JSON.stringify(r.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+});
+
+check('open balance: Edit Sale changing the total leaves dues alone and adds no COD', async () => {
+  await setup();
+  const sale = await openOrder();
+  const db = await getDb();
+  const item = await db.prepare('SELECT id FROM sale_items WHERE sale_id = ?').get(sale.id);
+  const duesBefore = await dues(S.customer.id);
+  const e = await api('PUT', `/sales/${sale.id}`, S.owner.token, { items: [{ id: item.id, unit_price: 1500 }] });
+  assert(e.status === 200, `edit ${e.status} ${JSON.stringify(e.body)}`);
+  assert(Number((await saleRow(sale.id)).grand_total) === 1500, 'total did not change');
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+  const del = await codRow(sale.id);
+  assert(Number(del.cod_amount) === 0 && del.cod_status === 'collected', `cod ${JSON.stringify(del)}`);
+});
+
+check('open balance: Edit Sale changing the payment leaves dues alone and adds no COD', async () => {
+  await setup();
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const e = await api('PUT', `/sales/${sale.id}`, S.owner.token, { payments: [{ method: 'upi', amount: 400 }] });
+  assert(e.status === 200, `edit ${e.status} ${JSON.stringify(e.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+  const del = await codRow(sale.id);
+  assert(Number(del.cod_amount) === 0 && del.cod_status === 'collected', `cod ${JSON.stringify(del)}`);
+});
+
+check('open balance: refund then cancel leaves dues alone at each step', async () => {
+  await setup();
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const p = await api('POST', `/sales/${sale.id}/payments`, S.owner.token, { method: 'upi', amount: 100, reference_number: 'T4R' });
+  assert(p.status === 201, `payment ${p.status} ${JSON.stringify(p.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, 'dues moved on payment');
+  const rf = await api('POST', `/sales/${sale.id}/refund`, S.owner.token, { amount: 100, reason: 'test', refund_method: 'upi' });
+  assert(rf.status === 200 || rf.status === 201, `refund ${rf.status} ${JSON.stringify(rf.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, 'dues moved on refund');
+  const c = await api('PUT', `/sales/${sale.id}/cancel`, S.owner.token, { reason: 'test' });
+  assert(c.status === 200, `cancel ${c.status} ${JSON.stringify(c.body)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)} on cancel`);
+});
+
+check('open balance: pickup turned into delivery gets no COD', async () => {
+  await setup();
+  const r = await createSale(S.owner.token, {
+    location_id: TEST_LOCATION_ID, order_type: 'pickup', channel: 'whatsapp', skip_assignment: true, balance_open: true,
+    items: [{ product_name: `${tag} conv`, quantity: 1, unit_price: 500, tax_rate: 0 }], customer_id: S.customer.id,
+  });
+  assert(r.status === 201, `create ${r.status} ${JSON.stringify(r.body)}`);
+  const duesBefore = await dues(S.customer.id);
+  const c = await api('PUT', `/sales/${r.body.data.id}/convert-type`, S.owner.token, { new_order_type: 'delivery', delivery_address: '3 Conv Road', delivery_charges: 50 });
+  assert(c.status === 200, `convert ${c.status} ${JSON.stringify(c.body)}`);
+  const del = await codRow(r.body.data.id);
+  assert(del && Number(del.cod_amount) === 0 && del.cod_status === 'collected', `cod ${JSON.stringify(del)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+});
+
+check('open balance: delivered with no COD after a part payment; COD not left pending', async () => {
+  await setup();
+  if (!S.rider) S.rider = await makeUser('delivery_partner');
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const p = await api('POST', `/sales/${sale.id}/payments`, S.owner.token, { method: 'upi', amount: 100, reference_number: 'T4D' });
+  assert(p.status === 201, `payment ${p.status} ${JSON.stringify(p.body)}`);
+  const db = await getDb();
+  await db.prepare("UPDATE sales SET status = 'ready', stock_deducted = 1 WHERE id = ?").run(sale.id);
+  const del = await codRow(sale.id);
+  const a = await api('PUT', `/deliveries/${del.id}/assign`, S.owner.token, { delivery_partner_id: S.rider.id });
+  assert(a.status === 200, `assign ${a.status} ${JSON.stringify(a.body)}`);
+  const pk = await api('PUT', `/deliveries/${del.id}/pickup`, S.owner.token, {});
+  assert(pk.status === 200, `pickup ${pk.status} ${JSON.stringify(pk.body)}`);
+  const d = await api('PUT', `/deliveries/${del.id}/deliver`, S.owner.token, {});
+  assert(d.status === 200, `deliver ${d.status} ${JSON.stringify(d.body)}`);
+  const after = await codRow(sale.id);
+  assert(after.status === 'delivered', `status ${after.status}`);
+  assert(after.cod_status !== 'pending' && Number(after.cod_amount) === 0, `cod ${JSON.stringify(after)}`);
+  assert(await dues(S.customer.id) === duesBefore, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+});
+
+check('open balance: turning it into a dues order moves the balance into dues once', async () => {
+  await setup();
+  const sale = await openOrder({ owner_advance: { amount: 300, method: 'upi' } });
+  const duesBefore = await dues(S.customer.id);
+  const r = await api('POST', `/sales/${sale.id}/resolve-balance`, S.owner.token, { action: 'credit' });
+  assert(r.status === 200, `credit ${r.status} ${JSON.stringify(r.body)}`);
+  assert(await dues(S.customer.id) === duesBefore + 700, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+  const row = await saleRow(sale.id);
+  assert(Number(row.balance_open) === 0 && Number(row.is_credit_sale) === 1, `flags ${row.balance_open}/${row.is_credit_sale}`);
+  const p = await api('POST', `/sales/${sale.id}/payments`, S.owner.token, { method: 'upi', amount: 200, reference_number: 'T4C' });
+  assert(p.status === 201, `payment ${p.status}`);
+  assert(await dues(S.customer.id) === duesBefore + 500, `dues after payment ${await dues(S.customer.id)}`);
+});
+
+check('open balance: delivery convert-payment to_credit moves the balance into dues once', async () => {
+  await setup();
+  const sale = await openOrder();
+  const duesBefore = await dues(S.customer.id);
+  const del = await codRow(sale.id);
+  const r = await api('POST', `/deliveries/${del.id}/convert-payment`, S.owner.token, { action: 'to_credit' });
+  assert(r.status === 200, `to_credit ${r.status} ${JSON.stringify(r.body)}`);
+  assert(await dues(S.customer.id) === duesBefore + 1000, `dues ${duesBefore} -> ${await dues(S.customer.id)}`);
+  const row = await saleRow(sale.id);
+  assert(Number(row.balance_open) === 0 && Number(row.is_credit_sale) === 1, `flags ${row.balance_open}/${row.is_credit_sale}`);
+});
+
 async function cleanup() {
   const db = await getDb();
   if (S.owner) { try { await ensureClosed(S.owner.token, TEST_LOCATION_ID); } catch (e) { console.error(`   (cleanup warning: register ${e.message})`); } }
   for (const id of S.saleIds) {
     try {
       await db.prepare('DELETE FROM production_tasks WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM delivery_load_checks WHERE delivery_id IN (SELECT id FROM deliveries WHERE sale_id = ?)').run(id);
+      await db.prepare('DELETE FROM delivery_collections WHERE delivery_id IN (SELECT id FROM deliveries WHERE sale_id = ?)').run(id);
+      await db.prepare('DELETE FROM delivery_proofs WHERE delivery_id IN (SELECT id FROM deliveries WHERE sale_id = ?)').run(id);
       await db.prepare('DELETE FROM deliveries WHERE sale_id = ?').run(id);
       await db.prepare('DELETE FROM payments WHERE sale_id = ?').run(id);
+      await db.prepare('DELETE FROM refunds WHERE sale_id = ?').run(id);
       await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(id);
       await db.prepare("DELETE FROM audit_logs WHERE entity_type = 'sale' AND entity_id = ?").run(id);
       await db.prepare('DELETE FROM sales WHERE id = ?').run(id);

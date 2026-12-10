@@ -1,3 +1,5 @@
+const { affectsDues } = require('./open-balance');
+
 /**
  * Reverses the side effects of a sale: customer totals, open production
  * tasks, stock returned per item. Extracted unchanged from PUT /:id/cancel
@@ -28,7 +30,9 @@ async function reverseSaleEffects(db, sale, { paymentTotal, userId }) {
     // resolve-balance); the dues write-off on the customer page does not.
     const writtenOff = Number((await db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE sale_id = ? AND method = 'write_off' AND (reference_number IS NULL OR reference_number NOT LIKE 'Credit-%')").get(sale.id)).total) || 0;
     const spentToRemove = Math.max(0, Math.round((Number(sale.grand_total) - refunded - writtenOff) * 100) / 100);
-    await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ?), credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(spentToRemove, unpaidRemaining, duesCustomerId);
+    // An open-balance order never put its unpaid part in dues (utils/open-balance.js)
+    const duesToRemove = affectsDues(sale) ? unpaidRemaining : 0;
+    await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ?), credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(spentToRemove, duesToRemove, duesCustomerId);
   }
 
   // Cancel any pending/in-progress production tasks

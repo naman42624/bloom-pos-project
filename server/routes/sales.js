@@ -1519,7 +1519,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       const oldPaid = lockedOldPayments.reduce((t, p) => t + (Number(p.amount) || 0), 0) + writtenOff;
       const newPaid = payments.reduce((t, p) => t + (Number(p.amount) || 0), 0) + writtenOff;
       if (!(items && Array.isArray(items))) {
-        const cur = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, is_credit_sale FROM sales WHERE id = ?').get(saleId);
+        const cur = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, is_credit_sale, balance_open FROM sales WHERE id = ?').get(saleId);
         const gt = Number(cur.grand_total) || 0;
         if (newPaid - gt > 0.009 && newPaid - oldPaid > 0.009) {
           const e = new Error(`The payment (₹${newPaid.toFixed(2)}) is more than the bill (₹${gt.toFixed(2)}). Enter only the bill amount and give change from the drawer.`);
@@ -1532,12 +1532,12 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
           const duesCustomerId = (cur.order_type === 'delivery' && cur.sender_customer_id) ? cur.sender_customer_id : cur.customer_id;
           const unpaidBefore = Math.max(0, gt - oldPaid);
           const unpaidAfter = Math.max(0, gt - newPaid);
-          if (duesCustomerId && Math.abs(unpaidBefore - unpaidAfter) > 0.009) {
+          if (duesCustomerId && affectsDues(cur) && Math.abs(unpaidBefore - unpaidAfter) > 0.009) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ? + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
               .run(unpaidBefore, unpaidAfter, duesCustomerId);
           }
           if (cur.order_type === 'delivery' || cur.order_type === 'pre_order') {
-            const cod = cur.is_credit_sale ? 0 : unpaidAfter;
+            const cod = allowsCod(cur) ? unpaidAfter : 0;
             await db.prepare("UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ? AND status NOT IN ('delivered', 'cancelled')")
               .run(cod, cod > 0.01 ? 'pending' : 'collected', saleId);
           }
@@ -1592,7 +1592,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
         // The old (pre-GST) maths keeps writing its own figures below
         legacyTotals = { newSubtotal, newTaxTotal, newDiscountAmount };
       }
-      const currentSale = await db.prepare('SELECT order_type, is_credit_sale FROM sales WHERE id = ?').get(saleId);
+      const currentSale = await db.prepare('SELECT order_type, is_credit_sale, balance_open FROM sales WHERE id = ?').get(saleId);
 
       // Recalculate payment status by comparing total paid against the new grand total
       const totalPaidRow = await db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE sale_id = ?').get(saleId);
@@ -1613,12 +1613,13 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
       }
       // Dues and total spent follow the new total (same rule as a new sale:
       // the unpaid part sits on the sender for a delivery, else the customer)
-      const before = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id FROM sales WHERE id = ?').get(saleId);
+      const before = await db.prepare('SELECT grand_total, order_type, sender_customer_id, customer_id, balance_open FROM sales WHERE id = ?').get(saleId);
       const duesCustomerId = (before.order_type === 'delivery' && before.sender_customer_id) ? before.sender_customer_id : before.customer_id;
       const oldTotal = Number(before.grand_total) || 0;
       if (duesCustomerId && Math.abs(oldTotal - newGrandTotal) > 0.009) {
-        const unpaidBefore = Math.max(0, oldTotal - totalPaid);
-        const unpaidAfter = Math.max(0, newGrandTotal - totalPaid);
+        // An open-balance order keeps its unpaid part out of dues (utils/open-balance.js)
+        const unpaidBefore = affectsDues(before) ? Math.max(0, oldTotal - totalPaid) : 0;
+        const unpaidAfter = affectsDues(before) ? Math.max(0, newGrandTotal - totalPaid) : 0;
         await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ? + ?), credit_balance = GREATEST(0, credit_balance - ? + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run(oldTotal, newGrandTotal, unpaidBefore, unpaidAfter, duesCustomerId);
       }
@@ -1633,7 +1634,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
 
       // Keep the delivery's COD amount in sync with the new outstanding balance
       if (currentSale.order_type === 'delivery' || currentSale.order_type === 'pre_order') {
-        const newCodAmount = currentSale.is_credit_sale ? 0 : Math.max(0, newGrandTotal - totalPaid);
+        const newCodAmount = allowsCod(currentSale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
         const codStatus = newCodAmount > 0.01 ? 'pending' : 'collected';
         await db.prepare('UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ?').run(newCodAmount, codStatus, saleId);
       }
@@ -3051,8 +3052,9 @@ router.post(
           // Dues sit on the sender for a delivery (same rule as sale creation)
           const writeOffCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
           if (writeOffCustomerId) {
+            // An open-balance order never put the amount in dues
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), total_spent = GREATEST(0, total_spent - ?) WHERE id = ?')
-              .run(write_off_amount, write_off_amount, writeOffCustomerId);
+              .run(affectsDues(sale) ? write_off_amount : 0, write_off_amount, writeOffCustomerId);
           }
         }
 
@@ -3071,12 +3073,12 @@ router.post(
 
         // Decrement customer credit balance for the payments made
         const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
-        if (duesCustomerId && totalAmountPaidNow > 0) {
+        if (duesCustomerId && totalAmountPaidNow > 0 && affectsDues(sale)) {
           await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?) WHERE id = ?').run(totalAmountPaidNow, duesCustomerId);
         }
 
         if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
-          const newCodAmount = sale.is_credit_sale ? 0 : Math.max(0, updatedSale.grand_total - totalPaid);
+          const newCodAmount = allowsCod(sale) ? Math.max(0, updatedSale.grand_total - totalPaid) : 0;
           const codStatus = newCodAmount > 0.01 ? 'pending' : 'collected';
           await db.prepare('UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ?').run(newCodAmount, codStatus, sale.id);
         }
@@ -3667,13 +3669,15 @@ router.put(
         const duesAfter = (new_order_type === 'delivery' && senderCustomerId) ? senderCustomerId : newCustomerId;
         const unpaidBefore = Math.max(0, Number(sale.grand_total) - paidSoFar);
         const unpaidAfter = Math.max(0, newGrandTotal - paidSoFar);
+        // An open-balance order keeps its unpaid part out of dues (utils/open-balance.js)
+        const duesOn = affectsDues(sale);
         if (duesBefore) {
           await db.prepare('UPDATE users SET total_spent = GREATEST(0, total_spent - ?), credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(Number(sale.grand_total) || 0, unpaidBefore, duesBefore);
+            .run(Number(sale.grand_total) || 0, duesOn ? unpaidBefore : 0, duesBefore);
         }
         if (duesAfter) {
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(newGrandTotal, unpaidAfter, duesAfter);
+            .run(newGrandTotal, duesOn ? unpaidAfter : 0, duesAfter);
         }
         await db.prepare(`
           UPDATE sales
@@ -3721,7 +3725,7 @@ router.put(
           const existingDelivery = await db.prepare('SELECT id FROM deliveries WHERE sale_id = ?').get(sale.id);
           if (!existingDelivery) {
             const totalPaid = (await db.prepare('SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE sale_id = ?').get(sale.id)).total;
-            const codAmount = Math.max(0, newGrandTotal - totalPaid);
+            const codAmount = allowsCod(sale) ? Math.max(0, newGrandTotal - totalPaid) : 0;
             await db.prepare(`
               INSERT INTO deliveries (sale_id, location_id, delivery_address, customer_name, customer_phone,
                 scheduled_date, scheduled_time, cod_amount, cod_status, created_at)
@@ -3735,7 +3739,7 @@ router.put(
             // Update existing delivery record, and its COD to the new balance
             await db.prepare('UPDATE deliveries SET delivery_address = ?, customer_name = ?, customer_phone = ?, updated_at = CURRENT_TIMESTAMP WHERE sale_id = ?')
               .run(addr, receiverNameFinal || senderNameFinal || sale.customer_name || null, receiverPhoneFinal || senderPhoneFinal || sale.customer_phone || null, sale.id);
-            const codNow = sale.is_credit_sale ? 0 : unpaidAfter;
+            const codNow = allowsCod(sale) ? unpaidAfter : 0;
             await db.prepare("UPDATE deliveries SET cod_amount = ?, cod_status = ? WHERE sale_id = ? AND status NOT IN ('delivered', 'cancelled')")
               .run(codNow, codNow > 0.01 ? 'pending' : 'collected', sale.id);
           }
@@ -4199,7 +4203,12 @@ router.post('/:id/resolve-balance', authenticate, authorize('owner', 'manager'),
         if (!sale.customer_id) {
           return { status: 400, body: { success: false, message: 'Cannot convert to credit sale: No customer attached to this order. Please edit the sale to add a customer first.' } };
         }
-        await db.prepare('UPDATE sales SET is_credit_sale = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(sale.id);
+        await db.prepare('UPDATE sales SET is_credit_sale = 1, balance_open = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(sale.id);
+        // An open-balance order never put its balance in dues: it goes in now
+        if (!affectsDues(sale)) {
+          const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
+          await db.prepare('UPDATE users SET credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(balanceDue, duesCustomerId);
+        }
         if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
           await db.prepare("UPDATE deliveries SET cod_amount = 0, cod_status = 'collected' WHERE sale_id = ?").run(sale.id);
         }
@@ -4212,8 +4221,9 @@ router.post('/:id/resolve-balance', authenticate, authorize('owner', 'manager'),
       // Dues sit on the sender for a delivery (same rule as sale creation)
       const duesCustomerId = (sale.order_type === 'delivery' && sale.sender_customer_id) ? sale.sender_customer_id : sale.customer_id;
       if (duesCustomerId) {
+        // An open-balance order never put the balance in dues
         await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), total_spent = GREATEST(0, total_spent - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(balanceDue, balanceDue, duesCustomerId);
+          .run(affectsDues(sale) ? balanceDue : 0, balanceDue, duesCustomerId);
       }
       if (sale.order_type === 'delivery' || sale.order_type === 'pre_order') {
         await db.prepare("UPDATE deliveries SET cod_amount = 0, cod_status = 'collected' WHERE sale_id = ?").run(sale.id);

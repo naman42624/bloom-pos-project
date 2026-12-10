@@ -18,6 +18,7 @@ const { buildTrackingUrl } = require('../utils/tracking-token');
 const { alertAssigned, alertFailed, settleAlerts } = require('../utils/alert-events');
 const { lateDeliveriesSql, shopNow } = require('../utils/late-deliveries');
 const { setCheck, loadSaleForChecks } = require('../utils/load-checks');
+const { affectsDues } = require('../utils/open-balance');
 
 // Use todayStr() from time.js for timezone-aware date strings
 
@@ -850,9 +851,9 @@ router.put(
           ).run(delivery.sale_id, cod_method || 'cash', cod_collected, cod_reference ? `COD-${cod_reference}` : 'COD', req.user.id, nowLocal());
 
           // Reduce customer credit balance
-          const saleData = await db.prepare('SELECT customer_id, sender_customer_id, order_type FROM sales WHERE id = ?').get(delivery.sale_id);
+          const saleData = await db.prepare('SELECT customer_id, sender_customer_id, order_type, balance_open FROM sales WHERE id = ?').get(delivery.sale_id);
           const duesCustomerId = (saleData.order_type === 'delivery' && saleData.sender_customer_id) ? saleData.sender_customer_id : saleData.customer_id;
-          if (duesCustomerId) {
+          if (duesCustomerId && affectsDues(saleData)) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?')
               .run(cod_collected, duesCustomerId);
           }
@@ -1091,10 +1092,14 @@ router.post('/:id(\\d+)/convert-payment', authenticate, authorize('owner', 'mana
           // Add to customer credit balance since it was never added during sale creation
           await db.prepare('UPDATE users SET total_spent = total_spent + ?, credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
             .run(sale.grand_total, unpaidAmount, customerId);
+        } else if (!affectsDues(sale)) {
+          // An open-balance order never put its balance in dues: it goes in now
+          await db.prepare('UPDATE users SET credit_balance = credit_balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .run(unpaidAmount, customerId);
         }
 
         // Update sale
-        await db.prepare('UPDATE sales SET is_credit_sale = 1, payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        await db.prepare('UPDATE sales SET is_credit_sale = 1, balance_open = 0, payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run('pending', sale.id); 
 
         // Update delivery COD
@@ -1727,7 +1732,7 @@ router.put(
 
           // Update customer credit if applicable (a pickup has no sender, so
           // the dues customer is the customer)
-          if (sale.customer_id && paidNow > 0) {
+          if (sale.customer_id && paidNow > 0 && affectsDues(sale)) {
             await db.prepare('UPDATE users SET credit_balance = GREATEST(0, credit_balance - ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(paidNow, sale.customer_id);
           }
         }
