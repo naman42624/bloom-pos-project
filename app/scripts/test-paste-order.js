@@ -72,7 +72,7 @@ const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, ve
 
 test('E1-E4: asap, labelled, unlabelled item, no date', () => {
   m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
-  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); eq(r('e2').address, ''); // "Address- address" and "Landmark- landmark" echo their headings: placeholders eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
   m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
   m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
 });
@@ -267,6 +267,17 @@ test('task 1: later-hour rule and unrelated lines stay as they were', () => {
   eq(P('before 9').time, '09:00'); eq(P('till 8 pm').time, '20:00'); eq(P('11 am to 1 pm').time, '13:00');
   eq(P('Ravi\nFlat 4-5 night market road\n9876543210\nBunch FOO').address, 'Flat 4-5 night market road');
   eq(P('Item bunch').datePassed, false); eq(P('Item bunch').midnight, false);
+});
+
+test('fix round 1: dates with dashes, placeholder echo, midnight on the day, raat 12:30', () => {
+  for (const t of ['10-12-2026', 'Date - 10-12-2026', 'Date - 10-12']) { const f = P(t); m(f, { date: '2026-12-10', timeGuessed: true, time: '17:00' }); }
+  eq(P('evening 6-7').time, '19:00'); eq(P('10-11 am').time, '11:00');
+  eq(P('Address - address').address, ''); eq(P('Receiver name - receiver name').receiverName, ''); eq(P('Address - 12 MG road').address, '12 MG road');
+  const on12 = { ...tz, now: new Date('2026-12-12T04:30:00Z') };
+  const r12 = p.parseOrderMessage('12th midnight', { ...on12, words: [], isOwner: true, vendors: [] });
+  m(r12.fields, { date: '2026-12-11', time: '23:59', midnight: true, datePassed: true }); ok(r12.warnings.includes('This date has already passed — check it'));
+  m(P('today midnight'), { date: '2026-12-09', midnight: true });
+  const h = P('raat 12:30'); m(h, { time: '00:30', midnight: false, date: '2026-12-09' }); eq(P('12:30 raat').time, '00:30');
 });
 
 let failed = 0;

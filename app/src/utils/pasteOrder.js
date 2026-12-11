@@ -113,8 +113,11 @@ const TIME_WORDS = [[/\b(?:morning|subah)\b/, '12:00'], [/\b(?:afternoon|dopahar
   [/\b(?:evening|shaam)\b/, '20:00'], [/\b(?:night|raat)\b/, '22:00']];
 
 // Reads a delivery date and/or time. The shop date comes from the given time zone, never the device.
-// Returns only the keys found (date, time, asap, badDate) or null. badDate is the text of a date that
-// does not exist (31/4, 31 feb); no date is set for it.
+// Returns only the keys found (date, time, asap, midnight, datePassed, badDate) or null. badDate is the text of a
+// date that does not exist (31/4, 31 feb); no date is set for it. datePassed marks a date up to 31 days ago
+// (kept in this year); older ones roll to next year. midnight means 23:59 on the night before the date
+// (tonight with no date); only an exact "12" counts ("raat 12:30" is 00:30). Time words (evening, before 5,
+// 6-7, N baje) need a line of only date/time words, or `lenient`. 10-12-2026 and, when lenient, 10-12 are dates.
 // A bare 10/12 counts only when the line is just the date (a time and words like "evening" may sit
 // beside it), or with `lenient` (the line follows a Date / When heading): "Flat 23/4" is an address.
 export function readWhen(text, { now, timeZone, lenient = false }) {
@@ -132,6 +135,11 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
   else if ((mm = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?\b/)) && Number(mm[2]) >= 1 && Number(mm[2]) <= 12
     && (lenient || onlyWhenWordsLeft(t.replace(mm[0], ' ')))) {
     day = Number(mm[1]); month = Number(mm[2]); found = mm[0]; // 10/12 = 10 December, next coming
+  } else if ((mm = t.match(/\b(\d{1,2})-(\d{1,2})-\d{2,4}\b/) || (lenient && t.match(/\b(\d{1,2})-(\d{1,2})\b(?!\s*(?:am|pm|:))/i)))
+    // a two-part 10-12 is a date only when nothing but a Date word sits beside it ("evening 6-7" is a time)
+    && (mm[0].split('-').length > 2 || /^(?:[^a-z0-9]|date|on|for)*$/i.test(t.replace(mm[0], ' ')))
+    && Number(mm[2]) >= 1 && Number(mm[2]) <= 12) {
+    day = Number(mm[1]); month = Number(mm[2]); found = mm[0]; // 10-12-2026 is a date, never a time range
   }
   if (found) t = t.replace(found, ' ');
 
@@ -155,7 +163,7 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
   const lowT = t.toLowerCase();
 
   // Midnight: 23:59 on the night before the date (tonight when there is no date).
-  if (wordy && /\bmidnight\b|\b12\s*baje\s*raat\b|\braat\s*12\b/.test(lowT)) {
+  if (wordy && /\bmidnight\b|\b12\s*baje\s*raat\b|\braat\s*12\b(?!\s*[:.]\s*\d)/.test(lowT)) {
     let d = res.date || null;
     const ord = !d && lowT.match(/\b(\d{1,2})(?:st|nd|rd|th)\b/);
     if (ord) { // "12th midnight": the next 12th, this month if it has not passed
@@ -163,7 +171,10 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
       if (iso(y, mo, Number(ord[1])) < todayIso) { mo += 1; if (mo > 12) { mo = 1; y += 1; } }
       if (realDay(y, mo, Number(ord[1]))) d = iso(y, mo, Number(ord[1]));
     }
-    res.date = d && d !== todayIso ? dayBefore(d) : todayIso;
+    // Only the word "today" (no date given) keeps tonight; a date of today means the night before it.
+    const viaWord = d && !found && !ord;
+    res.date = d && !(viaWord && d === todayIso) ? dayBefore(d) : todayIso;
+    if (res.date < todayIso) res.datePassed = true;
     res.time = '23:59'; res.midnight = true;
     return res;
   }
@@ -180,6 +191,7 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
     const tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
     if (tm) {
       let h = Number(tm[1]); const min = tm[2] ? Number(tm[2]) : 0; const ap = tm[3] && tm[3].toLowerCase();
+      if (!ap && h === 12 && wordy && /\b(?:raat|night)\b/.test(lowT)) h = 0; // "raat 12:30" is 00:30
       if (ap && h >= 1 && h <= 12) { if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; hm = `${pad(h)}:${pad(min)}`; }
       else if (!ap) hm = `${pad(h)}:${pad(min)}`;
     } else if (wordy) {
@@ -259,7 +271,7 @@ function matchHeading(text, heads) {
   const t = stripStars(text.trim());
   for (const h of heads) {
     const mm = t.match(h.re);
-    if (mm) return { label: h.label, source: h.source, rest: mm[2].trim(), sep: !!mm[1] };
+    if (mm) return { label: h.label, source: h.source, rest: mm[2].trim(), sep: !!mm[1], phrase: h.phrase };
   }
   return null;
 }
@@ -384,7 +396,8 @@ function lineValue(lines, i, heads) {
   let v = t;
   if (h && h.label === line.label) {
     v = h.rest;
-    // A bare heading ('Receiver name', 'Customer name') is a placeholder: it keeps its label and gives no value.
+    // A bare heading, or one repeated as its own value ("Address - address"), is a placeholder: it keeps its label and gives no value.
+    if (v.replace(/\s+/g, ' ').toLowerCase() === h.phrase.replace(/\s+/g, ' ')) v = '';
   } else if (h && h.label === 'total' && line.label === 'item') v = h.rest; // "Total 4 gajre ..." is an item
   if (['item', 'from', 'note'].includes(line.label)) v = v.replace(/^[-•]\s*/, '');
   return trimTail(stripStars(v));
