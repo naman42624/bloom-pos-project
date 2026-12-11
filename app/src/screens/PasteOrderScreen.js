@@ -10,9 +10,10 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { appAlert, showConfirm } from '../utils/alert';
 import { formatScheduledLabel, parseServerDate } from '../utils/datetime';
 import {
-  parseOrderMessage, fieldsFromLines, pasteToForm, headWord, labelChoices, LABEL_NAMES,
+  parseOrderMessage, fieldsFromLines, headWord, labelChoices, LABEL_NAMES,
   priceWorking, planSentence, warningText, recentDuplicate,
 } from '../utils/pasteOrder';
+import { occasionByKey } from '../utils/occasions';
 import LabelPickerSheet, { LabelChip } from '../components/paste/LabelPickerSheet';
 
 const WORD_ROLES = ['owner', 'manager'];
@@ -151,16 +152,16 @@ export default function PasteOrderScreen({ navigation }) {
     }
   };
 
-  const goToLogOrder = () => {
+  // Fill order opens Quick Checkout in Phone & online mode, filled from the message.
+  const goToCheckout = () => {
     const fields = parsed ? parsed.fields : parseOrderMessage('', { ...ctx, now: new Date() }).fields;
-    const prefillPaste = { ...pasteToForm(fields), photoUri: photoUri || null };
-    const params = { prefillPaste, prefillToken: Date.now() };
+    const prefillPaste = { fields, photoUri: photoUri || null };
     leavingRef.current = true;
-    const routes = navigation.getState()?.routes || [];
-    // Opened from Log Order: go back to it. Otherwise this screen is replaced, so Save on
-    // Log Order does not come back here with the same message still filled in.
-    if (routes.some((r) => r.name === 'LogOrder')) navigation.popTo('LogOrder', params);
-    else navigation.replace('LogOrder', params);
+    navigation.navigate('POS', {
+      screen: 'QuickCheckout',
+      params: { prefillPaste, prefillPasteToken: Date.now() },
+      pop: true,
+    });
   };
 
   const handleFill = async () => {
@@ -182,7 +183,7 @@ export default function PasteOrderScreen({ navigation }) {
         setFilling(false);
       }
     }
-    goToLogOrder();
+    goToCheckout();
   };
 
   const fields = parsed?.fields;
@@ -256,6 +257,15 @@ export default function PasteOrderScreen({ navigation }) {
               title="Receiver"
               value={[fields.receiverName, fields.receiverPhone].filter(Boolean).join(' · ') || 'Not found'}
             />
+            {fields.senderName || fields.senderPhone ? (
+              <SummaryRow
+                icon="people-outline"
+                title="From"
+                value={[fields.senderName, fields.senderPhone].filter(Boolean).join(' · ')}
+              />
+            ) : null}
+            {fields.cardMessage ? <SummaryRow icon="chatbubble-ellipses-outline" title="Card message" value={fields.cardMessage} /> : null}
+            {fields.occasion ? <SummaryRow icon="gift-outline" title="Occasion" value={(occasionByKey(fields.occasion) || {}).label || fields.occasion} /> : null}
             <SummaryRow
               icon="flower-outline"
               title="Item"
@@ -323,7 +333,7 @@ export default function PasteOrderScreen({ navigation }) {
               >
                 <Text style={styles.secondaryButtonText}>Open it</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.smallPrimary} onPress={goToLogOrder} accessibilityRole="button">
+              <TouchableOpacity style={styles.smallPrimary} onPress={goToCheckout} accessibilityRole="button">
                 <Text style={styles.smallPrimaryText}>Make another</Text>
               </TouchableOpacity>
             </View>

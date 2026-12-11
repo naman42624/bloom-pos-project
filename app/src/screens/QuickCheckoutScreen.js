@@ -28,6 +28,7 @@ import OccasionPicker from '../components/OccasionPicker';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { VendorFields, AdvanceFields } from '../components/paste/OwnerPasteFields';
 import { pasteSaleExtras, pasteValidation, parseAdvance } from '../utils/pasteCheckout';
+import { pasteToCheckout } from '../utils/pasteOrder';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import GalleryPickerSheet from '../components/GalleryPickerSheet';
@@ -49,7 +50,7 @@ import { requestToForm } from '../utils/orderRequestPrefill';
 // online (D44: this replaces the separate Log Order screen).
 const CHECKOUT_MODE_KEY = '@petal_checkout_mode';
 const FORCE_FULL_PARAMS = ['draftId', 'prefillCart', 'prefillToken', 'prefillCustomer'];
-const FORCE_ONLINE_PARAMS = ['prefillRequest', 'newOnlineOrder'];
+const FORCE_ONLINE_PARAMS = ['prefillRequest', 'newOnlineOrder', 'prefillPaste'];
 const opensOnlineOrder = (params) => !!params && FORCE_ONLINE_PARAMS.some((k) => params[k] != null);
 const opensSpecificOrder = (params) => !!params
   && (opensOnlineOrder(params) || FORCE_FULL_PARAMS.some((k) => params[k] != null));
@@ -179,7 +180,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       forcedFullRef.current = true;
       setCheckoutMode(forced);
     }
-  }, [route.params?.draftId, route.params?.prefillCart, route.params?.prefillToken, route.params?.prefillCustomer, route.params?.prefillRequest, route.params?.newOnlineOrder]);
+  }, [route.params?.draftId, route.params?.prefillCart, route.params?.prefillToken, route.params?.prefillCustomer, route.params?.prefillRequest, route.params?.newOnlineOrder, route.params?.prefillPaste]);
   // 'saving' | 'failed' | null, reported by the quick sale panel. Leaving Quick
   // sale is blocked until every line has saved, so nothing fails out of sight.
   const [quickBusy, setQuickBusy] = useState(null);
@@ -1019,6 +1020,10 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     channelDetail,
     sourceOrderRequestId,
     occasion,
+    // Only the pasted flag and rush ride in a draft. The owner advance, paid in full and vendor
+    // never do: a draft can be opened by other staff.
+    pasted,
+    rush,
   }), [
     routeId,
     uploadedVoiceNotes,
@@ -1058,6 +1063,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     channelDetail,
     sourceOrderRequestId,
     occasion,
+    pasted,
+    rush,
   ]);
 
   const applyDraftPayload = useCallback((payload, draftId = null) => {
@@ -1074,6 +1081,14 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setChannelDetail(p.channelDetail || '');
     setSourceOrderRequestId(p.sourceOrderRequestId || null);
     setOccasion(p.occasion && p.occasion.occasion ? { ...NO_OCCASION, ...p.occasion } : NO_OCCASION);
+    setPasted(!!p.pasted);
+    setRush(!!p.rush);
+    setOwnerAdvanceAmount('');
+    setOwnerAdvanceMethod('upi');
+    setPaidInFull(false);
+    setVendorId(null);
+    setVendorName('');
+    setVendorOrderRef('');
     // A phone / online order comes back in Phone & online
     if (draftChannel !== 'walk_in' || p.paymentMode === 'later' || p.paymentMode === 'open') setCheckoutMode('online');
     setPreOrderType(p.preOrderType || 'pickup');
@@ -1373,6 +1388,72 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       setItems(lines);
     })();
   }, [route.params?.newOnlineOrder, route.params?.prefillRequestToken]);
+
+  // Fill order on the paste screen (prefillPaste): a fresh Phone & online order, filled from
+  // the pasted WhatsApp message. An order already in progress is saved as a draft first.
+  const pasteAppliedRef = useRef(null);
+  useEffect(() => {
+    const token = route.params?.prefillPasteToken;
+    const paste = route.params?.prefillPaste || null;
+    if (!token || !paste || pasteAppliedRef.current === token) return;
+    pasteAppliedRef.current = token;
+    navigation.setParams({ prefillPaste: undefined, prefillPasteToken: undefined });
+    (async () => {
+      checkoutModeRef.current = 'online';
+      setCheckoutMode('online');
+      await prefsLoadedRef.current;
+      const hasAnyData = items.length > 0 || customerName.trim() || customerPhone.trim() || orderNotes.trim();
+      if (hasAnyData) {
+        const cleared = await handleNewSale();
+        if (!cleared) return;
+      } else {
+        resetForm();
+      }
+      const v = pasteToCheckout(paste.fields, { isOwner });
+      channelFromRequestRef.current = true;
+      setPasted(true);
+      setSourceOrderRequestId(null);
+      setChannel(v.channel);
+      setOrderType(v.orderType);
+      setPaymentMode(v.paymentMode);
+      setRush(v.rush);
+      setScheduledDate(v.scheduledDate || '');
+      setScheduledTime(v.scheduledTime || '');
+      // Sender goes in the Customer / Sender fields
+      setUseCustomerAsSender(true);
+      setCustomerName(v.senderName);
+      setCustomerPhone(v.senderPhone);
+      const notes = [v.notes];
+      if (v.orderType === 'delivery') {
+        setCustomerAddress(v.address);
+        setSenderSameAsReceiver(false);
+        setReceiverName(v.receiverName);
+        setReceiverPhone(v.receiverPhone);
+        setSenderMessage(v.cardMessage);
+      } else {
+        if (v.cardMessage) notes.unshift(`Card message: ${v.cardMessage}`);
+        if (v.receiverName || v.receiverPhone) notes.unshift(`Pickup by: ${[v.receiverName, v.receiverPhone].filter(Boolean).join(' · ')}`);
+      }
+      setOrderNotes(notes.filter(Boolean).join('\n'));
+      setOccasion(v.occasion ? { occasion: v.occasion, occasion_label: '', occasion_yearly: false } : NO_OCCASION);
+      const lines = v.items.map((it) => ({
+        ...blankLine(), name: it.name, quantity: String(it.quantity || 1), price: it.price == null ? '' : String(it.price),
+      }));
+      // The pasted photo rides on the first item and is uploaded when the order is placed.
+      if (paste.photoUri) {
+        if (lines.length) lines[0].image_url = paste.photoUri;
+        else lines.push({ ...blankLine(), image_url: paste.photoUri });
+      }
+      setItems(lines);
+      if (isOwner) {
+        setOwnerAdvanceAmount(v.advance ? String(v.advance.amount) : '');
+        setOwnerAdvanceMethod(v.advance ? v.advance.method : 'upi');
+        setPaidInFull(v.paidInFull);
+        setVendorId(v.vendorId);
+        setVendorOrderRef(v.vendorRef);
+      }
+    })();
+  }, [route.params?.prefillPasteToken]);
 
   const handleSaveDraft = useCallback(async () => {
     if (savingDraft || submitting) return;
@@ -1777,6 +1858,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         setDiscountOk(null);
         setSoldBy(null);
         setOccasion(NO_OCCASION);
+        setPasted(false);
         // Next phone or online order starts on the same channel (and app name)
         if (checkoutModeRef.current === 'online' && ONLINE_CHANNELS.some((c) => c.key === channel) && !channelFromRequestRef.current) {
           lastOnlineRef.current = { channel, app: channel === 'other_app' ? channelDetail.trim() : lastOnlineRef.current.app };

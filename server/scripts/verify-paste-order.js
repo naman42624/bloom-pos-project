@@ -97,6 +97,26 @@ check('owner open-balance delivery with a UPI owner advance: no COD, no dues, no
   }
 });
 
+check('Quick Checkout pasted body saves sender, card message, rush, open balance and owner advance', async () => {
+  await setup();
+  const before = await regRow();
+  const r = await createSale(S.owner.token, deliveryOrder({
+    sender_name: 'Paste Sender', sender_message: 'Happy birthday', priority: 'rush', balance_open: true,
+    owner_advance: { amount: 200, method: 'upi' }, payments: [],
+  }));
+  assert(r.status === 201, `status ${r.status} ${JSON.stringify(r.body)}`);
+  const id = r.body.data.id;
+  const db = await getDb();
+  const row = await db.prepare('SELECT sender_message, priority, balance_open FROM sales WHERE id = ?').get(id);
+  assert(row.sender_message === 'Happy birthday', `sender_message ${row.sender_message}`);
+  assert(row.priority === 'rush', `priority ${row.priority}`);
+  assert(Number(row.balance_open) === 1, `balance_open ${row.balance_open}`);
+  const pays = await db.prepare('SELECT outside_register, reference_number FROM payments WHERE sale_id = ?').all(id);
+  assert(pays.length === 1 && Number(pays[0].outside_register) === 1 && pays[0].reference_number === 'OWNER-ADVANCE', `payments ${JSON.stringify(pays)}`);
+  const after = await regRow();
+  assert(Number(after.expected_cash) === Number(before.expected_cash), `expected_cash ${before.expected_cash} -> ${after.expected_cash}`);
+});
+
 check('owner cash advance with the register shut is still saved (never needs the register)', async () => {
   await setup();
   await ensureClosed(S.owner.token, TEST_LOCATION_ID);

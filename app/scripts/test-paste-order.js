@@ -379,6 +379,29 @@ test('fix round 1: bare Note heading opens no block', () => {
   eq(ls[0].label, 'note'); eq(ls[1].label, 'item');
 });
 
+// ---- Task 4 (v2): paste fills Quick Checkout ----
+test('pasteToCheckout: E11 owner', () => {
+  const v = p.pasteToCheckout(P(fixtures[10]), { isOwner: true });
+  m(v, { channel: 'whatsapp', orderType: 'delivery', scheduledDate: '2026-12-10', scheduledTime: '09:00', senderName: 'Abcdddd',
+    receiverName: 'Mrs Sarika', cardMessage: 'Happy birthday', occasion: 'birthday', paymentMode: 'credit', rush: true });
+});
+test('pasteToCheckout: E9 pickup with advance, staff', () => {
+  const v = p.pasteToCheckout(P(fixtures[8]), { isOwner: false });
+  m(v, { orderType: 'pickup', paymentMode: 'open', advance: null, vendorId: null });
+  ok(v.notes.includes('Advance ₹100 — taken by owner?'));
+});
+test('pasteToCheckout: cod on pickup -> open; cod delivery -> later', () => {
+  eq(p.pasteToCheckout(P('Self pick\nItem bunch\nCOD 500'), { isOwner: true }).paymentMode, 'open');
+  eq(p.pasteToCheckout(P(fixtures[4]), { isOwner: true }).paymentMode, 'later');
+});
+test('pasteToCheckout: midnight note', () => {
+  ok(p.pasteToCheckout(P('12th midnight\nItem bunch'), { isOwner: true }).notes.includes('Midnight — night of 11 Dec'));
+});
+test('pasteToCheckout: staff paid-in-full note and no vendor', () => {
+  const v = p.pasteToCheckout(P('Total 900\npayment done 900'), { isOwner: false });
+  eq(v.paidInFull, false); ok(v.notes.includes('Paid in full — taken by owner?')); eq(v.vendorRef, '');
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }

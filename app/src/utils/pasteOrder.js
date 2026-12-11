@@ -642,6 +642,53 @@ export function pasteToForm(f) {
   };
 }
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dayMonth = (isoDate) => {
+  const [, mo, d] = String(isoDate || '').split('-').map(Number);
+  return mo && d ? `${d} ${SHORT_MONTHS[mo - 1]}` : '';
+};
+
+// Fields -> what Quick Checkout (Phone & online) is filled with. `isOwner` decides who may
+// see the owner advance and vendor: anyone else gets a note for the owner to check instead.
+export function pasteToCheckout(f, { isOwner } = {}) {
+  const orderType = f.fulfilment === 'pickup' ? 'pickup' : 'delivery';
+  let paymentMode = 'open';
+  if (f.plan === 'cod') paymentMode = orderType === 'delivery' ? 'later' : 'open';
+  else if (f.plan === 'dues') paymentMode = 'credit';
+  const notes = [...(f.notes || [])];
+  if (f.timeGuessed) notes.push('Any time before 5 PM');
+  if (f.midnight) notes.push(`Midnight — night of ${dayMonth(f.date)}`);
+  let advance = f.advance ? { amount: f.advance, method: 'upi' } : null;
+  let paidInFull = !!f.paidInFull;
+  if (!isOwner) {
+    if (advance) notes.push(`Advance ₹${advance.amount} — taken by owner?`);
+    if (paidInFull) notes.push('Paid in full — taken by owner?');
+    advance = null;
+    paidInFull = false;
+  }
+  return {
+    channel: 'whatsapp',
+    orderType,
+    scheduledDate: f.date,
+    scheduledTime: f.time || null,
+    rush: !!f.rush,
+    senderName: f.senderName || f.customerHint || '',
+    senderPhone: f.senderPhone || '',
+    receiverName: f.receiverName || '',
+    receiverPhone: f.receiverPhone || '',
+    address: f.address || '',
+    cardMessage: f.cardMessage || '',
+    occasion: f.occasion || null,
+    items: (f.items || []).map((it) => ({ name: it.name, quantity: it.quantity, price: it.price == null ? null : it.price })),
+    notes: notes.filter(Boolean).join('\n'),
+    paymentMode,
+    advance,
+    paidInFull,
+    vendorId: isOwner ? f.vendorId || null : null,
+    vendorRef: isOwner ? f.vendorRef || '' : '',
+  };
+}
+
 // Log Order's "Rest of the payment" starting choice. `pasted` is the pasted plan
 // ('open' | 'cod' | 'dues'), or null for an order typed by hand. A typed order gets
 // 'today' (no chip picked, nothing extra sent, exactly as before). The rider can only
