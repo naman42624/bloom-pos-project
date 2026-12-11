@@ -1072,7 +1072,9 @@ router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => 
     ).get();
     let rel = null;
     if (row && row.display_path && fs.existsSync(gm.absOf(row.display_path))) {
-      try { rel = await gm.makeWatermarked(row.display_path, s); } catch (_e) { rel = null; }
+      try { rel = await gm.makeWatermarked(row.display_path, s); } catch (_e) {
+        return fail(res, 500, "Couldn't make the preview. Try again, or upload the logo again.");
+      }
     }
     if (!rel) {
       sample = gm.newTarget('.jpg', 'wm');

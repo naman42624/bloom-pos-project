@@ -223,7 +223,7 @@ test('makeWatermarked keeps size and changes pixels', async () => {
 
 test('makeWatermarked with a logo changes pixels too', async () => {
   const src = await solidJpeg(640, 480);
-  const logo = gm.newTarget('.png', 'wm');
+  const logo = gm.newTarget('.png', 'logo');
   await sharp({ create: { width: 200, height: 100, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 1 } } }).png().toFile(logo.abs);
   created.push(logo.rel);
   const rel = await gm.makeWatermarked(src, { on: true, logoRel: logo.rel, shopName: '' });

@@ -1529,8 +1529,13 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   const up = await postLogo(owner, png, 'logo.png', 'image/png');
   assert(up.status === 200, `upload ${up.status} ${JSON.stringify(up.body)}`);
   const rel = (await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get()).value;
-  assert(/^gallery\/wm\/[0-9a-f]+\.png$/.test(rel), `setting ${rel}`);
+  assert(/^gallery\/logo\/[0-9a-f]+\.png$/.test(rel), `setting ${rel}`);
   assert(fs.existsSync(path.join(UPLOADS, rel)), 'logo file missing');
+  // the newest photo on the bench may be a broken fixture, so add a good one
+  U.staff = U.staff || await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
+  const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
+  const good = track(await upload(U.staff, await jpeg(800, 600, runTag + 555, 'asc'), 'pv.jpg', 'image/jpeg', { type_id: String(tr.id) }));
+  assert(good.status === 201, `preview photo ${good.status}`);
   const pv = await send(owner, 'GET', '/watermark-preview');
   assert(pv.status === 200 && pv.body.success === true && /^\/uploads\/gallery\/wm\/[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
   assert(fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'preview file missing');
@@ -1546,11 +1551,15 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   // the preview works with no logo too (shop name text)
   const pv2 = await send(owner, 'GET', '/watermark-preview');
   assert(pv2.status === 200 && pv2.body.url, `preview 2 ${pv2.status}`);
+  // a newest photo that cannot be read gives a plain error, not a grey sample
+  const dm = (await mediaOf(good.data.design.id))[0];
+  fs.writeFileSync(path.join(UPLOADS, dm.display_path), 'not an image');
+  const pv3 = await send(owner, 'GET', '/watermark-preview');
+  assert(pv3.status === 500 && pv3.body.message === "Couldn't make the preview. Try again, or upload the logo again.", `preview 3 ${pv3.status} ${JSON.stringify(pv3.body)}`);
 });
 
 check('watermark: ensureMediaWatermarks builds copies, reuses them, rebuilds on a settings change', async () => {
   await wmBackup();
-  const owner = await ownerToken();
   const db = await getDb();
   U.staff = U.staff || await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
   const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
@@ -1572,9 +1581,22 @@ check('watermark: ensureMediaWatermarks builds copies, reuses them, rebuilds on 
   assert(!fs.existsSync(path.join(UPLOADS, a.wm_display_path)) && !fs.existsSync(path.join(UPLOADS, a.wm_thumb_path)), 'old copies should be deleted');
   const gone = await gm.ensureMediaWatermarks(db, { ...(await get()), wm_version: null, display_path: 'gallery/nope.jpg', thumb_path: 'gallery/nope2.jpg' }, s);
   assert(gone === null, 'missing source should give null');
-  const fin = await get();
-  WM.files.push(fin.wm_thumb_path, fin.wm_display_path);
-  void owner;
+  // heal: a copy deleted from disk is rebuilt, stored and returned
+  const cur = await get();
+  const okRes = await gm.ensureMediaWatermarks(db, cur, s);
+  fs.rmSync(path.join(UPLOADS, okRes.wm_display_path));
+  const healed = await gm.ensureMediaWatermarks(db, await get(), s);
+  assert(healed && healed.wm_display_path !== okRes.wm_display_path && fs.existsSync(path.join(UPLOADS, healed.wm_display_path)), 'missing copy not rebuilt');
+  assert((await get()).wm_display_path === healed.wm_display_path, 'healed path not stored');
+  // a stale racer loses, leaves no files behind and the stored copies stay
+  const stale = { ...cur, wm_version: null, wm_thumb_path: null, wm_display_path: null };
+  const before = fs.readdirSync(path.join(UPLOADS, 'gallery', 'wm')).length;
+  const lost = await gm.ensureMediaWatermarks(db, stale, s);
+  assert(lost && lost.wm_display_path === healed.wm_display_path, 'loser should get the winner copy');
+  assert(fs.readdirSync(path.join(UPLOADS, 'gallery', 'wm')).length === before, 'loser left files behind');
+  assert(fs.existsSync(path.join(UPLOADS, healed.wm_thumb_path)), 'winner copy deleted');
+  const fin2 = await get();
+  WM.files.push(fin2.wm_thumb_path, fin2.wm_display_path);
 });
 
 check('watermark: manager and counter staff cannot change it', async () => {
@@ -1617,8 +1639,6 @@ check('watermark: a PDF or a 6 MB file is refused with plain copy', async () => 
   const pad = Buffer.concat([big, Buffer.alloc(6 * 1024 * 1024)]);
   const r = await postLogo(owner, pad, 'big.png', 'image/png');
   assert(r.status === 400 && r.body.message === WM_MSG, `big ${r.status} ${JSON.stringify(r.body)}`);
-  const left = fs.existsSync(path.join(UPLOADS, 'gallery', 'tmp')) ? fs.readdirSync(path.join(UPLOADS, 'gallery', 'tmp')).length : 0;
-  void left;
 });
 
 h.run({

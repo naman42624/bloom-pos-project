@@ -376,7 +376,7 @@ function watermarkVersion(s) {
 // Stores an uploaded logo: at most 600 px on the long edge, PNG with alpha.
 // Returns its relative path. Throws GalleryMediaError BAD_IMAGE when unreadable.
 async function saveWatermarkLogo(inputPath) {
-  const out = newTarget('.png', 'wm');
+  const out = newTarget('.png', 'logo');
   try {
     await sharp(inputPath).rotate().resize(LOGO_MAX_EDGE, LOGO_MAX_EDGE, { fit: 'inside', withoutEnlargement: true }).ensureAlpha().png().toFile(out.abs);
   } catch (_e) {
@@ -453,15 +453,23 @@ async function ensureMediaWatermarks(db, media, s) {
     made.push(thumb);
     const display = await makeWatermarked(displaySrc, s);
     made.push(display);
-    const res = await db.prepare('UPDATE gallery_media SET wm_thumb_path = ?, wm_display_path = ?, wm_version = ? WHERE id = ? AND wm_version IS DISTINCT FROM ?')
-      .run(thumb, display, version, media.id, version);
+    // Guard on every old value, so exactly one racer replaces exactly the
+    // copies it read (this also heals a row whose files are gone from disk).
+    const res = await db.prepare(
+      `UPDATE gallery_media SET wm_thumb_path = ?, wm_display_path = ?, wm_version = ?
+        WHERE id = ? AND wm_version IS NOT DISTINCT FROM ? AND wm_thumb_path IS NOT DISTINCT FROM ? AND wm_display_path IS NOT DISTINCT FROM ?`
+    ).run(thumb, display, version, media.id, media.wm_version || null, media.wm_thumb_path || null, media.wm_display_path || null);
     if (!res || !res.changes) {
-      // Another request got there first: drop ours and use theirs.
+      // Another request got there first: drop ours and use theirs if it fits.
       removeFiles(made);
-      const row = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE id = ?').get(media.id);
-      return row && row.wm_thumb_path && row.wm_display_path ? { wm_thumb_path: row.wm_thumb_path, wm_display_path: row.wm_display_path } : null;
+      const row = await db.prepare('SELECT wm_thumb_path, wm_display_path, wm_version FROM gallery_media WHERE id = ?').get(media.id);
+      if (row && row.wm_version === version && row.wm_thumb_path && row.wm_display_path
+        && fs.existsSync(absOf(row.wm_thumb_path)) && fs.existsSync(absOf(row.wm_display_path))) {
+        return { wm_thumb_path: row.wm_thumb_path, wm_display_path: row.wm_display_path };
+      }
+      return null;
     }
-    removeFiles([media.wm_thumb_path, media.wm_display_path].filter((p) => p && p !== thumb && p !== display));
+    removeFiles([media.wm_thumb_path, media.wm_display_path]);
     return { wm_thumb_path: thumb, wm_display_path: display };
   } catch (_e) {
     removeFiles(made);
