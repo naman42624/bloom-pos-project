@@ -26,6 +26,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import SoldByPicker from '../components/SoldByPicker';
 import OccasionPicker from '../components/OccasionPicker';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
+import { VendorFields, AdvanceFields } from '../components/paste/OwnerPasteFields';
+import { pasteSaleExtras, pasteValidation } from '../utils/pasteCheckout';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import GalleryPickerSheet from '../components/GalleryPickerSheet';
@@ -286,7 +288,37 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   const [paymentReference, setPaymentReference] = useState(''); // Legacy single reference
   const [payments, setPayments] = useState([{ method: 'cash', amount: '', reference: '' }]);
   const [enableSplitPayment, setEnableSplitPayment] = useState(false);
-  const [paymentMode, setPaymentMode] = useState('pay_now'); // 'pay_now', 'cod', 'credit', 'partial', 'later' (Phone & online: not paid yet)
+  const [paymentMode, setPaymentMode] = useState('pay_now'); // 'pay_now', 'cod', 'credit', 'partial', 'later' (Phone & online: not paid yet), 'open' (Phone & online: the counter or the owner takes it)
+
+  // Pasted WhatsApp order (set by the paste prefill) and the extras that go
+  // with it. Owner advance, vendor and "Their order no." are only for a pasted
+  // order placed by the owner. Rush is open to any phone or online order.
+  const isOwner = user?.role === 'owner';
+  const [pasted, setPasted] = useState(false);
+  const [rush, setRush] = useState(false);
+  const [ownerAdvanceAmount, setOwnerAdvanceAmount] = useState('');
+  const [ownerAdvanceMethod, setOwnerAdvanceMethod] = useState('upi');
+  const [paidInFull, setPaidInFull] = useState(false);
+  const [vendors, setVendors] = useState([]);
+  const [vendorId, setVendorId] = useState(null);
+  const [vendorName, setVendorName] = useState('');
+  const [vendorOrderRef, setVendorOrderRef] = useState('');
+  // The owner fields are on screen only for a pasted order in these modes, and only then are they sent.
+  const showOwnerPasteFields = isOwner && pasted && checkoutMode === 'online' && ['open', 'later', 'credit'].includes(paymentMode);
+  useEffect(() => {
+    if (!isOwner || !pasted) return undefined;
+    let cancelled = false;
+    api.getVendors().then((res) => {
+      if (!cancelled) setVendors((res.data || []).filter((v) => v.is_active !== false && v.is_active !== 0));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOwner, pasted]);
+  // A vendor picked by id (from a paste) gets its name once the list is in.
+  useEffect(() => {
+    if (!vendorId || vendorName) return;
+    const v = vendors.find((x) => Number(x.id) === Number(vendorId));
+    if (v) setVendorName(v.name);
+  }, [vendorId, vendors]);
 
   // What each mode starts with. Only the starting values move; anything staff
   // already picked for this order (a pickup, a WhatsApp tag, Credit) stays.
@@ -300,7 +332,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       setPaymentMode((pm) => (pm === 'pay_now' || pm === 'cod' ? 'later' : pm));
     } else if (m === 'full') {
       setChannel('walk_in');
-      setPaymentMode((pm) => (pm === 'later' ? 'pay_now' : pm));
+      setPaymentMode((pm) => (pm === 'later' || pm === 'open' ? 'pay_now' : pm));
     }
   }, []);
   const [advanceAmount, setAdvanceAmount] = useState('');
@@ -1042,7 +1074,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setSourceOrderRequestId(p.sourceOrderRequestId || null);
     setOccasion(p.occasion && p.occasion.occasion ? { ...NO_OCCASION, ...p.occasion } : NO_OCCASION);
     // A phone / online order comes back in Phone & online
-    if (draftChannel !== 'walk_in' || p.paymentMode === 'later') setCheckoutMode('online');
+    if (draftChannel !== 'walk_in' || p.paymentMode === 'later' || p.paymentMode === 'open') setCheckoutMode('online');
     setPreOrderType(p.preOrderType || 'pickup');
     setSelectedLocation(p.selectedLocation || null);
     setUseCustomerAsSender(p.useCustomerAsSender !== false);
@@ -1200,6 +1232,14 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setChannelDetail('');
     setSourceOrderRequestId(null);
     setOccasion(NO_OCCASION);
+    setPasted(false);
+    setRush(false);
+    setOwnerAdvanceAmount('');
+    setOwnerAdvanceMethod('upi');
+    setPaidInFull(false);
+    setVendorId(null);
+    setVendorName('');
+    setVendorOrderRef('');
     channelFromRequestRef.current = false;
     // A new order in Phone & online starts on that mode's defaults again
     applyModeDefaults(checkoutModeRef.current);
@@ -1451,7 +1491,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setSubmitErrors([]);
 
     if (!selectedLocation) validationErrors.push('Please select a location.');
-    if (items.length === 0) validationErrors.push('Please add at least one item.');
+    if (items.length === 0 && !pasted) validationErrors.push('Please add at least one item.');
 
     for (const item of items) {
       if (!item.name.trim()) {
@@ -1468,7 +1508,12 @@ export default function QuickCheckoutScreen({ navigation, route }) {
       validationErrors.push('Please enter a scheduled date for pre-order.');
     }
 
-    if (needsDelivery && !customerAddress.trim()) {
+    if (pasted) {
+      // A pasted order only needs an address and an item. Sender and receiver
+      // names and phones are filled in when they are in the message.
+      const pasteErrors = pasteValidation({ pasted, needsDelivery, address: customerAddress, itemCount: items.length });
+      for (const e of pasteErrors) if (!validationErrors.includes(e)) validationErrors.push(e);
+    } else if (needsDelivery && !customerAddress.trim()) {
       validationErrors.push('Delivery address is required.');
     }
 
@@ -1481,16 +1526,16 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     const effectiveReceiverPhone = (senderSameAsReceiver ? effectiveSenderPhone : receiverPhone).trim();
     const effectiveReceiverId = senderSameAsReceiver ? effectiveSenderId : (receiverId || null);
 
-    if (needsDelivery && !effectiveSenderName) {
+    if (needsDelivery && !pasted && !effectiveSenderName) {
       validationErrors.push('Please enter sender/customer name.');
     }
-    if (needsDelivery && !effectiveSenderPhone) {
+    if (needsDelivery && !pasted && !effectiveSenderPhone) {
       validationErrors.push('Please enter sender/customer phone.');
     }
-    if (needsDelivery && !effectiveReceiverName) {
+    if (needsDelivery && !pasted && !effectiveReceiverName) {
       validationErrors.push('Please enter receiver name.');
     }
-    if (needsDelivery && !effectiveReceiverPhone) {
+    if (needsDelivery && !pasted && !effectiveReceiverPhone) {
       validationErrors.push('Please enter receiver phone.');
     }
     if (paymentMode === 'credit' && !effectiveSenderPhone) {
@@ -1689,6 +1734,17 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         route_id: needsDelivery ? (routeId || null) : null,
         ...(soldBy != null ? { sold_by: soldBy } : {}),
         ...occasionPayload(occasion),
+        ...pasteSaleExtras({
+          pasted: showOwnerPasteFields,
+          paymentMode,
+          isOwner,
+          advance: { amount: parseFloat(ownerAdvanceAmount) || 0, method: ownerAdvanceMethod },
+          paidInFull,
+          grandTotal: roundedGrandTotal,
+          vendorId,
+          vendorRef: vendorOrderRef,
+          rush,
+        }),
       };
 
       if (orderType === 'pre_order') {
@@ -2824,12 +2880,29 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
           <View style={styles.divider} />
 
+          {checkoutMode === 'online' && (
+            <View style={{ marginBottom: Spacing.sm }}>
+              <Text style={styles.label}>Priority</Text>
+              <TouchableOpacity
+                style={[styles.orderTypeBtn, { paddingVertical: 8, minWidth: 80, minHeight: 44, flex: 0, alignSelf: 'flex-start' }, rush && { backgroundColor: Colors.primary, borderColor: Colors.primary }]}
+                onPress={() => setRush((r) => !r)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: rush }}
+              >
+                <Ionicons name="flash-outline" size={20} color={rush ? '#fff' : Colors.primary} />
+                <Text style={{ fontSize: 13, fontWeight: '600', color: rush ? '#fff' : Colors.textSecondary }}>Rush</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
           <Text style={styles.label}>Payment Mode</Text>
           <View style={[styles.orderTypeRow, { flexWrap: 'wrap', gap: 8 }]}>
             {[
               // Phone & online: nothing taken now. On a delivery the rider
               // collects it (the same as COD); on a pickup, at the counter.
               { key: 'later', label: 'Not paid yet', icon: 'hourglass-outline', hidden: checkoutMode !== 'online' || orderType === 'walk_in' },
+              // Nothing is paid and nobody collects: the counter or the owner takes it.
+              { key: 'open', label: 'Counter or owner', icon: 'storefront-outline', hidden: checkoutMode !== 'online' || orderType === 'walk_in' },
               { key: 'pay_now', label: 'Pay Now', icon: 'cash-outline' },
               { key: 'cod', label: 'COD', icon: 'bicycle-outline', hidden: !needsDelivery || checkoutMode === 'online' },
               { key: 'credit', label: 'Credit', icon: 'time-outline' },
@@ -2961,6 +3034,40 @@ export default function QuickCheckoutScreen({ navigation, route }) {
                   ? `Not paid yet. The rider collects ₹${Number(totals.finalTotal).toFixed(0)} on delivery unless it is paid before.`
                   : `Not paid yet. Collect ₹${Number(totals.finalTotal).toFixed(0)} when the order is picked up.`}
               </Text>
+            </View>
+          )}
+
+          {paymentMode === 'open' && (
+            <View style={[styles.customerHint, { backgroundColor: Colors.warning + '15' }]}>
+              <Ionicons name="information-circle" size={16} color={Colors.warning} />
+              <Text style={styles.customerHintText}>
+                {`Not paid yet. The counter or the owner takes ₹${Number(totals.finalTotal).toFixed(0)} — no rider collection and no dues.`}
+              </Text>
+            </View>
+          )}
+
+          {showOwnerPasteFields && (
+            <View style={{ marginTop: Spacing.sm }}>
+              <VendorFields
+                vendors={vendors}
+                setVendors={setVendors}
+                vendorId={vendorId}
+                setVendorId={setVendorId}
+                vendorName={vendorName}
+                setVendorName={setVendorName}
+                vendorOrderRef={vendorOrderRef}
+                setVendorOrderRef={setVendorOrderRef}
+              />
+              <AdvanceFields
+                expanded
+                amount={ownerAdvanceAmount}
+                setAmount={setOwnerAdvanceAmount}
+                method={ownerAdvanceMethod}
+                setMethod={setOwnerAdvanceMethod}
+                paidInFull={paidInFull}
+                onPaidInFullChange={setPaidInFull}
+                total={totals.finalTotal}
+              />
             </View>
           )}
 

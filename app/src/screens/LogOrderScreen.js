@@ -23,6 +23,7 @@ import OpenRegisterSheet from '../components/OpenRegisterSheet';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { appAlert } from '../utils/alert';
 import { balanceChoiceDefault } from '../utils/pasteOrder';
+import { VendorFields, AdvanceFields } from '../components/paste/OwnerPasteFields';
 
 const CHANNELS = [
   { key: 'whatsapp', label: 'WhatsApp', icon: 'logo-whatsapp' },
@@ -120,11 +121,7 @@ export default function LogOrderScreen({ navigation, route }) {
   // Vendor picker (owner only): the vendors list, the picked one and their order no.
   const [vendors, setVendors] = useState([]);
   const [vendorId, setVendorId] = useState(null);
-  const [vendorSearch, setVendorSearch] = useState('');
   const [vendorOrderRef, setVendorOrderRef] = useState('');
-  const [newVendorOpen, setNewVendorOpen] = useState(false);
-  const [newVendorName, setNewVendorName] = useState('');
-  const [addingVendor, setAddingVendor] = useState(false);
 
   // "Rest of the payment": 'today' (typed orders: no chip picked, nothing extra
   // sent) | 'open' (Counter or owner) | 'cod' (Rider collects) | 'dues'.
@@ -530,40 +527,6 @@ export default function LogOrderScreen({ navigation, route }) {
   // Tapping the picked chip again un-picks it (back to the usual behaviour).
   const chooseBalance = (key) => setBalanceChoice((prev) => (prev === key ? 'today' : key));
 
-  const pickVendor = (v) => {
-    setVendorId(v.id);
-    setVendorName(v.name || '');
-    setVendorSearch('');
-    setNewVendorOpen(false);
-  };
-
-  const clearVendor = () => {
-    setVendorId(null);
-    setVendorName('');
-  };
-
-  const addNewVendor = async () => {
-    const name = newVendorName.trim();
-    if (!name || addingVendor) return;
-    setAddingVendor(true);
-    try {
-      const res = await api.createVendor({ name });
-      const v = res.data;
-      if (v && v.id) {
-        setVendors((prev) => [...prev, v].sort((a, b) => String(a.name).localeCompare(String(b.name))));
-        pickVendor(v);
-        setNewVendorName('');
-      }
-    } catch (err) {
-      const msg = /already exists/i.test(err.message || '')
-        ? 'A vendor with that name is already saved. Type the name in the vendor search and pick it.'
-        : 'Could not add the vendor. Check the name and try again.';
-      showAlert('Vendor not added', msg);
-    } finally {
-      setAddingVendor(false);
-    }
-  };
-
   // Customer's phone as 10 digits (a leading 91 dropped), for "Add new customer".
   const typedPhone10 = (() => {
     const d = customerPhone.replace(/\D/g, '');
@@ -930,85 +893,16 @@ export default function LogOrderScreen({ navigation, route }) {
         />
 
         {isOwner && (
-          <View style={styles.field}>
-            <Text style={styles.label}>Vendor (optional)</Text>
-            {vendorId ? (
-              <View style={styles.chipRow}>
-                <TouchableOpacity
-                  style={[styles.chip, styles.chipSelected]}
-                  onPress={clearVendor}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Vendor ${vendorName || ''}. Tap to remove`}
-                >
-                  <Ionicons name="storefront-outline" size={18} color={Colors.white} />
-                  <Text style={[styles.chipText, styles.chipTextSelected]}>{vendorName || 'Vendor'}</Text>
-                  <Ionicons name="close" size={18} color={Colors.white} />
-                </TouchableOpacity>
-              </View>
-            ) : (
-              <View>
-                {vendors.length > 0 && (
-                  <TextInput
-                    style={styles.input}
-                    value={vendorSearch}
-                    onChangeText={setVendorSearch}
-                    placeholder="Find a vendor"
-                    placeholderTextColor={Colors.textLight}
-                  />
-                )}
-                <View style={styles.chipRow}>
-                  {vendors
-                    .filter((v) => !vendorSearch.trim() || String(v.name).toLowerCase().includes(vendorSearch.trim().toLowerCase()))
-                    .slice(0, 8)
-                    .map((v) => (
-                      <TouchableOpacity key={v.id} style={styles.chip} onPress={() => pickVendor(v)} accessibilityRole="button">
-                        <Text style={styles.chipText}>{v.name}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  <TouchableOpacity
-                    style={styles.chip}
-                    onPress={() => { setNewVendorOpen(true); setNewVendorName(vendorSearch.trim()); }}
-                    accessibilityRole="button"
-                  >
-                    <Ionicons name="add" size={18} color={Colors.text} />
-                    <Text style={styles.chipText}>New vendor</Text>
-                  </TouchableOpacity>
-                </View>
-                {newVendorOpen && (
-                  <View style={[styles.customItemRow, { marginTop: Spacing.sm }]}>
-                    <TextInput
-                      style={[styles.input, styles.customItemInput]}
-                      value={newVendorName}
-                      onChangeText={setNewVendorName}
-                      placeholder="New vendor's name"
-                      placeholderTextColor={Colors.textLight}
-                      autoFocus
-                    />
-                    <TouchableOpacity
-                      style={[styles.smallActionButton, (!newVendorName.trim() || addingVendor) && styles.saveButtonDisabled]}
-                      onPress={addNewVendor}
-                      disabled={!newVendorName.trim() || addingVendor}
-                      accessibilityRole="button"
-                    >
-                      {addingVendor ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.smallActionButtonText}>Add</Text>}
-                    </TouchableOpacity>
-                  </View>
-                )}
-              </View>
-            )}
-            {(vendorId || vendorOrderRef) ? (
-              <View style={{ marginTop: Spacing.sm }}>
-                <Text style={styles.label}>Their order no. (optional)</Text>
-                <TextInput
-                  style={styles.input}
-                  value={vendorOrderRef}
-                  onChangeText={setVendorOrderRef}
-                  placeholder="e.g. 1234"
-                  placeholderTextColor={Colors.textLight}
-                />
-              </View>
-            ) : null}
-          </View>
+          <VendorFields
+            vendors={vendors}
+            setVendors={setVendors}
+            vendorId={vendorId}
+            setVendorId={setVendorId}
+            vendorName={vendorName}
+            setVendorName={setVendorName}
+            vendorOrderRef={vendorOrderRef}
+            setVendorOrderRef={setVendorOrderRef}
+          />
         )}
 
         <Text style={styles.sectionLabel}>Payment</Text>
@@ -1050,37 +944,15 @@ export default function LogOrderScreen({ navigation, route }) {
           </View>
         )}
 
-        {isOwner && (fromPaste || advanceOpen || advanceAmount !== '') && (
-          <View style={{ marginTop: Spacing.sm }}>
-            <Text style={styles.label}>Advance you received (optional)</Text>
-            <View style={styles.customItemRow}>
-              <TextInput
-                style={[styles.input, styles.priceInput]}
-                placeholder="₹ amount"
-                placeholderTextColor={Colors.textLight}
-                keyboardType="numeric"
-                value={advanceAmount}
-                onChangeText={setAdvanceAmount}
-              />
-              {[{ key: 'cash', label: 'Cash' }, { key: 'upi', label: 'UPI' }].map((m) => (
-                <TouchableOpacity
-                  key={m.key}
-                  style={[styles.chip, styles.advanceChip, advanceMethod === m.key && styles.chipSelected]}
-                  onPress={() => setAdvanceMethod(m.key)}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: advanceMethod === m.key }}
-                >
-                  <Text style={[styles.chipText, advanceMethod === m.key && styles.chipTextSelected]}>{m.label}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-            <Text style={styles.paymentNote}>Money you took yourself. It does not go in the cash register.</Text>
-          </View>
-        )}
-        {isOwner && !(fromPaste || advanceOpen || advanceAmount !== '') && (
-          <TouchableOpacity onPress={() => setAdvanceOpen(true)} style={styles.linkButton} accessibilityRole="button">
-            <Text style={styles.linkButtonText}>+ Advance you received</Text>
-          </TouchableOpacity>
+        {isOwner && (
+          <AdvanceFields
+            expanded={fromPaste || advanceOpen || advanceAmount !== ''}
+            onExpand={() => setAdvanceOpen(true)}
+            amount={advanceAmount}
+            setAmount={setAdvanceAmount}
+            method={advanceMethod}
+            setMethod={setAdvanceMethod}
+          />
         )}
 
         {paymentMode !== 'paid_full' && (
