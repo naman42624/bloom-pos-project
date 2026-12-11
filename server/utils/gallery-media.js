@@ -501,6 +501,8 @@ async function backfillWatermarks(db) {
         if (mine !== backfillRun) return done;
         lastId = m.id;
         if (await ensureMediaWatermarks(db, m, s)) done += 1;
+        // a short rest so the image workers stay free for live requests
+        await new Promise((r) => setTimeout(r, 200));
       }
     }
   } catch (_e) { /* a later run or the next view will retry */ }

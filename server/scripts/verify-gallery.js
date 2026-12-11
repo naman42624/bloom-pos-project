@@ -1612,20 +1612,28 @@ check('watermark: backfillWatermarks leaves every live photo on the current vers
   assert(off.status === 200, `switch ${off.status}`);
   const s = await gm.watermarkSettings(db);
   const version = gm.watermarkVersion(s);
-  const done = await gm.backfillWatermarks(db);
-  // a row whose source is missing or not a real picture cannot be built, so it is left out
-  const left = await db.prepare(
-    `SELECT m.kind, m.display_path, m.thumb_path, m.poster_path FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
-      WHERE d.deleted_at IS NULL AND m.wm_version IS DISTINCT FROM ?`
-  ).all(version);
-  const buildable = [];
-  for (const m of left) {
-    const src = m.kind === 'video' ? m.poster_path : m.display_path;
-    try {
-      await sharp(path.join(UPLOADS, src)).metadata();
-      await sharp(path.join(UPLOADS, m.thumb_path || src)).metadata();
-      buildable.push(m);
-    } catch (_e) { /* a file that is not a real picture cannot be built */ }
+  let done = await gm.backfillWatermarks(db);
+  // the server runs its own backfill after the switch change; both may touch one row at once,
+  // so a row can be left for the other run to finish. Look again a few times.
+  let buildable = [];
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    // a row whose source is missing or not a real picture cannot be built, so it is left out
+    const left = await db.prepare(
+      `SELECT m.kind, m.display_path, m.thumb_path, m.poster_path FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+        WHERE d.deleted_at IS NULL AND m.wm_version IS DISTINCT FROM ?`
+    ).all(version);
+    buildable = [];
+    for (const m of left) {
+      const src = m.kind === 'video' ? m.poster_path : m.display_path;
+      try {
+        await sharp(path.join(UPLOADS, src)).metadata();
+        await sharp(path.join(UPLOADS, m.thumb_path || src)).metadata();
+        buildable.push(m);
+      } catch (_e) { /* not a real picture */ }
+    }
+    if (!buildable.length) break;
+    await new Promise((r) => setTimeout(r, 1500));
+    done += await gm.backfillWatermarks(db);
   }
   assert(buildable.length === 0, `${buildable.length} buildable photos still out of date (rebuilt ${done})`);
   const mine = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').get(r.data.design.id);
