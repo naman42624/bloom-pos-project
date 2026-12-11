@@ -50,6 +50,10 @@ test('parseAdvance reads amounts and refuses the rest', () => {
   eq(x.parseAdvance('200'), 200); eq(x.parseAdvance('₹1,200'), 1200); eq(x.parseAdvance(' ₹ 99.5 '), 99.5);
   for (const bad of ['abc', '-200', '₹', '0', '', '  ', '12abc', '1.2.3', null, undefined]) eq(x.parseAdvance(bad), null);
 });
+test('amountLeft takes the owner advance off the total', () => {
+  eq(x.amountLeft(1800, '500', false), 1300); eq(x.amountLeft(1800, '', false), 1800); eq(x.amountLeft(1800, 'abc', false), 1800);
+  eq(x.amountLeft(1800, '500', true), 0); eq(x.amountLeft(300, '500', false), 0);
+});
 
 let failed = 0;
 for (const { n, f } of tests) {

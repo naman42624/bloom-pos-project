@@ -27,7 +27,7 @@ import SoldByPicker from '../components/SoldByPicker';
 import OccasionPicker from '../components/OccasionPicker';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { VendorFields, AdvanceFields } from '../components/paste/OwnerPasteFields';
-import { pasteSaleExtras, pasteValidation, parseAdvance } from '../utils/pasteCheckout';
+import { pasteSaleExtras, pasteValidation, parseAdvance, amountLeft } from '../utils/pasteCheckout';
 import { pasteToCheckout } from '../utils/pasteOrder';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
@@ -977,6 +977,8 @@ export default function QuickCheckoutScreen({ navigation, route }) {
   }, [items, discountValue, discountType, orderType, preOrderType, deliveryCharges, resolveItemTaxRate, billSettings]);
 
   const needsDelivery = orderType === 'delivery' || (orderType === 'pre_order' && preOrderType === 'delivery');
+  // What is still to pay once the owner's advance (or paid in full) is taken off
+  const leftToPay = showOwnerPasteFields ? amountLeft(totals.finalTotal, ownerAdvanceAmount, paidInFull) : Number(totals.finalTotal);
 
   const buildDraftPayload = useCallback(() => ({
     customerName,
@@ -1432,7 +1434,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         setSenderMessage(v.cardMessage);
       } else {
         if (v.cardMessage) notes.unshift(`Card message: ${v.cardMessage}`);
-        if (v.receiverName || v.receiverPhone) notes.unshift(`Pickup by: ${[v.receiverName, v.receiverPhone].filter(Boolean).join(' · ')}`);
+        if ((v.receiverName || v.receiverPhone) && (v.receiverName !== v.senderName || v.receiverPhone !== v.senderPhone)) notes.unshift(`Pickup by: ${[v.receiverName, v.receiverPhone].filter(Boolean).join(' · ')}`);
       }
       setOrderNotes(notes.filter(Boolean).join('\n'));
       setOccasion(v.occasion ? { occasion: v.occasion, occasion_label: '', occasion_yearly: false } : NO_OCCASION);
@@ -2278,7 +2280,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
           </View>
           <View style={styles.fieldRow}>
             <View style={styles.fieldHalf}>
-              <Text style={styles.label}>{needsDelivery ? 'Customer / Sender Phone *' : paymentMode === 'credit' ? 'Phone *' : 'Phone (optional)'}</Text>
+              <Text style={styles.label}>{needsDelivery ? `Customer / Sender Phone${pasted ? '' : ' *'}` : paymentMode === 'credit' ? 'Phone *' : 'Phone (optional)'}</Text>
               <TextInput
                 style={styles.input}
                 value={customerPhone}
@@ -2302,7 +2304,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
               )}
             </View>
             <View style={styles.fieldHalf}>
-              <Text style={styles.label}>{needsDelivery ? 'Customer / Sender Name *' : 'Name (optional)'}</Text>
+              <Text style={styles.label}>{needsDelivery ? `Customer / Sender Name${pasted ? '' : ' *'}` : 'Name (optional)'}</Text>
               <TextInput
                 style={styles.input}
                 value={customerName}
@@ -2375,7 +2377,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
               {!useCustomerAsSender && (
                 <>
-                  <Text style={styles.label}>Sender Details *</Text>
+                  <Text style={styles.label}>{pasted ? 'Sender Details' : 'Sender Details *'}</Text>
                   <View style={styles.fieldRow}>
                     <View style={styles.fieldHalf}>
                       <TextInput
@@ -2402,7 +2404,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
               {!senderSameAsReceiver && (
                 <>
-                  <Text style={styles.label}>Receiver Details *</Text>
+                  <Text style={styles.label}>{pasted ? 'Receiver Details' : 'Receiver Details *'}</Text>
                   <View style={styles.fieldRow}>
                     <View style={styles.fieldHalf}>
                       <TextInput
@@ -3121,9 +3123,11 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             <View style={[styles.customerHint, { backgroundColor: Colors.warning + '15' }]}>
               <Ionicons name="information-circle" size={16} color={Colors.warning} />
               <Text style={styles.customerHintText}>
-                {needsDelivery
-                  ? `Not paid yet. The rider collects ₹${Number(totals.finalTotal).toFixed(0)} on delivery unless it is paid before.`
-                  : `Not paid yet. Collect ₹${Number(totals.finalTotal).toFixed(0)} when the order is picked up.`}
+                {leftToPay === 0
+                  ? 'Paid in full to the owner — nothing to collect.'
+                  : needsDelivery
+                    ? `Not paid yet. The rider collects ₹${leftToPay.toFixed(0)} on delivery unless it is paid before.`
+                    : `Not paid yet. Collect ₹${leftToPay.toFixed(0)} when the order is picked up.`}
               </Text>
             </View>
           )}
@@ -3132,7 +3136,9 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             <View style={[styles.customerHint, { backgroundColor: Colors.warning + '15' }]}>
               <Ionicons name="information-circle" size={16} color={Colors.warning} />
               <Text style={styles.customerHintText}>
-                {`Not paid yet. The counter or the owner takes ₹${Number(totals.finalTotal).toFixed(0)} — no rider collection and no dues.`}
+                {leftToPay === 0
+                  ? 'Paid in full to the owner — nothing to collect.'
+                  : `Not paid yet. The counter or the owner takes ₹${leftToPay.toFixed(0)} — no rider collection and no dues.`}
               </Text>
             </View>
           )}

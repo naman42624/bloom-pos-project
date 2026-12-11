@@ -12,6 +12,14 @@ export function parseAdvance(text) {
   return n > 0 ? n : null;
 }
 
+// What is left to pay after the owner's advance (or all of it paid). Never below 0.
+export function amountLeft(grandTotal, advanceText, paidInFull) {
+  const total = money(grandTotal);
+  if (paidInFull) return 0;
+  const adv = parseAdvance(advanceText) || 0;
+  return Math.max(0, money(total - adv));
+}
+
 // What to add to the sale body. A typed order with rush off and a mode other
 // than "Counter or owner" adds nothing, so its body stays what it always was.
 // Owner fields (advance, vendor) go out only for the owner on a pasted order.

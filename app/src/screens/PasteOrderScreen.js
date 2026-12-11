@@ -269,7 +269,9 @@ export default function PasteOrderScreen({ navigation }) {
             <SummaryRow
               icon="flower-outline"
               title="Item"
-              value={`${fields.itemText || 'Not found'}${fields.price != null ? ` — ₹${fields.price}` : ''}`}
+              value={fields.items && fields.items.length
+                ? fields.items.map((it) => `${it.quantity > 1 ? `${it.quantity} × ` : ''}${it.name}${it.price != null ? ` — ₹${it.price}` : ''}`).join('\n')
+                : `${fields.itemText || 'Not found'}${fields.price != null ? ` — ₹${fields.price}` : ''}`}
               sub={working}
             />
             <View style={styles.planBox}>
@@ -356,7 +358,7 @@ export default function PasteOrderScreen({ navigation }) {
             )}
           </TouchableOpacity>
         ) : null}
-        <Text style={styles.footNote}>Nothing is saved until you tap Save on the next screen.</Text>
+        <Text style={styles.footNote}>Nothing is saved until you tap Confirm & Finish Order on the next screen.</Text>
       </ScrollView>
 
       <LabelPickerSheet

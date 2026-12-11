@@ -666,16 +666,18 @@ export function pasteToCheckout(f, { isOwner } = {}) {
     advance = null;
     paidInFull = false;
   }
+  // A pickup with no sender: the person read as receiver is who picks it up, so they are the customer.
+  const pickupSelf = orderType === 'pickup' && !f.senderName && !f.senderPhone && !f.customerHint;
   return {
     channel: 'whatsapp',
     orderType,
     scheduledDate: f.date,
     scheduledTime: f.time || null,
     rush: !!f.rush,
-    senderName: f.senderName || f.customerHint || '',
-    senderPhone: f.senderPhone || '',
-    receiverName: f.receiverName || '',
-    receiverPhone: f.receiverPhone || '',
+    senderName: pickupSelf ? f.receiverName || '' : f.senderName || f.customerHint || '',
+    senderPhone: pickupSelf ? f.receiverPhone || '' : f.senderPhone || '',
+    receiverName: pickupSelf ? '' : f.receiverName || '',
+    receiverPhone: pickupSelf ? '' : f.receiverPhone || '',
     address: f.address || '',
     cardMessage: f.cardMessage || '',
     occasion: f.occasion || null,

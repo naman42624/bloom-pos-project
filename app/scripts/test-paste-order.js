@@ -401,6 +401,12 @@ test('pasteToCheckout: staff paid-in-full note and no vendor', () => {
   const v = p.pasteToCheckout(P('Total 900\npayment done 900'), { isOwner: false });
   eq(v.paidInFull, false); ok(v.notes.includes('Paid in full — taken by owner?')); eq(v.vendorRef, '');
 });
+test('pasteToCheckout: pickup with no sender makes the receiver the customer', () => {
+  const v = p.pasteToCheckout(P(fixtures[11]), { isOwner: true });
+  eq(v.orderType, 'pickup'); eq(v.senderPhone, '9876543210'); eq(v.receiverPhone, '');
+  const d = p.pasteToCheckout(P(fixtures[10]), { isOwner: true });
+  eq(d.senderName, 'Abcdddd'); eq(d.receiverName, 'Mrs Sarika');
+});
 
 let failed = 0;
 for (const { n, f } of tests) {
