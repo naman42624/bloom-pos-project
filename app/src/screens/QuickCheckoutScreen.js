@@ -27,7 +27,7 @@ import SoldByPicker from '../components/SoldByPicker';
 import OccasionPicker from '../components/OccasionPicker';
 import { occasionPayload, occasionProblem } from '../utils/occasions';
 import { VendorFields, AdvanceFields } from '../components/paste/OwnerPasteFields';
-import { pasteSaleExtras, pasteValidation } from '../utils/pasteCheckout';
+import { pasteSaleExtras, pasteValidation, parseAdvance } from '../utils/pasteCheckout';
 import QuickSalePanel from '../components/quickSale/QuickSalePanel';
 import ScanAddModal from '../components/scan/ScanAddModal';
 import GalleryPickerSheet from '../components/GalleryPickerSheet';
@@ -333,6 +333,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     } else if (m === 'full') {
       setChannel('walk_in');
       setPaymentMode((pm) => (pm === 'later' || pm === 'open' ? 'pay_now' : pm));
+      setRush(false);
     }
   }, []);
   const [advanceAmount, setAdvanceAmount] = useState('');
@@ -1541,6 +1542,14 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     if (paymentMode === 'credit' && !effectiveSenderPhone) {
       validationErrors.push('Credit payments require sender phone details.');
     }
+    if (showOwnerPasteFields && !paidInFull && ownerAdvanceAmount.trim()) {
+      const adv = parseAdvance(ownerAdvanceAmount);
+      if (adv == null) {
+        validationErrors.push('Check the advance. Type how much you received, or clear the advance box.');
+      } else if (adv > Math.round(Number(totals.finalTotal || 0) * 100) / 100) {
+        validationErrors.push('The advance is more than the order total. Check the amount.');
+      }
+    }
     const occasionIssue = occasionProblem(occasion);
     if (occasionIssue) validationErrors.push(occasionIssue);
 
@@ -1738,12 +1747,12 @@ export default function QuickCheckoutScreen({ navigation, route }) {
           pasted: showOwnerPasteFields,
           paymentMode,
           isOwner,
-          advance: { amount: parseFloat(ownerAdvanceAmount) || 0, method: ownerAdvanceMethod },
+          advance: { amount: parseAdvance(ownerAdvanceAmount) || 0, method: ownerAdvanceMethod },
           paidInFull,
           grandTotal: roundedGrandTotal,
           vendorId,
           vendorRef: vendorOrderRef,
-          rush,
+          rush: checkoutMode === 'online' && rush,
         }),
       };
 

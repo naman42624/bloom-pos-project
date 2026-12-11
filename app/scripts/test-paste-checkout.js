@@ -46,6 +46,10 @@ test('pasted delivery needs only address and an item', () => {
   deq(x.pasteValidation({ pasted: true, needsDelivery: true, address: '', itemCount: 0 }), ['Delivery address is required.', 'Add at least one item.']);
   deq(x.pasteValidation({ pasted: true, needsDelivery: false, address: '', itemCount: 1 }), []);
 });
+test('parseAdvance reads amounts and refuses the rest', () => {
+  eq(x.parseAdvance('200'), 200); eq(x.parseAdvance('₹1,200'), 1200); eq(x.parseAdvance(' ₹ 99.5 '), 99.5);
+  for (const bad of ['abc', '-200', '₹', '0', '', '  ', '12abc', '1.2.3', null, undefined]) eq(x.parseAdvance(bad), null);
+});
 
 let failed = 0;
 for (const { n, f } of tests) {

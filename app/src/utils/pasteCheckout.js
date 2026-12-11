@@ -3,6 +3,15 @@
 
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
+// Reads what the owner typed in the advance box. Allows a leading rupee sign
+// and commas ("₹1,200" is 1200). Returns null when it is not an amount above 0.
+export function parseAdvance(text) {
+  const t = String(text == null ? '' : text).trim().replace(/^₹\s*/, '').replace(/,/g, '');
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  const n = money(t);
+  return n > 0 ? n : null;
+}
+
 // What to add to the sale body. A typed order with rush off and a mode other
 // than "Counter or owner" adds nothing, so its body stays what it always was.
 // Owner fields (advance, vendor) go out only for the owner on a pasted order.
