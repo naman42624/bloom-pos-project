@@ -5,6 +5,7 @@ const express = require('express');
 const router = express.Router();
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { url } = require('../utils/gallery-query');
+const gm = require('../utils/gallery-media');
 
 // Own in-memory per-IP fixed-window limiter (same shape as routes/price-public.js,
 // deliberately not sharing state with it).
@@ -26,11 +27,12 @@ function isRateLimited(ip) {
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 
-const mediaOut = (m) => ({
+// Only ever the watermarked copies: there is no fallback to a clean path.
+const mediaOut = (m, wm) => ({
   kind: m.kind,
-  thumb_url: url(m.thumb_path),
-  display_url: url(m.display_path),
-  poster_url: url(m.poster_path),
+  thumb_url: url(wm.wm_thumb_path),
+  display_url: url(wm.wm_display_path),
+  poster_url: m.kind === 'video' ? url(wm.wm_display_path) : null,
   video_url: url(m.video_path),
 });
 
@@ -74,7 +76,8 @@ router.get('/:token', async (req, res) => {
     const byDesign = new Map();
     if (uniq.length) {
       const all = await db.prepare(
-        `SELECT m.design_id, m.kind, m.thumb_path, m.display_path, m.poster_path, m.video_path
+        `SELECT m.id, m.design_id, m.kind, m.thumb_path, m.display_path, m.poster_path, m.video_path,
+               m.wm_thumb_path, m.wm_display_path, m.wm_version
            FROM gallery_media m
            JOIN gallery_designs k ON k.id = m.design_id
           WHERE m.design_id = ANY(?::int[])
@@ -85,12 +88,17 @@ router.get('/:token', async (req, res) => {
         byDesign.get(m.design_id).push(m);
       }
     }
+    const wmSettings = await gm.watermarkSettings(db);
+    const flat = [];
+    for (const r of uniq) for (const m of byDesign.get(r.design_id) || []) flat.push(m);
+    const wms = await gm.mapLimit(flat, 4, (m) => gm.ensureMediaWatermarks(db, m, wmSettings));
+    const wmOf = new Map(flat.map((m, i) => [m.id, wms[i]]));
     const designs = [];
     for (const r of uniq) {
-      const media = byDesign.get(r.design_id) || [];
-      if (!media.length) continue;
-      const cover = mediaOut(media[0]);
-      designs.push({ code: r.code, ...cover, media: media.map(mediaOut) });
+      const media = (byDesign.get(r.design_id) || []);
+      if (!media.length || !wmOf.get(media[0].id)) continue; // cover copy failed: leave the design out
+      const outs = media.filter((m) => wmOf.get(m.id)).map((m) => mediaOut(m, wmOf.get(m.id)));
+      designs.push({ code: r.code, ...outs[0], media: outs });
     }
     if (!designs.length) return ended();
 

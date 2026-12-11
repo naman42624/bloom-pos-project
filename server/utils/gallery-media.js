@@ -477,6 +477,21 @@ async function ensureMediaWatermarks(db, media, s) {
   }
 }
 
+// Runs fn over items with at most `limit` in flight; results keep item order.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next;
+      next += 1;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
+
 // Raw uploads land in tmp/ and are deleted after each request. A crash or a
 // restart mid-upload can leave one behind; this clears any older than maxAgeMs.
 // Returns how many files it removed. Never throws.
@@ -512,6 +527,7 @@ module.exports = {
   saveWatermarkLogo,
   makeWatermarked,
   ensureMediaWatermarks,
+  mapLimit,
   freeDiskMb,
   removeFiles,
   removeFilesCounted,

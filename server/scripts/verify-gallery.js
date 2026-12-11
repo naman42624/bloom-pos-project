@@ -1641,6 +1641,179 @@ check('watermark: a PDF or a 6 MB file is refused with plain copy', async () => 
   assert(r.status === 400 && r.body.message === WM_MSG, `big ${r.status} ${JSON.stringify(r.body)}`);
 });
 
+// ---- Task 6: customers only get watermarked copies ----
+const CV = { ready: false, a: null, b: null, link: null };
+const asUrlPath = (u) => (u ? String(u).replace(/^\/uploads\//, '') : null);
+async function cvFixtures() {
+  if (CV.ready) return;
+  await wmBackup();
+  await linkFixtures();
+  U.staff = U.staff || await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
+  const owner = await ownerToken();
+  await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '1' } });
+  const tr = await (await getDb()).prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
+  const a = track(await upload(U.staff, await jpeg(800, 600, runTag + 801, 'vert'), 'cv1.jpg', 'image/jpeg', { type_id: String(tr.id) }));
+  const b = track(await upload(U.staff, await jpeg(640, 900, runTag + 802, 'horiz'), 'cv2.jpg', 'image/jpeg', { type_id: String(tr.id) }));
+  assert(a.status === 201 && b.status === 201, `uploads ${a.status} ${b.status}`);
+  CV.a = a.data.design; CV.b = b.data.design;
+  const l = await mkLink(U.staff, { title: 'cv', expires_days: 7, design_ids: [CV.a.id, CV.b.id] });
+  assert(l.status === 201, `link ${l.status}`);
+  CV.link = l.data.url.split('/').pop();
+  // The limiter check above uses up the public budget; wait for a fresh window.
+  await new Promise((r) => setTimeout(r, 65000));
+  CV.ready = true;
+}
+const cvRows = async () => (await getDb()).prepare('SELECT * FROM gallery_media WHERE design_id IN (?, ?) ORDER BY id').all(CV.a.id, CV.b.id);
+const cleanUrls = (rows) => new Set(rows.flatMap((m) => [m.thumb_path, m.display_path, m.poster_path, m.hq_path]).filter(Boolean).map((p) => `/uploads/${p}`));
+const allUrls = (data) => data.designs.flatMap((d) => [d, ...d.media]).flatMap((x) => [x.thumb_url, x.display_url, x.poster_url]).filter(Boolean);
+
+check('wm public: link returns no clean path and every picture is under /wm/', async () => {
+  await cvFixtures();
+  const r = await pubGet(CV.link);
+  assert(r.status === 200 && r.data.designs.length === 2, `status ${r.status}`);
+  const clean = cleanUrls(await cvRows());
+  const urls = allUrls(r.data);
+  assert(urls.length >= 4, `urls ${urls.length}`);
+  for (const u of urls) assert(!clean.has(u) && u.includes('/wm/'), `leak ${u}`);
+});
+
+check('wm public: watermarked file matches the size and differs from the clean one', async () => {
+  await cvFixtures();
+  const r = await pubGet(CV.link);
+  const d = r.data.designs[0];
+  const row = (await cvRows()).find((m) => `/uploads/${m.wm_display_path}` === d.display_url);
+  assert(row, 'row not found');
+  const wmBuf = fs.readFileSync(path.join(UPLOADS, asUrlPath(d.display_url)));
+  const clean = fs.readFileSync(path.join(UPLOADS, row.display_path));
+  const a = await sharp(wmBuf).metadata();
+  const b = await sharp(clean).metadata();
+  assert(a.width === b.width && a.height === b.height, 'size differs');
+  assert(!wmBuf.equals(clean), 'bytes identical');
+});
+
+check('wm public: a logo change rebuilds copies and deletes the old ones', async () => {
+  await cvFixtures();
+  const owner = await ownerToken();
+  const before = await cvRows();
+  const old = before.flatMap((m) => [m.wm_thumb_path, m.wm_display_path]).filter(Boolean);
+  assert(old.length >= 4 && old.every((p) => fs.existsSync(path.join(UPLOADS, p))), 'no copies yet');
+  const png = await sharp({ create: { width: 200, height: 80, channels: 4, background: { r: 10, g: 150, b: 60, alpha: 1 } } }).png().toBuffer();
+  const up = await postLogo(owner, png, 'logo.png', 'image/png');
+  assert(up.status === 200, `logo ${up.status}`);
+  const r = await pubGet(CV.link);
+  assert(r.status === 200 && r.data.designs.length === 2, `public ${r.status}`);
+  const after = (await cvRows()).flatMap((m) => [m.wm_thumb_path, m.wm_display_path]);
+  for (const p of after) assert(!old.includes(p), 'path not new');
+  for (const p of old) assert(!fs.existsSync(path.join(UPLOADS, p)), `old file left ${p}`);
+  assert((await send(owner, 'DELETE', '/watermark-logo')).status === 200, 'logo remove');
+});
+
+check('wm public: with the switch off, /wm/ copies are still served', async () => {
+  await cvFixtures();
+  const owner = await ownerToken();
+  assert((await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '0' } })).status === 200, 'switch off');
+  const r = await pubGet(CV.link);
+  assert(r.status === 200 && r.data.designs.length === 2, `public ${r.status}`);
+  const clean = cleanUrls(await cvRows());
+  for (const u of allUrls(r.data)) assert(u.includes('/wm/') && !clean.has(u), `url ${u}`);
+  await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '1' } });
+});
+
+check('wm public: a broken source drops the design and never gives a clean URL', async () => {
+  await cvFixtures();
+  const db = await getDb();
+  const rows = await cvRows();
+  const m = rows.find((x) => x.design_id === CV.b.id);
+  const real = path.join(UPLOADS, m.display_path);
+  const hold = `${real}.hold`;
+  // make the copy stale so it must be rebuilt from the (now missing) source
+  await db.prepare('UPDATE gallery_media SET wm_version = NULL WHERE id = ?').run(m.id);
+  fs.renameSync(real, hold);
+  try {
+    const r = await pubGet(CV.link);
+    assert(r.status === 200, `public ${r.status}`);
+    const codes = r.data.designs.map((d) => d.code);
+    assert(!codes.includes(CV.b.code) && codes.includes(CV.a.code), `codes ${codes}`);
+    const clean = cleanUrls(rows);
+    for (const u of allUrls(r.data)) assert(!clean.has(u), `clean url ${u}`);
+  } finally {
+    fs.renameSync(hold, real);
+  }
+});
+
+check('wm share: the share copy is watermarked and restamped after a change', async () => {
+  await cvFixtures();
+  const owner = await ownerToken();
+  const s1 = await send(U.staff, 'POST', '/share', { design_ids: [CV.a.id] });
+  assert(s1.status === 200 && s1.data.length === 1, `share ${s1.status}`);
+  const row1 = (await cvRows()).find((m) => m.design_id === CV.a.id);
+  assert(row1.share_wm_version, 'share version not stored');
+  const p1 = s1.data[0].url;
+  const again = await send(U.staff, 'POST', '/share', { design_ids: [CV.a.id] });
+  assert(again.data[0].url === p1, 'same settings should reuse the share copy');
+  const png = await sharp({ create: { width: 200, height: 80, channels: 4, background: { r: 90, g: 20, b: 160, alpha: 1 } } }).png().toBuffer();
+  assert((await postLogo(owner, png, 'logo.png', 'image/png')).status === 200, 'logo');
+  const s2 = await send(U.staff, 'POST', '/share', { design_ids: [CV.a.id] });
+  assert(s2.status === 200 && s2.data[0].url !== p1, 'share path should change');
+  assert(!fs.existsSync(path.join(UPLOADS, asUrlPath(p1))), 'old share file left');
+  const row2 = (await cvRows()).find((m) => m.design_id === CV.a.id);
+  assert(row2.share_wm_version === gm.watermarkVersion(await gm.watermarkSettings(await getDb())), 'share version stale');
+  await send(owner, 'DELETE', '/watermark-logo');
+});
+
+check('wm customer-view: counter staff get watermarked urls; bad input and roles are refused', async () => {
+  await cvFixtures();
+  const r = await send(U.staff, 'POST', '/customer-view', { design_ids: [CV.a.id, CV.b.id, CV.a.id] });
+  assert(r.status === 200 && r.body.success && r.body.designs.length === 2, `view ${r.status} ${JSON.stringify(r.body)}`);
+  const clean = cleanUrls(await cvRows());
+  for (const d of r.body.designs) {
+    assert(d.id && d.code && d.media.length >= 1, 'shape');
+    for (const m of d.media) for (const u of [m.thumb_url, m.display_url]) assert(u.includes('/wm/') && !clean.has(u), `url ${u}`);
+  }
+  for (const bad of [undefined, [], 'x', [0], [1.5], Array.from({ length: 61 }, (_v, i) => i + 1)]) {
+    const x = await send(U.staff, 'POST', '/customer-view', { design_ids: bad });
+    assert(x.status === 400 && x.body.message === 'Pick up to 60 designs to show.', `bad ${JSON.stringify(bad)} ${x.status} ${JSON.stringify(x.body)}`);
+  }
+  const fl = await makeUser('florist_staff', `98998${String(runTag).padStart(5, '0')}`);
+  assert((await send(fl, 'POST', '/customer-view', { design_ids: [CV.a.id] })).status === 403, 'florist');
+  const owner = await ownerToken();
+  await send(owner, 'POST', '/designs/bulk', { design_ids: [CV.b.id], archive: true });
+  const arch = await send(U.staff, 'POST', '/customer-view', { design_ids: [CV.a.id, CV.b.id] });
+  assert(arch.body.designs.length === 1 && arch.body.designs[0].id === CV.a.id, 'archived design should be skipped');
+  await send(owner, 'POST', `/designs/${CV.b.id}/unarchive`, {});
+});
+
+check('wm delete: deleting media removes its wm files, and delete-for-good does too, without counting them', async () => {
+  await cvFixtures();
+  const owner = await ownerToken();
+  const db = await getDb();
+  const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
+  const mk = async (seed) => {
+    const r = track(await upload(U.staff, await jpeg(500, 500, runTag + seed, 'vert'), `d${seed}.jpg`, 'image/jpeg', { type_id: String(tr.id) }));
+    assert(r.status === 201, `upload ${r.status}`);
+    const m = await db.prepare('SELECT * FROM gallery_media WHERE design_id = ?').get(r.data.design.id);
+    const wm = await gm.ensureMediaWatermarks(db, m, await gm.watermarkSettings(db));
+    assert(wm, 'no wm copies');
+    return { id: r.data.design.id, mediaId: m.id, wm: [wm.wm_thumb_path, wm.wm_display_path] };
+  };
+  const one = await mk(901);
+  assert(one.wm.every((p) => fs.existsSync(path.join(UPLOADS, p))), 'wm missing before delete');
+  const del = await send(owner, 'DELETE', `/media/${one.mediaId}`);
+  assert(del.status === 200, `delete ${del.status}`);
+  assert(one.wm.every((p) => !fs.existsSync(path.join(UPLOADS, p))), 'wm files left after media delete');
+  const two = await mk(902);
+  await send(owner, 'POST', '/designs/bulk', { design_ids: [two.id], archive: true });
+  const allowFile = path.join(UPLOADS, '.backup-allow-deletes');
+  const allowBefore = fs.existsSync(allowFile) ? fs.readFileSync(allowFile, 'utf8') : null;
+  const fin = await send(owner, 'POST', '/designs/delete-forever', { design_ids: [two.id] });
+  assert(fin.status === 200, `forever ${fin.status} ${JSON.stringify(fin.body)}`);
+  assert(two.wm.every((p) => !fs.existsSync(path.join(UPLOADS, p))), 'wm files left after delete for good');
+  assert(fin.body.data.files_removed === 3, `counted ${fin.body.data.files_removed} (hq, display, thumb only)`);
+  const allowAfter = fs.existsSync(allowFile) ? fs.readFileSync(allowFile, 'utf8') : null;
+  if (allowBefore === null) fs.rmSync(allowFile, { force: true }); else fs.writeFileSync(allowFile, allowBefore);
+  assert(allowAfter !== undefined, 'noop');
+});
+
 h.run({
   cleanup: async () => {
     if (WM.backup) {
@@ -1670,7 +1843,7 @@ h.run({
     }
     // earlier tasks' cleanup follows
     for (const id of U.designIds) {
-      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path FROM gallery_media WHERE design_id = ?').all(id);
+      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path, wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').all(id);
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }
