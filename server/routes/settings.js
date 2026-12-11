@@ -194,6 +194,16 @@ router.put(
           settings.gallery_whatsapp_number = phone;
         }
       }
+      // Gallery watermark: the switch is only off or on. The logo path is set
+      // by the logo upload route alone, never typed in here.
+      if (Object.prototype.hasOwnProperty.call(settings, 'gallery_watermark_on')) {
+        const v = String(settings.gallery_watermark_on == null ? '' : settings.gallery_watermark_on).trim();
+        if (v !== '0' && v !== '1') return res.status(400).json({ success: false, message: 'Pick on or off.' });
+        settings.gallery_watermark_on = v;
+      }
+      if (Object.prototype.hasOwnProperty.call(settings, 'gallery_watermark_logo')) {
+        return res.status(400).json({ success: false, message: 'Use the logo upload to change the watermark logo.' });
+      }
       if (Object.prototype.hasOwnProperty.call(settings, 'gallery_link_default_days')) {
         const v = String(settings.gallery_link_default_days == null ? '' : settings.gallery_link_default_days).trim();
         if (!['7', '30', '90', '0'].includes(v)) return res.status(400).json({ success: false, message: 'Pick 7, 30 or 90 days, or never.' });

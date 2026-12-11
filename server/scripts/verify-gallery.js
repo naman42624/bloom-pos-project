@@ -1503,8 +1503,131 @@ check('delete for good: backup script allows 1000 + N deletes and takes N off af
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
+// ---- Watermark core ----
+const WM = { backup: null, files: [] };
+async function wmBackup() {
+  if (WM.backup) return;
+  const db = await getDb();
+  WM.backup = {};
+  for (const k of ['gallery_watermark_logo', 'gallery_watermark_on']) WM.backup[k] = (await db.prepare('SELECT value FROM settings WHERE key = ?').get(k)).value;
+}
+async function postLogo(token, buffer, filename, mime) {
+  const fd = new FormData();
+  fd.append('logo', new Blob([buffer], { type: mime }), filename);
+  const res = await fetch(`${process.env.API_BASE_URL}/gallery/watermark-logo`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: fd });
+  let body = null;
+  try { body = await res.json(); } catch (_e) { /* not json */ }
+  return { status: res.status, body };
+}
+const WM_MSG = 'Upload a PNG or JPG logo, 5 MB or smaller.';
+
+check('watermark: owner uploads, previews and removes a logo', async () => {
+  await wmBackup();
+  const owner = await ownerToken();
+  const db = await getDb();
+  const png = await sharp({ create: { width: 300, height: 120, channels: 4, background: { r: 200, g: 30, b: 60, alpha: 1 } } }).png().toBuffer();
+  const up = await postLogo(owner, png, 'logo.png', 'image/png');
+  assert(up.status === 200, `upload ${up.status} ${JSON.stringify(up.body)}`);
+  const rel = (await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get()).value;
+  assert(/^gallery\/wm\/[0-9a-f]+\.png$/.test(rel), `setting ${rel}`);
+  assert(fs.existsSync(path.join(UPLOADS, rel)), 'logo file missing');
+  const pv = await send(owner, 'GET', '/watermark-preview');
+  assert(pv.status === 200 && pv.body.success === true && /^\/uploads\/gallery\/wm\/[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
+  assert(fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'preview file missing');
+  // replacing removes the old logo file
+  const up2 = await postLogo(owner, png, 'logo2.png', 'image/png');
+  assert(up2.status === 200, `replace ${up2.status}`);
+  assert(!fs.existsSync(path.join(UPLOADS, rel)), 'old logo file should be gone');
+  const rel2 = (await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get()).value;
+  const del = await send(owner, 'DELETE', '/watermark-logo');
+  assert(del.status === 200, `delete ${del.status}`);
+  assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get()).value === '', 'setting not cleared');
+  assert(!fs.existsSync(path.join(UPLOADS, rel2)), 'logo file not removed');
+  // the preview works with no logo too (shop name text)
+  const pv2 = await send(owner, 'GET', '/watermark-preview');
+  assert(pv2.status === 200 && pv2.body.url, `preview 2 ${pv2.status}`);
+});
+
+check('watermark: ensureMediaWatermarks builds copies, reuses them, rebuilds on a settings change', async () => {
+  await wmBackup();
+  const owner = await ownerToken();
+  const db = await getDb();
+  U.staff = U.staff || await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
+  const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
+  const r = track(await upload(U.staff, await jpeg(900, 700, runTag + 777, 'vert'), 'wm.jpg', 'image/jpeg', { type_id: String(tr.id) }));
+  assert(r.status === 201, `upload ${r.status}`);
+  const get = async () => db.prepare('SELECT * FROM gallery_media WHERE design_id = ?').get(r.data.design.id);
+  const s = { on: true, logoRel: '', shopName: 'Verify Shop' };
+  const a = await gm.ensureMediaWatermarks(db, await get(), s);
+  assert(a && fs.existsSync(path.join(UPLOADS, a.wm_thumb_path)) && fs.existsSync(path.join(UPLOADS, a.wm_display_path)), 'copies not built');
+  const row = await get();
+  assert(row.wm_version === gm.watermarkVersion(s), 'version not stored');
+  const dm = await sharp(path.join(UPLOADS, a.wm_display_path)).metadata();
+  const sm = await sharp(path.join(UPLOADS, row.display_path)).metadata();
+  assert(dm.width === sm.width && dm.height === sm.height, 'display size changed');
+  const again = await gm.ensureMediaWatermarks(db, row, s);
+  assert(again.wm_display_path === a.wm_display_path, 'same settings should reuse the copy');
+  const b = await gm.ensureMediaWatermarks(db, row, { ...s, shopName: 'Other Name' });
+  assert(b && b.wm_display_path !== a.wm_display_path, 'changed name should rebuild');
+  assert(!fs.existsSync(path.join(UPLOADS, a.wm_display_path)) && !fs.existsSync(path.join(UPLOADS, a.wm_thumb_path)), 'old copies should be deleted');
+  const gone = await gm.ensureMediaWatermarks(db, { ...(await get()), wm_version: null, display_path: 'gallery/nope.jpg', thumb_path: 'gallery/nope2.jpg' }, s);
+  assert(gone === null, 'missing source should give null');
+  const fin = await get();
+  WM.files.push(fin.wm_thumb_path, fin.wm_display_path);
+  void owner;
+});
+
+check('watermark: manager and counter staff cannot change it', async () => {
+  await editFixtures();
+  const png = await sharp({ create: { width: 50, height: 50, channels: 4, background: { r: 1, g: 2, b: 3, alpha: 1 } } }).png().toBuffer();
+  for (const [who, tok] of [['manager', E.manager], ['counter staff', U.staff]]) {
+    const p = await postLogo(tok, png, 'logo.png', 'image/png');
+    assert(p.status === 403, `${who} POST ${p.status}`);
+    const d = await send(tok, 'DELETE', '/watermark-logo');
+    assert(d.status === 403, `${who} DELETE ${d.status}`);
+    const v = await send(tok, 'GET', '/watermark-preview');
+    assert(v.status === 403, `${who} preview ${v.status}`);
+  }
+  const put = await h.api('PUT', '/settings', E.manager, { settings: { gallery_watermark_on: '0' } });
+  assert(put.status === 403, `manager PUT ${put.status}`);
+});
+
+check('watermark: the switch accepts only 0 or 1; the logo path cannot be typed in', async () => {
+  await wmBackup();
+  const owner = await ownerToken();
+  const db = await getDb();
+  const bad = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: 'yes' } });
+  assert(bad.status === 400, `yes ${bad.status}`);
+  const off = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '0' } });
+  assert(off.status === 200, `0 ${off.status}`);
+  assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_on'").get()).value === '0', 'not stored');
+  const on = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '1' } });
+  assert(on.status === 200, `1 ${on.status}`);
+  const logo = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_logo: '../../etc/passwd' } });
+  assert(logo.status === 400, `logo path ${logo.status}`);
+});
+
+check('watermark: a PDF or a 6 MB file is refused with plain copy', async () => {
+  const owner = await ownerToken();
+  const pdf = await postLogo(owner, Buffer.from('%PDF-1.4 hello'), 'logo.pdf', 'application/pdf');
+  assert(pdf.status === 400 && pdf.body.message === WM_MSG, `pdf ${pdf.status} ${JSON.stringify(pdf.body)}`);
+  const fake = await postLogo(owner, Buffer.from('not an image at all'), 'logo.png', 'image/png');
+  assert(fake.status === 400 && fake.body.message === WM_MSG, `fake ${fake.status} ${JSON.stringify(fake.body)}`);
+  const big = await sharp({ create: { width: 2400, height: 2400, channels: 3, background: { r: 1, g: 1, b: 1 } } }).png().toBuffer();
+  const pad = Buffer.concat([big, Buffer.alloc(6 * 1024 * 1024)]);
+  const r = await postLogo(owner, pad, 'big.png', 'image/png');
+  assert(r.status === 400 && r.body.message === WM_MSG, `big ${r.status} ${JSON.stringify(r.body)}`);
+  const left = fs.existsSync(path.join(UPLOADS, 'gallery', 'tmp')) ? fs.readdirSync(path.join(UPLOADS, 'gallery', 'tmp')).length : 0;
+  void left;
+});
+
 h.run({
   cleanup: async () => {
+    if (WM.backup) {
+      const db0 = await getDb();
+      for (const [k, v] of Object.entries(WM.backup)) await db0.prepare('UPDATE settings SET value = ? WHERE key = ?').run(v, k);
+    }
+    gm.removeFiles(WM.files);
     if (DF.ready) {
       if (DF.allowBackup === null) fs.rmSync(DF.allowFile, { force: true }); else fs.writeFileSync(DF.allowFile, DF.allowBackup);
       for (const r of DF.files) fs.rmSync(path.join(UPLOADS, r), { force: true });

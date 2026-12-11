@@ -42,9 +42,12 @@ function randomName(ext) {
 }
 
 // Makes a fresh relative path (gallery/<hex>.<ext>) and its absolute twin.
-function newTarget(ext) {
-  const rel = `gallery/${randomName(ext)}`;
-  return { rel, abs: path.join(UPLOADS_DIR, rel) };
+// `sub` puts it in a sub-folder of gallery/ (created on demand).
+function newTarget(ext, sub) {
+  const rel = sub ? `gallery/${sub}/${randomName(ext)}` : `gallery/${randomName(ext)}`;
+  const abs = path.join(UPLOADS_DIR, rel);
+  if (sub) fs.mkdirSync(path.dirname(abs), { recursive: true });
+  return { rel, abs };
 }
 
 function absOf(rel) {
@@ -352,6 +355,120 @@ async function makeShareCopy(displayPath, code) {
   return out.rel;
 }
 
+// ---- Watermark ----
+const WM_OPACITY = 0.13;
+const LOGO_MAX_EDGE = 600;
+
+async function watermarkSettings(db) {
+  const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('gallery_watermark_on', 'gallery_watermark_logo', 'shop_name')").all();
+  const m = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return {
+    on: String(m.gallery_watermark_on == null ? '1' : m.gallery_watermark_on).trim() !== '0',
+    logoRel: String(m.gallery_watermark_logo || '').trim(),
+    shopName: String(m.shop_name || '').trim(),
+  };
+}
+
+function watermarkVersion(s) {
+  return crypto.createHash('sha1').update(`${s.on ? 1 : 0}|${s.logoRel}|${s.shopName}|v1`).digest('hex').slice(0, 12);
+}
+
+// Stores an uploaded logo: at most 600 px on the long edge, PNG with alpha.
+// Returns its relative path. Throws GalleryMediaError BAD_IMAGE when unreadable.
+async function saveWatermarkLogo(inputPath) {
+  const out = newTarget('.png', 'wm');
+  try {
+    await sharp(inputPath).rotate().resize(LOGO_MAX_EDGE, LOGO_MAX_EDGE, { fit: 'inside', withoutEnlargement: true }).ensureAlpha().png().toFile(out.abs);
+  } catch (_e) {
+    removeFiles([out.rel]);
+    throw new GalleryMediaError('BAD_IMAGE', 'Not a readable image');
+  }
+  return out.rel;
+}
+
+// One transparent tile layer the size of the image: the logo or the shop name,
+// repeated and turned -30 degrees, faint.
+async function watermarkLayer(w, h, s) {
+  const tile = Math.max(40, Math.round(Math.min(w, h) / 4));
+  let inner = '';
+  if (s.logoRel && fs.existsSync(absOf(s.logoRel))) {
+    try {
+      const box = Math.round(tile * 0.7);
+      const png = await sharp(absOf(s.logoRel)).resize(box, box, { fit: 'inside', withoutEnlargement: false }).png().toBuffer();
+      const lm = await sharp(png).metadata();
+      const x = Math.round((tile - lm.width) / 2);
+      const y = Math.round((tile - lm.height) / 2);
+      inner = `<image x="${x}" y="${y}" width="${lm.width}" height="${lm.height}" href="data:image/png;base64,${png.toString('base64')}"/>`;
+    } catch (_e) { inner = ''; }
+  }
+  if (!inner && s.shopName) {
+    const fsz = Math.max(10, Math.round(tile * 0.16));
+    inner = `<text x="${tile / 2}" y="${Math.round(tile / 2 + fsz * 0.35)}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-weight="bold" font-size="${fsz}" fill="#ffffff" stroke="#222222" stroke-width="${Math.max(1, Math.round(fsz * 0.08))}" paint-order="stroke">${escapeXml(s.shopName)}</text>`;
+  }
+  if (!inner) return null;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">`
+    + `<defs><pattern id="p" width="${tile}" height="${tile}" patternUnits="userSpaceOnUse" patternTransform="rotate(-30)">${inner}</pattern></defs>`
+    + `<rect x="0" y="0" width="${w}" height="${h}" fill="url(#p)" opacity="${WM_OPACITY}"/></svg>`;
+  return Buffer.from(svg);
+}
+
+// A JPEG under gallery/wm/ the same size as the source. With the switch off, or
+// with neither logo nor shop name, it is a plain re-encode.
+async function makeWatermarked(srcRel, s) {
+  const src = absOf(srcRel);
+  const meta = await sharp(src).metadata();
+  const w = meta.width;
+  const h = meta.height;
+  const out = newTarget('.jpg', 'wm');
+  try {
+    let img = sharp(src);
+    if (s.on) {
+      const layer = await watermarkLayer(w, h, s);
+      if (layer) img = img.composite([{ input: layer, left: 0, top: 0 }]);
+    }
+    await img.jpeg({ quality: 85 }).toFile(out.abs);
+  } catch (e) {
+    removeFiles([out.rel]);
+    throw e;
+  }
+  return out.rel;
+}
+
+// Makes sure the media row has watermarked copies for the current settings.
+// Returns { wm_thumb_path, wm_display_path }, or null when the source is
+// missing or anything fails. Never throws.
+async function ensureMediaWatermarks(db, media, s) {
+  const version = watermarkVersion(s);
+  const made = [];
+  try {
+    if (media.wm_version === version && media.wm_thumb_path && media.wm_display_path
+      && fs.existsSync(absOf(media.wm_thumb_path)) && fs.existsSync(absOf(media.wm_display_path))) {
+      return { wm_thumb_path: media.wm_thumb_path, wm_display_path: media.wm_display_path };
+    }
+    const video = media.kind === 'video';
+    const displaySrc = video ? media.poster_path : media.display_path;
+    const thumbSrc = media.thumb_path || displaySrc;
+    if (!displaySrc || !thumbSrc || !fs.existsSync(absOf(displaySrc)) || !fs.existsSync(absOf(thumbSrc))) return null;
+    const thumb = await makeWatermarked(thumbSrc, s);
+    made.push(thumb);
+    const display = await makeWatermarked(displaySrc, s);
+    made.push(display);
+    const res = await db.prepare('UPDATE gallery_media SET wm_thumb_path = ?, wm_display_path = ?, wm_version = ? WHERE id = ? AND wm_version IS DISTINCT FROM ?')
+      .run(thumb, display, version, media.id, version);
+    if (!res || !res.changes) {
+      // Another request got there first: drop ours and use theirs.
+      removeFiles(made);
+      const row = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE id = ?').get(media.id);
+      return row && row.wm_thumb_path && row.wm_display_path ? { wm_thumb_path: row.wm_thumb_path, wm_display_path: row.wm_display_path } : null;
+    }
+    removeFiles([media.wm_thumb_path, media.wm_display_path].filter((p) => p && p !== thumb && p !== display));
+    return { wm_thumb_path: thumb, wm_display_path: display };
+  } catch (_e) {
+    removeFiles(made);
+    return null;
+  }
+}
+
 // Raw uploads land in tmp/ and are deleted after each request. A crash or a
 // restart mid-upload can leave one behind; this clears any older than maxAgeMs.
 // Returns how many files it removed. Never throws.
@@ -380,6 +497,13 @@ module.exports = {
   processPhoto,
   processVideo,
   makeShareCopy,
+  newTarget,
+  absOf,
+  watermarkSettings,
+  watermarkVersion,
+  saveWatermarkLogo,
+  makeWatermarked,
+  ensureMediaWatermarks,
   freeDiskMb,
   removeFiles,
   removeFilesCounted,

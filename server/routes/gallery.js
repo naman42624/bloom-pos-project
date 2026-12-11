@@ -1,5 +1,6 @@
 const express = require('express');
 const multer = require('multer');
+const sharp = require('sharp');
 const path = require('path');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -996,6 +997,96 @@ router.post('/links/:id/off', authorize(...GALLERY_SELL), async (req, res, next)
     return res.json({ success: true, data: { id: row.id, disabled_at: row.disabled_at } });
   } catch (err) {
     return next(err);
+  }
+});
+
+// ---- Watermark (owner) ----
+const WM_LOGO_MSG = 'Upload a PNG or JPG logo, 5 MB or smaller.';
+const logoUpload = multer({
+  storage,
+  limits: { fileSize: 5 * MB },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase();
+    cb(null, ['.png', '.jpg', '.jpeg'].includes(ext) && ['image/png', 'image/jpeg'].includes(mime));
+  },
+});
+function runLogoMulter(req, res, next) {
+  logoUpload.single('logo')(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) return fail(res, 400, WM_LOGO_MSG);
+    return next(err);
+  });
+}
+let lastPreviewRel = null;
+
+// POST /api/gallery/watermark-logo
+router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, async (req, res, next) => {
+  const tmp = req.file && req.file.path;
+  try {
+    if (!req.file) return fail(res, 400, WM_LOGO_MSG);
+    let format = null;
+    try { format = (await sharp(tmp).metadata()).format; } catch (_e) { format = null; }
+    if (format !== 'png' && format !== 'jpeg') return fail(res, 400, WM_LOGO_MSG);
+    let rel;
+    try { rel = await gm.saveWatermarkLogo(tmp); } catch (e) {
+      if (e instanceof gm.GalleryMediaError) return fail(res, 400, WM_LOGO_MSG);
+      throw e;
+    }
+    const db = await getDb();
+    const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
+    await db.prepare("UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(rel, req.user.id);
+    if (old && old.value && old.value !== rel) gm.removeFiles([old.value]);
+    return res.json({ success: true, data: { logo_url: url(rel) } });
+  } catch (err) {
+    return next(err);
+  } finally {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch (_e) { /* gone */ } }
+  }
+});
+
+// DELETE /api/gallery/watermark-logo
+router.delete('/watermark-logo', authorize('owner'), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
+    await db.prepare("UPDATE settings SET value = '', updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(req.user.id);
+    if (old && old.value) gm.removeFiles([old.value]);
+    return res.json({ success: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/gallery/watermark-preview: the newest photo (or a grey sample)
+// with today's watermark settings. Never cached.
+router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => {
+  let sample = null;
+  try {
+    const db = await getDb();
+    const s = await gm.watermarkSettings(db);
+    const row = await db.prepare(
+      `SELECT m.display_path FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+        WHERE m.kind = 'photo' AND m.display_path IS NOT NULL AND d.deleted_at IS NULL
+        ORDER BY m.id DESC LIMIT 1`
+    ).get();
+    let rel = null;
+    if (row && row.display_path && fs.existsSync(gm.absOf(row.display_path))) {
+      try { rel = await gm.makeWatermarked(row.display_path, s); } catch (_e) { rel = null; }
+    }
+    if (!rel) {
+      sample = gm.newTarget('.jpg', 'wm');
+      await sharp({ create: { width: 800, height: 600, channels: 3, background: { r: 200, g: 200, b: 200 } } }).jpeg({ quality: 85 }).toFile(sample.abs);
+      rel = await gm.makeWatermarked(sample.rel, s);
+    }
+    if (lastPreviewRel) gm.removeFiles([lastPreviewRel]);
+    lastPreviewRel = rel;
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, url: url(rel) });
+  } catch (err) {
+    return next(err);
+  } finally {
+    if (sample) gm.removeFiles([sample.rel]);
   }
 });
 

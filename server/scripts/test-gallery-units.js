@@ -196,7 +196,66 @@ test('normalizeWhatsapp: 10 digits get 91, longer kept, junk is null', () => {
   assert.strictEqual(normalizeWhatsapp('1234567890123456'), null);
 });
 
+const solidJpeg = async (w, h) => {
+  const f = path.join(tmp, `solid-${w}x${h}-${Math.random().toString(16).slice(2)}.jpg`);
+  await sharp({ create: { width: w, height: h, channels: 3, background: { r: 90, g: 140, b: 110 } } }).jpeg({ quality: 90 }).toFile(f);
+  const out = gm.newTarget('.jpg');
+  fs.mkdirSync(path.dirname(out.abs), { recursive: true });
+  fs.copyFileSync(f, out.abs);
+  created.push(out.rel);
+  return out.rel;
+};
+
+test('makeWatermarked keeps size and changes pixels', async () => {
+  const src = await solidJpeg(640, 480);
+  const rel = await gm.makeWatermarked(src, { on: true, logoRel: '', shopName: 'Petal Shop' });
+  created.push(rel);
+  assert(/^gallery\/wm\/[0-9a-f]+\.jpg$/.test(rel), rel);
+  const meta = await sharp(abs(rel)).metadata();
+  assert.strictEqual(meta.width, 640);
+  assert.strictEqual(meta.height, 480);
+  const a = await sharp(abs(src)).raw().toBuffer();
+  const b = await sharp(abs(rel)).raw().toBuffer();
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 7) if (Math.abs(a[i] - b[i]) > 3) diff++;
+  assert(diff > 50, `only ${diff} sampled pixels changed`);
+});
+
+test('makeWatermarked with a logo changes pixels too', async () => {
+  const src = await solidJpeg(640, 480);
+  const logo = gm.newTarget('.png', 'wm');
+  await sharp({ create: { width: 200, height: 100, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 1 } } }).png().toFile(logo.abs);
+  created.push(logo.rel);
+  const rel = await gm.makeWatermarked(src, { on: true, logoRel: logo.rel, shopName: '' });
+  created.push(rel);
+  const a = await sharp(abs(src)).raw().toBuffer();
+  const b = await sharp(abs(rel)).raw().toBuffer();
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 7) if (Math.abs(a[i] - b[i]) > 3) diff++;
+  assert(diff > 50, `only ${diff} sampled pixels changed`);
+});
+
+test('watermarkVersion changes with logo, switch and shop name', () => {
+  const base = { on: true, logoRel: '', shopName: 'A' };
+  const v = gm.watermarkVersion(base);
+  assert(/^[0-9a-f]{12}$/.test(v));
+  assert.strictEqual(gm.watermarkVersion({ ...base }), v);
+  const all = new Set([v, gm.watermarkVersion({ ...base, logoRel: 'gallery/wm/x.png' }), gm.watermarkVersion({ ...base, on: false }), gm.watermarkVersion({ ...base, shopName: 'B' })]);
+  assert.strictEqual(all.size, 4);
+});
+
+test('off means plain copy', async () => {
+  const src = await solidJpeg(640, 480);
+  const rel = await gm.makeWatermarked(src, { on: false, logoRel: '', shopName: 'Petal Shop' });
+  created.push(rel);
+  assert(rel.startsWith('gallery/wm/'));
+  const meta = await sharp(abs(rel)).metadata();
+  assert.strictEqual(meta.width, 640);
+  assert.strictEqual(meta.height, 480);
+});
+
 (async () => {
+  fs.mkdirSync(path.join(gm.GALLERY_DIR, 'wm'), { recursive: true });
   const startFiles = filesInDir();
   let pass = 0;
   for (const [name, fn] of tests) {
