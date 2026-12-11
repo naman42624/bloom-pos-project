@@ -72,7 +72,9 @@ const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, ve
 
 test('E1-E4: asap, labelled, unlabelled item, no date', () => {
   m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
-  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); eq(r('e2').address, ''); // "Address- address" and "Landmark- landmark" echo their headings: placeholders eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); eq(r('e2').address, '');
+  // "Address- address" and "Landmark- landmark" echo their headings: placeholders
+  eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
   m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
   m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
 });
@@ -278,6 +280,75 @@ test('fix round 1: dates with dashes, placeholder echo, midnight on the day, raa
   m(r12.fields, { date: '2026-12-11', time: '23:59', midnight: true, datePassed: true }); ok(r12.warnings.includes('This date has already passed — check it'));
   m(P('today midnight'), { date: '2026-12-09', midnight: true });
   const h = P('raat 12:30'); m(h, { time: '00:30', midnight: false, date: '2026-12-09' }); eq(P('12:30 raat').time, '00:30');
+});
+
+const pw = (words) => ({ ...tz, words, isOwner: true, vendors: [] });
+test('built-in phrase table', () => {
+  for (const [line, label] of [['turant', 'when'], ['jaldi bhejo', 'when'], ['parso', 'when'], ['tonight', 'when'],
+    ['khud le jayenge', 'pickup'], ['takeaway', 'pickup'], ['msg - hbd', 'card'], ['likhna hai - love you', 'card'],
+    ['regards - Amit', 'from'], ['bhejne wala - Amit', 'from'], ['opp city mall', 'landmark'], ['pata - 12 MG road', 'address'],
+    ['cash on delivery 700', 'cod'], ['delivery pe payment 700', 'cod'], ['udhaar', 'pending'], ['baad mein dega', 'pending'],
+    ['baaki 300', 'pickup_pay'], ['payment done', 'paid'], ['gpay done', 'paid'], ['full paid', 'paid'],
+    ['call before', 'note'], ['surprise hai', 'note'], ['ring mat karna', 'note'], ['booking amount 200', 'advance'],
+    ['jitna jaldi ho sake', 'when'], ['fast', 'when'], ['day after tomorrow', 'when'], ['aaj raat', 'when'], ['friday', 'when'],
+    ['shop se le lenge', 'pickup'], ['self pickup', 'pickup'], ['mob - 9876543210', 'phone'], ['rcvr - Ravi', 'receiver'],
+    ['to - Ravi', 'receiver'], ['near - city mall', 'landmark'], ['by - Amit', 'from'], ['add - 12 MG road', 'address'],
+    ['no. - 9876543210', 'phone'], ['token 100', 'advance'], ['credit', 'pending'], ['remaining 400', 'pickup_pay'],
+    ['paid online', 'paid'], ['upi done', 'paid'], ['pay on delivery 500', 'cod'], ['collect cash 500', 'cod'],
+    ['photo bhejna', 'note'], ["don't call", 'note'], ['call karke', 'note'], ['wishes - Happy bday', 'card'],
+    ['get well soon', 'occasion'], ['condolence wreath', 'occasion'], ['occasion - birthday', 'occasion']]) {
+    eq(p.labelLines(line, pw([]))[0].label, label, line);
+  }
+});
+test('everyday words are headings only before a separator or alone', () => {
+  // each line must not take the label its first word would give it as a heading
+  for (const [line, not] of [['Bunch for mom', 'receiver'], ['Near the shop', 'landmark'], ['Name tag ribbon', 'receiver'],
+    ['Dairy milk by Cadbury', 'from'], ['No. of roses 12', 'phone']]) {
+    ok(p.labelLines(line, pw([]))[0].label !== not, line);
+  }
+  eq(P('Bunch for mom').items[0].name, 'Bunch for mom');
+  eq(P('Item - Bunch FOO\nNear the shop').items[0].name, 'Bunch');
+  eq(P('2 bunch by hand').items[0].name, 'bunch by hand');
+});
+test('whole-line notes keep their words', () => {
+  deq(P('Call before delivery\nBunch FOO').notes, ['Call before delivery']);
+  eq(P('Surprise birthday cake FOO').items.length, 1);
+});
+test('occasion words fill occasion', () => {
+  eq(P('Message - Happy bday').occasion, 'birthday'); eq(P('anniversary flowers\nItem bunch').occasion, 'anniversary');
+  eq(P('get well soon').occasion, 'get_well'); eq(P('condolence wreath').occasion, 'sympathy');
+  eq(P('Item bunch').occasion, null); eq(P('wedding shaadi').occasion, null);
+  eq(P('Mother\'s day special\nItem bunch').occasion, 'mothers_day');
+});
+test('paid in full', () => {
+  eq(P('Total 900\npayment done').paidInFull, true); eq(P('Total 900').paidInFull, false);
+  eq(P('Total 900\ngpay done\nBunch').paidInFull, true);
+  const d = P('Total 900\npaid 400'); eq(d.paidInFull, false); eq(d.advance, 400);
+});
+test('item names lose price codes and amounts', () => {
+  deq(P(F.e1).items, [{ name: 'Standing bunch of red and pink flowers with 5 Dairy milk', quantity: 1, price: 650 }]);
+  deq(P(F.e5).items, [{ name: 'Bunch', quantity: 1, price: 500 }]);
+  deq(P(F.e10).items, [{ name: 'Standing bunch', quantity: 1, price: 600 }]);
+});
+test('every part priced -> one line each', () => {
+  deq(P('Item - 3 fruit n nut EE, 8 dairy milk BO').items,
+    [{ name: 'fruit n nut', quantity: 3, price: 55 }, { name: 'dairy milk', quantity: 8, price: 20 }]);
+  eq(P(F.e7).items.length, 1); eq(P(F.e7).items[0].price, 1000);
+  deq(P(F.e12).items, [{ name: 'gajre gypso and pink carnations petals', quantity: 4, price: 450 }]);
+  eq(P('Item - 3 fruit n nut EE, 8 dairy milk BO\nTotal 500').items.length, 1); // total differs from the sum
+});
+test('weekday, parso and urgency words in When', () => {
+  eq(P('parso').date, '2026-12-11'); eq(P('day after tomorrow').date, '2026-12-11');
+  eq(P('friday').date, '2026-12-11'); eq(P('wednesday').date, '2026-12-16'); // today is Wednesday
+  m(P('tonight'), { date: '2026-12-09', time: '22:00' });
+  m(P('turant'), { asap: true, rush: true }); m(P('jitna jaldi ho sake'), { asap: true });
+});
+test('learned words still win over built-in', () => {
+  eq(p.labelLines('turant', pw([{ phrase: 'turant', meaning: 'note' }]))[0].label, 'note');
+  eq(p.labelLines('udhaar', pw([{ phrase: 'udhaar', meaning: 'note' }]))[0].label, 'note');
+});
+test('new labels have names', () => {
+  ok(p.LABELS.includes('paid') && p.LABELS.includes('occasion')); eq(p.LABEL_NAMES.paid, 'Paid in full'); eq(p.LABEL_NAMES.occasion, 'Occasion');
 });
 
 let failed = 0;

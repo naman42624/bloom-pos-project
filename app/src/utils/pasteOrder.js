@@ -41,6 +41,15 @@ export function readMoney(text) {
   return null;
 }
 
+// The item text without its price: the code word (at index codeIdx of the words), "@500/-" and a trailing "500/-".
+function cleanItemName(t, codeIdx) {
+  let toks = t.split(/\s+/).filter(Boolean);
+  if (codeIdx >= 0) toks = toks.filter((_, i) => i !== codeIdx);
+  return toks.join(' ')
+    .replace(/@\s*(?:rs\.?|₹)?\s*\d[\d,]*(?:\s*\/-)?/gi, ' ').replace(/\d[\d,]*\s*\/-/g, ' ')
+    .replace(/(?:^|\s)\*+(?=\s|$)/g, ' ').replace(/\s+/g, ' ').replace(/[\s*,\-–]+$/, '').trim();
+}
+
 // Splits a message into item parts: on new lines, commas (not inside 1,000), and on "and" / "&"
 // only when a quantity follows (so "red and pink flowers" stays together).
 export function itemParts(text) {
@@ -51,7 +60,7 @@ export function itemParts(text) {
     if (!t) continue;
     const qm = t.match(/^(\d+)\s+(?=\D)/);
     const qty = qm ? Number(qm[1]) : null;
-    let unit = null;
+    let unit = null, codeIdx = -1;
     const at = t.match(/@\s*(?:rs\.?|₹)?\s*(\d[\d,]*)/i) || t.match(/(\d[\d,]*)\s*\/-/);
     if (at) unit = num(at[1]);
     else {
@@ -60,10 +69,10 @@ export function itemParts(text) {
       // next to other words (BE happy) is just a word, so neither counts as a code.
       const words = t.split(/\s+/).map((w) => w.replace(/^[*.,!()]+|[*.,!()]+$/g, '')).filter(Boolean);
       const cands = words.map((w, i) => ({ i, c: decodePriceCode(w) })).filter((x) => x.c != null);
-      if (cands.length === 1 && (cands[0].i > 0 || words.length === 1)) unit = cands[0].c;
+      if (cands.length === 1 && (cands[0].i > 0 || words.length === 1)) { unit = cands[0].c; codeIdx = cands[0].i; }
     }
     const value = unit == null ? null : (qty != null ? qty * unit : unit);
-    out.push({ text: t, qty, unit, value });
+    out.push({ text: t, name: cleanItemName(t, codeIdx), qty, unit, value });
   }
   return out;
 }
@@ -91,7 +100,7 @@ function realDay(y, mo, d) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 // Words that may sit next to a bare 10/12 on a line that is still just a date.
-const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send|subah|shaam|dopahar|raat|midnight|between|to)\b/gi;
+const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send|subah|shaam|dopahar|raat|midnight|between|to|tonight|parso|parson|day|after|tomorrow|turant|jaldi|bhejo|next|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi;
 function onlyWhenWordsLeft(rest) {
   return rest.replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, ' ').replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g, ' ')
     .replace(WHEN_FILLER, ' ').replace(/[^a-z0-9]+/gi, '') === '';
@@ -110,7 +119,8 @@ function hourOf(h, ap) {
 const hhmm = (h, min) => (h >= 0 && h <= 23 && min <= 59 ? `${pad(h)}:${pad(min)}` : null);
 const dayBefore = (isoDate) => { const [y, mo, d] = isoDate.split('-').map(Number); return addDays({ y, mo, d }, -1); };
 const TIME_WORDS = [[/\b(?:morning|subah)\b/, '12:00'], [/\b(?:afternoon|dopahar)\b/, '16:00'],
-  [/\b(?:evening|shaam)\b/, '20:00'], [/\b(?:night|raat)\b/, '22:00']];
+  [/\b(?:evening|shaam)\b/, '20:00'], [/\b(?:night|raat|tonight)\b/, '22:00']];
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
 // Reads a delivery date and/or time. The shop date comes from the given time zone, never the device.
 // Returns only the keys found (date, time, asap, midnight, datePassed, badDate) or null. badDate is the text of a
@@ -152,10 +162,19 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
     }
     if (day >= 1 && realDay(year, month, day)) { res.date = iso(year, month, day); if (passed) res.datePassed = true; }
     else res.badDate = found.trim();
-  } else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
-  else if (/\b(today|aaj)\b/.test(low)) res.date = todayIso;
+  } else if (/\bday\s+after\s+(?:tomorrow|tmrw)\b|\bparsons?\b|\bparsoo?n?\b/.test(low)) res.date = addDays(today, 2);
+  else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
+  else if (/\b(today|aaj|tonight)\b/.test(low)) res.date = todayIso;
+  else {
+    // A weekday name means its next coming day (1 to 7 days ahead; the same weekday is next week).
+    const wd = WEEKDAYS.findIndex((w) => new RegExp('\\b' + w + '\\b').test(low));
+    if (wd >= 0) {
+      const dow = new Date(Date.UTC(today.y, today.mo - 1, today.d)).getUTCDay();
+      res.date = addDays(today, ((wd - dow + 6) % 7) + 1);
+    }
+  }
 
-  if (/\b(abhi|asap|urgent|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date && !res.badDate) res.date = todayIso; }
+  if (/\b(abhi|asap|urgent|right now|immediately|turant|jaldi|jitna jaldi ho sake)\b/.test(low) || /^[\s*]*fast[\s.!*]*$/.test(low)) { res.asap = true; if (!res.date && !res.badDate) res.date = todayIso; }
 
   // The words below ("midnight", "before 5", "6-7", "evening") only count on a line that is just
   // date/time words, or one already known to be a When line.
@@ -209,30 +228,53 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
 // ctx = { now, timeZone, words: [{phrase, meaning}], isOwner, vendors: [{id, name}] }
 
 export const LABELS = ['when', 'receiver', 'phone', 'address', 'landmark', 'card', 'from', 'item', 'total', 'advance',
-  'cod', 'pending', 'pickup_pay', 'customer', 'vendor', 'vendor_ref', 'note', 'pickup', 'ignore'];
+  'cod', 'pending', 'pickup_pay', 'customer', 'vendor', 'vendor_ref', 'note', 'pickup', 'paid', 'occasion', 'ignore'];
 const OWNER_ONLY = ['vendor', 'vendor_ref'];
 const MONEY_LABELS = ['total', 'advance', 'cod', 'pending', 'pickup_pay'];
 
 // Built-in heading words: [label, phrases]. Matched case-insensitively at the start of a line.
 const HEADINGS = [
   ['when', ['date', 'time']],
-  ['receiver', ['receiver', 'receiver name', 'name']],
-  ['phone', ['phone', 'mobile', 'number', 'receiver number', 'receiver phn. no.', 'contact']],
-  ['address', ['address', 'receiver address', 'location', 'delivery at']],
-  ['landmark', ['landmark']],
-  ['card', ['message', 'message on card', 'printed message card', 'card']],
-  ['from', ['from', 'sender']],
+  ['receiver', ['receiver', 'receiver name', 'recipient', 'deliver to', 'to', 'for', 'name', 'naam', 'rcvr']],
+  ['phone', ['phone', 'mobile', 'number', 'receiver number', 'receiver phn. no.', 'contact', 'mob', 'ph', 'cont', 'no.', 'whatsapp']],
+  ['address', ['address', 'receiver address', 'location', 'delivery at', 'add', 'addr', 'loc', 'pata', 'deliver at']],
+  ['landmark', ['landmark', 'near', 'opp', 'opposite', 'behind', 'nearby']],
+  ['card', ['message', 'message on card', 'printed message card', 'card', 'msg', 'card message', 'note on card', 'likhna hai', 'wish', 'wishes']],
+  ['from', ['from', 'sender', 'regards', 'by', 'bhejne wala']],
   ['item', ['item', 'items', 'products', 'product']],
   ['total', ['total']],
-  ['advance', ['adv', 'advance']],
-  ['cod', ['cod', 'payment on delivery']],
-  ['pending', ['payment pending', 'note payment pending']],
-  ['pickup_pay', ['payment on pick up', 'payment on pickup']],
+  ['advance', ['adv', 'advance', 'advance paid', 'booking amount', 'token']],
+  ['paid', ['paid', 'full paid', 'payment done', 'paid online', 'gpay done', 'paytm done', 'phonepe done', 'upi done']],
+  ['cod', ['cod', 'payment on delivery', 'cash on delivery', 'pay on delivery', 'delivery pe payment', 'collect cash']],
+  ['pending', ['payment pending', 'note payment pending', 'pending', 'udhaar', 'baad mein dega', 'later payment', 'credit']],
+  ['pickup_pay', ['payment on pick up', 'payment on pickup', 'balance', 'baaki', 'remaining']],
   ['customer', ['customer', 'customer name']],
-  ['pickup', ['self pick', 'self pickup', 'pickup', 'pick up']],
+  ['pickup', ['self pick', 'self pickup', 'pickup', 'pick up', 'khud le jayenge', 'shop se le lenge', 'collect', 'takeaway']],
+  ['occasion', ['occasion']],
+  ['note', ['note', 'instructions', 'ready krke photo bhej dena', 'photo bhejna', 'call before', 'call karke', 'surprise', 'don\'t call', 'ring mat karna']],
 ];
-const BUILT_IN = HEADINGS.flatMap(([label, phrases]) => phrases.map((phrase) => ({ phrase, label, source: 'built-in' })))
-  .sort((a, b) => b.phrase.length - a.phrase.length);
+// Everyday words that are also ordinary text: they count as a heading only before a ":" / "-" or as the whole line,
+// so "Bunch for mom" or "Near the shop" is never read as a heading.
+const STRICT_PHRASES = new Set(['to', 'for', 'name', 'by', 'near', 'add', 'no.']);
+// Note phrases keep the whole line as the note (the words are the note) when the line is short and has no item in it.
+const WHOLE_LINE_NOTES = new Set(['ready krke photo bhej dena', 'photo bhejna', 'call before', 'call karke', 'surprise', 'don\'t call', 'ring mat karna']);
+const BUILT_IN = HEADINGS.flatMap(([label, phrases]) => phrases.map((phrase) => ({
+  phrase, label, source: 'built-in', strict: STRICT_PHRASES.has(phrase), whole: label === 'note' && WHOLE_LINE_NOTES.has(phrase),
+}))).sort((a, b) => b.phrase.length - a.phrase.length);
+
+// When and occasion words are read from the line itself (readWhen / OCCASION_WORDS), not as headings. Listed for the words screen.
+const WHEN_WORDS = ['abhi', 'abhi bhejna', 'turant', 'jaldi', 'urgent', 'asap', 'immediately', 'right now', 'fast', 'jitna jaldi ho sake',
+  'aaj', 'today', 'kal', 'tomorrow', 'parso', 'day after tomorrow', 'tonight', 'aaj raat', 'monday to sunday'];
+// word -> OCCASIONS key (app/src/utils/occasions.js); null = a known occasion with no matching chip.
+const OCCASION_WORDS = [
+  [/\b(?:birthday|b['’]?day|hbd)\b/i, 'birthday'], [/\banniversary\b|\banniv\b/i, 'anniversary'],
+  [/\bvalentine/i, 'valentines'], [/\bmother['’]?s\s+day\b/i, 'mothers_day'],
+  [/\bsympathy\b|\bcondolence\b|\bfuneral\b|\bshraddhanjali\b|\bshradhanjali\b/i, 'sympathy'],
+  [/\bget\s+well\b/i, 'get_well'], [/\bcongrat(?:s|ulations)\b/i, 'congratulations'],
+  [/\bnew\s*born\b|\bnew\s+baby\b/i, 'new_baby'],
+  [/\bfather['’]?s\s+day\b|\bwedding\b|\bshaadi\b|\bengagement\b|\bsagai\b|\bhouse\s*warming\b|\bgriha\s*pravesh\b/i, null],
+];
+const occasionKnown = (t) => OCCASION_WORDS.some(([re]) => re.test(t));
 
 const ITEM_WORDS = new Set(('bunch arrangement bouquet rose roses lily lilly orchid carnation gerbera flower flowers cake '
   + 'chocolate chocolates dairy milk ferrero kitkat balloon balloons foil box basket vase paper wrapping wrap ribbon tag '
@@ -261,7 +303,7 @@ function headingList(ctx) {
     .map((w) => ({ phrase: String(w.phrase).trim().toLowerCase(), label: w.meaning, source: 'learned' }))
     .sort((a, b) => b.phrase.length - a.phrase.length);
   return [...learned, ...BUILT_IN].map((h) => ({ // learned words win
-    ...h, re: new RegExp('^' + escRe(h.phrase).replace(/\s+/g, '\\s*') + '(?:\\s*([:\\-–]+)\\s*|\\s+|$)(.*)$', 'i'),
+    ...h, re: new RegExp('^' + escRe(h.phrase).replace(/\s+/g, '\\s*') + (h.strict ? '(?:\\s*([:\\-–]+)\\s*|$)' : '(?:\\s*([:\\-–]+)\\s*|\\s+|$)') + '(.*)$', 'i'),
   }));
 }
 
@@ -271,7 +313,13 @@ function matchHeading(text, heads) {
   const t = stripStars(text.trim());
   for (const h of heads) {
     const mm = t.match(h.re);
-    if (mm) return { label: h.label, source: h.source, rest: mm[2].trim(), sep: !!mm[1], phrase: h.phrase };
+    if (!mm) continue;
+    const rest = mm[2].trim();
+    if (h.whole) {
+      if (hasDigit(rest) || wordCount(rest) > 3 || hasItemWord(rest)) continue;
+      return { label: h.label, source: h.source, rest: t, sep: false, phrase: h.phrase, whole: true };
+    }
+    return { label: h.label, source: h.source, rest, sep: !!mm[1], phrase: h.phrase };
   }
   return null;
 }
@@ -296,7 +344,9 @@ export function headWord(line) {
 
 // A heading inside a block ends the block when it is clearly a heading
 // ("Location - x", a bare "Address") or a money heading ("Total 1000/-").
-const endsBlock = (h) => h.sep || h.rest === '' || MONEY_LABELS.includes(h.label);
+const endsBlock = (h) => h.sep || h.whole || h.rest === '' || MONEY_LABELS.includes(h.label);
+// Headings that never open a block: the lines after them are not theirs.
+const NO_BLOCK = ['pickup', 'paid', 'occasion'];
 
 // The label a line gets as part of an open block, or null when the block does not take it.
 function blockLine(block, t, ctx) {
@@ -332,7 +382,7 @@ function labelHeadings(raw, ctx) {
     if (h) {
       const label = h.label === 'total' && /@\s*(?:rs\.?|₹)?\s*\d/i.test(h.rest) ? 'item' : h.label;
       put(label, h.source);
-      block = h.rest === '' && label !== 'pickup' ? { label, source: h.source, count: 0 } : null;
+      block = h.rest === '' && !NO_BLOCK.includes(label) ? { label, source: h.source, count: 0 } : null;
       continue;
     }
     block = null;
@@ -350,6 +400,7 @@ function labelByContent(lines, ctx) {
       if (looksLikePhone(t)) line.label = 'phone';
       else if (/^-\s*\S/.test(t) && (last === 'card' || last === 'from') && !hasItemWord(t) && !itemParts(t).some((x) => x.value != null)) line.label = 'from';
       else if (hasItemWord(t)) line.label = 'item';
+      else if (occasionKnown(t) && !hasDigit(t) && wordCount(t) <= 4) line.label = 'occasion';
       else if (readWhen(t, ctx)) line.label = 'when';
       else if (itemParts(t).some((x) => x.value != null)) line.label = 'item';
     }
@@ -362,7 +413,7 @@ function labelReceiverBlock(lines) {
   const zone = [];
   for (const line of lines) {
     if (line.label === null) zone.push(line);
-    else if (!['ignore', 'when'].includes(line.label)) break;
+    else if (!['ignore', 'when', 'occasion'].includes(line.label)) break;
   }
   if (zone.length) {
     const first = zone[0];
@@ -397,13 +448,34 @@ function lineValue(lines, i, heads) {
   if (h && h.label === line.label) {
     v = h.rest;
     // A bare heading, or one repeated as its own value ("Address - address"), is a placeholder: it keeps its label and gives no value.
-    if (v.replace(/\s+/g, ' ').toLowerCase() === h.phrase.replace(/\s+/g, ' ')) v = '';
+    if (!h.whole && v.replace(/\s+/g, ' ').toLowerCase() === h.phrase.replace(/\s+/g, ' ')) v = '';
   } else if (h && h.label === 'total' && line.label === 'item') v = h.rest; // "Total 4 gajre ..." is an item
   if (['item', 'from', 'note'].includes(line.label)) v = v.replace(/^[-•]\s*/, '');
   return trimTail(stripStars(v));
 }
 
 const firstMoney = (vals) => { for (const v of vals) { const n = readMoney(v); if (n != null) return n; } return null; };
+
+// The first occasion named on any line that is not a person, place or phone. Unknown occasions give null.
+const NOT_OCCASION = ['receiver', 'address', 'landmark', 'phone', 'customer', 'vendor', 'vendor_ref', 'from', 'ignore'];
+function readOccasion(lines) {
+  for (const line of lines) {
+    if (NOT_OCCASION.includes(line.label)) continue;
+    for (const [re, key] of OCCASION_WORDS) if (key && re.test(line.text)) return key;
+  }
+  return null;
+}
+
+// Item lines for the order: one per part when every part has its own price and they add up to the order price;
+// otherwise one line with the joined clean text at the order price (null when unknown).
+function orderItems(parts, price) {
+  if (!parts.length) return [];
+  const sum = parts.reduce((a, x) => a + (x.value ?? 0), 0);
+  if (parts.every((x) => x.value != null) && (price == null || price === sum)) {
+    return parts.map((x) => ({ name: x.qty != null ? x.name.replace(/^\d+\s+/, '') : x.name, quantity: x.qty != null ? x.qty : 1, price: x.unit }));
+  }
+  return [{ name: parts.map((x) => x.name).join(', '), quantity: 1, price: price ?? null }];
+}
 
 const PASSED = 'This date has already passed — check it';
 
@@ -485,7 +557,11 @@ export function fieldsFromLines(lines, ctx = {}) {
   if (total != null) { price = total; priceSource = 'total'; }
   else if (partValues.length) { price = partValues.reduce((a, b) => a + b, 0); priceSource = 'parts'; }
 
-  const advance = firstMoney(get('advance'));
+  // "Paid in full" words; a line like "paid 500" is an amount already paid, not the whole order.
+  let paidInFull = false, paidAmount = null;
+  for (const v of get('paid')) { const n = readMoney(v); if (n != null) paidAmount = paidAmount ?? n; else paidInFull = true; }
+  const advance = firstMoney(get('advance')) ?? paidAmount;
+  const occasion = readOccasion(lines);
   const codAmount = firstMoney(get('cod'));
   const pendingAmount = firstMoney(get('pending'));
   const pickupPayAmount = firstMoney(get('pickup_pay'));
@@ -515,7 +591,8 @@ export function fieldsFromLines(lines, ctx = {}) {
 
   const fields = {
     asap, date, time, timeGuessed, fulfilment, fulfilmentGuessed, receiverName, receiverPhone, address,
-    cardMessage: card.join('\n'), itemText: items.join(', '), itemParts: parts, price, priceSource,
+    cardMessage: card.join('\n'), itemText: items.join(', '), itemParts: parts, items: orderItems(parts, price), price, priceSource,
+    paidInFull, occasion,
     rush: asap || starred || !!when.midnight, midnight: !!when.midnight, datePassed: !!when.datePassed,
     senderName, senderPhone, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
     vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: [...whenNotes, ...get('note').filter(Boolean)],
@@ -580,7 +657,7 @@ export const LABEL_NAMES = {
   when: 'When', receiver: 'Receiver', phone: 'Phone', address: 'Address', landmark: 'Landmark',
   card: 'Card message', from: 'From', item: 'Item', total: 'Total', advance: 'Advance',
   cod: 'Collect on delivery', pending: 'Payment pending', pickup_pay: 'Pay at pickup', customer: 'Customer',
-  vendor: 'Vendor', vendor_ref: 'Their order no.', note: 'Note', pickup: 'Pickup', ignore: 'Ignore',
+  vendor: 'Vendor', vendor_ref: 'Their order no.', note: 'Note', pickup: 'Pickup', paid: 'Paid in full', occasion: 'Occasion', ignore: 'Ignore',
 };
 export const OWNER_ONLY_LABELS = [...OWNER_ONLY];
 
@@ -590,7 +667,10 @@ export function labelChoices(isOwner) {
 }
 
 // The built-in heading words, for the read-only list in settings: [{label, phrases}].
-export const BUILT_IN_WORDS = HEADINGS.map(([label, phrases]) => ({ label, phrases: [...phrases] }));
+export const BUILT_IN_WORDS = HEADINGS.map(([label, phrases]) => ({
+  label,
+  phrases: label === 'when' ? [...WHEN_WORDS, ...phrases] : label === 'occasion' ? [...phrases, 'birthday', 'bday', 'hbd', 'anniversary', 'valentine', 'mother\'s day', 'father\'s day', 'wedding', 'shaadi', 'engagement', 'sagai', 'get well', 'congratulations', 'congrats', 'sympathy', 'condolence', 'funeral', 'shraddhanjali', 'new born', 'new baby', 'house warming', 'griha pravesh'] : [...phrases],
+}));
 
 const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
 
