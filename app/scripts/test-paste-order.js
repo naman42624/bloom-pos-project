@@ -296,7 +296,7 @@ test('built-in phrase table', () => {
     ['no. - 9876543210', 'phone'], ['token 100', 'advance'], ['credit', 'pending'], ['remaining 400', 'pickup_pay'],
     ['paid online', 'paid'], ['upi done', 'paid'], ['pay on delivery 500', 'cod'], ['collect cash 500', 'cod'],
     ['photo bhejna', 'note'], ["don't call", 'note'], ['call karke', 'note'], ['wishes - Happy bday', 'card'],
-    ['get well soon', 'occasion'], ['condolence wreath', 'occasion'], ['occasion - birthday', 'occasion']]) {
+    ['occasion - birthday', 'occasion']]) {
     eq(p.labelLines(line, pw([]))[0].label, label, line);
   }
 });
@@ -349,6 +349,34 @@ test('learned words still win over built-in', () => {
 });
 test('new labels have names', () => {
   ok(p.LABELS.includes('paid') && p.LABELS.includes('occasion')); eq(p.LABEL_NAMES.paid, 'Paid in full'); eq(p.LABEL_NAMES.occasion, 'Occasion');
+});
+test('fix round 1: occasion lines keep their normal label and text', () => {
+  for (const line of ['get well soon', 'condolence wreath', 'Royal Wedding Hall']) ok(p.labelLines(line, pw([]))[0].label !== 'occasion', line);
+  eq(P('get well soon').occasion, 'get_well');
+  ok(P('Ravi\nRoyal Wedding Hall, MG road\n9876543210\nBunch FOO').address.includes('Royal Wedding Hall'));
+  const by = p.fieldsFromLines([{ text: 'Happy bday dear', label: 'occasion' }], pw([])).fields;
+  eq(by.occasion, 'birthday'); ok(by.notes.includes('Happy bday dear'));
+});
+test('fix round 1: weekday and tonight words only on date lines', () => {
+  for (const [line, not] of [['Sunday Market Lane', 'when'], ['Parsons Road', 'when'], ['Tonight Club, MG road', 'when'], ['Friday Cafe', 'when']]) {
+    ok(p.labelLines(line, pw([]))[0].label !== not, line);
+  }
+  eq(P('Tonight Club, MG road\n9876543210\nBunch FOO').date, '2026-12-09');
+  { const tc = P('Tonight Club, MG road\n9876543210\nBunch FOO'); ok((tc.receiverName + tc.address).includes('Tonight Club')); }
+  eq(P('friday evening').date, '2026-12-11'); eq(P('Date - Monday').date, '2026-12-14');
+});
+test('fix round 1: price code removed by token', () => {
+  eq(P('Item - Standing bunch * FOO').items[0].name, 'Standing bunch');
+  eq(P('Item - 2 roses * FOO').items[0].name, 'roses');
+});
+test('fix round 1: paid amount equal to the total is paid in full', () => {
+  let x = P('Total 900\npayment done 900'); eq(x.paidInFull, true); eq(x.advance, null);
+  x = P('Bunch FOO\ngpay done 600'); eq(x.paidInFull, true); eq(x.advance, null);
+  x = P('Total 900\npaid 400'); eq(x.paidInFull, false); eq(x.advance, 400);
+});
+test('fix round 1: bare Note heading opens no block', () => {
+  const ls = p.labelLines('Note\nBunch FOO', pw([]));
+  eq(ls[0].label, 'note'); eq(ls[1].label, 'item');
 });
 
 let failed = 0;

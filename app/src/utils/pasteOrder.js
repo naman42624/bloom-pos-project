@@ -42,9 +42,11 @@ export function readMoney(text) {
 }
 
 // The item text without its price: the code word (at index codeIdx of the words), "@500/-" and a trailing "500/-".
-function cleanItemName(t, codeIdx) {
+const bareWord = (w) => w.replace(/^[*.,!()]+|[*.,!()]+$/g, '');
+function cleanItemName(t, codeWord) {
   let toks = t.split(/\s+/).filter(Boolean);
-  if (codeIdx >= 0) toks = toks.filter((_, i) => i !== codeIdx);
+  const at = codeWord ? toks.findIndex((w) => bareWord(w) === codeWord) : -1;
+  if (at >= 0) toks = toks.filter((_, i) => i !== at);
   return toks.join(' ')
     .replace(/@\s*(?:rs\.?|₹)?\s*\d[\d,]*(?:\s*\/-)?/gi, ' ').replace(/\d[\d,]*\s*\/-/g, ' ')
     .replace(/(?:^|\s)\*+(?=\s|$)/g, ' ').replace(/\s+/g, ' ').replace(/[\s*,\-–]+$/, '').trim();
@@ -60,7 +62,7 @@ export function itemParts(text) {
     if (!t) continue;
     const qm = t.match(/^(\d+)\s+(?=\D)/);
     const qty = qm ? Number(qm[1]) : null;
-    let unit = null, codeIdx = -1;
+    let unit = null, codeWord = null;
     const at = t.match(/@\s*(?:rs\.?|₹)?\s*(\d[\d,]*)/i) || t.match(/(\d[\d,]*)\s*\/-/);
     if (at) unit = num(at[1]);
     else {
@@ -69,10 +71,10 @@ export function itemParts(text) {
       // next to other words (BE happy) is just a word, so neither counts as a code.
       const words = t.split(/\s+/).map((w) => w.replace(/^[*.,!()]+|[*.,!()]+$/g, '')).filter(Boolean);
       const cands = words.map((w, i) => ({ i, c: decodePriceCode(w) })).filter((x) => x.c != null);
-      if (cands.length === 1 && (cands[0].i > 0 || words.length === 1)) { unit = cands[0].c; codeIdx = cands[0].i; }
+      if (cands.length === 1 && (cands[0].i > 0 || words.length === 1)) { unit = cands[0].c; codeWord = words[cands[0].i]; }
     }
     const value = unit == null ? null : (qty != null ? qty * unit : unit);
-    out.push({ text: t, name: cleanItemName(t, codeIdx), qty, unit, value });
+    out.push({ text: t, name: cleanItemName(t, codeWord), qty, unit, value });
   }
   return out;
 }
@@ -152,6 +154,8 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
     day = Number(mm[1]); month = Number(mm[2]); found = mm[0]; // 10-12-2026 is a date, never a time range
   }
   if (found) t = t.replace(found, ' ');
+  // Weekday, parso, tonight and the words below only count on a line of just date/time words, or one known to be When.
+  const wordy = lenient || pureWhen(t);
 
   if (found) {
     let year = today.y, passed = false;
@@ -162,13 +166,13 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
     }
     if (day >= 1 && realDay(year, month, day)) { res.date = iso(year, month, day); if (passed) res.datePassed = true; }
     else res.badDate = found.trim();
-  } else if (/\bday\s+after\s+(?:tomorrow|tmrw)\b|\bparsons?\b|\bparsoo?n?\b/.test(low)) res.date = addDays(today, 2);
+  } else if (wordy && /\bday\s+after\s+(?:tomorrow|tmrw)\b|\bparsoo?n?\b/.test(low)) res.date = addDays(today, 2);
   else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
-  else if (/\b(today|aaj|tonight)\b/.test(low)) res.date = todayIso;
+  else if (/\b(today|aaj)\b/.test(low) || (wordy && /\btonight\b/.test(low))) res.date = todayIso;
   else {
     // A weekday name means its next coming day (1 to 7 days ahead; the same weekday is next week).
     const wd = WEEKDAYS.findIndex((w) => new RegExp('\\b' + w + '\\b').test(low));
-    if (wd >= 0) {
+    if (wd >= 0 && wordy) {
       const dow = new Date(Date.UTC(today.y, today.mo - 1, today.d)).getUTCDay();
       res.date = addDays(today, ((wd - dow + 6) % 7) + 1);
     }
@@ -178,7 +182,6 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
 
   // The words below ("midnight", "before 5", "6-7", "evening") only count on a line that is just
   // date/time words, or one already known to be a When line.
-  const wordy = lenient || pureWhen(t);
   const lowT = t.toLowerCase();
 
   // Midnight: 23:59 on the night before the date (tonight when there is no date).
@@ -264,7 +267,7 @@ const BUILT_IN = HEADINGS.flatMap(([label, phrases]) => phrases.map((phrase) => 
 
 // When and occasion words are read from the line itself (readWhen / OCCASION_WORDS), not as headings. Listed for the words screen.
 const WHEN_WORDS = ['abhi', 'abhi bhejna', 'turant', 'jaldi', 'urgent', 'asap', 'immediately', 'right now', 'fast', 'jitna jaldi ho sake',
-  'aaj', 'today', 'kal', 'tomorrow', 'parso', 'day after tomorrow', 'tonight', 'aaj raat', 'monday to sunday'];
+  'aaj', 'today', 'kal', 'tomorrow', 'parso', 'day after tomorrow', 'tonight', 'aaj raat', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 // word -> OCCASIONS key (app/src/utils/occasions.js); null = a known occasion with no matching chip.
 const OCCASION_WORDS = [
   [/\b(?:birthday|b['’]?day|hbd)\b/i, 'birthday'], [/\banniversary\b|\banniv\b/i, 'anniversary'],
@@ -274,7 +277,6 @@ const OCCASION_WORDS = [
   [/\bnew\s*born\b|\bnew\s+baby\b/i, 'new_baby'],
   [/\bfather['’]?s\s+day\b|\bwedding\b|\bshaadi\b|\bengagement\b|\bsagai\b|\bhouse\s*warming\b|\bgriha\s*pravesh\b/i, null],
 ];
-const occasionKnown = (t) => OCCASION_WORDS.some(([re]) => re.test(t));
 
 const ITEM_WORDS = new Set(('bunch arrangement bouquet rose roses lily lilly orchid carnation gerbera flower flowers cake '
   + 'chocolate chocolates dairy milk ferrero kitkat balloon balloons foil box basket vase paper wrapping wrap ribbon tag '
@@ -346,7 +348,7 @@ export function headWord(line) {
 // ("Location - x", a bare "Address") or a money heading ("Total 1000/-").
 const endsBlock = (h) => h.sep || h.whole || h.rest === '' || MONEY_LABELS.includes(h.label);
 // Headings that never open a block: the lines after them are not theirs.
-const NO_BLOCK = ['pickup', 'paid', 'occasion'];
+const NO_BLOCK = ['pickup', 'paid', 'occasion', 'note'];
 
 // The label a line gets as part of an open block, or null when the block does not take it.
 function blockLine(block, t, ctx) {
@@ -400,7 +402,6 @@ function labelByContent(lines, ctx) {
       if (looksLikePhone(t)) line.label = 'phone';
       else if (/^-\s*\S/.test(t) && (last === 'card' || last === 'from') && !hasItemWord(t) && !itemParts(t).some((x) => x.value != null)) line.label = 'from';
       else if (hasItemWord(t)) line.label = 'item';
-      else if (occasionKnown(t) && !hasDigit(t) && wordCount(t) <= 4) line.label = 'occasion';
       else if (readWhen(t, ctx)) line.label = 'when';
       else if (itemParts(t).some((x) => x.value != null)) line.label = 'item';
     }
@@ -457,10 +458,12 @@ function lineValue(lines, i, heads) {
 const firstMoney = (vals) => { for (const v of vals) { const n = readMoney(v); if (n != null) return n; } return null; };
 
 // The first occasion named on any line that is not a person, place or phone. Unknown occasions give null.
-const NOT_OCCASION = ['receiver', 'address', 'landmark', 'phone', 'customer', 'vendor', 'vendor_ref', 'from', 'ignore'];
+const NOT_OCCASION = ['landmark', 'phone', 'customer', 'vendor', 'vendor_ref', 'from', 'ignore'];
 function readOccasion(lines) {
   for (const line of lines) {
     if (NOT_OCCASION.includes(line.label)) continue;
+    // A guessed receiver or address line counts only when it is short and has no digit (it may be "get well soon").
+    if (['receiver', 'address'].includes(line.label) && (hasDigit(line.text) || wordCount(line.text.trim()) > 4)) continue;
     for (const [re, key] of OCCASION_WORDS) if (key && re.test(line.text)) return key;
   }
   return null;
@@ -560,7 +563,8 @@ export function fieldsFromLines(lines, ctx = {}) {
   // "Paid in full" words; a line like "paid 500" is an amount already paid, not the whole order.
   let paidInFull = false, paidAmount = null;
   for (const v of get('paid')) { const n = readMoney(v); if (n != null) paidAmount = paidAmount ?? n; else paidInFull = true; }
-  const advance = firstMoney(get('advance')) ?? paidAmount;
+  const advance = firstMoney(get('advance')) ?? (paidAmount != null && paidAmount === price ? null : paidAmount);
+  if (paidAmount != null && paidAmount === price) paidInFull = true;
   const occasion = readOccasion(lines);
   const codAmount = firstMoney(get('cod'));
   const pendingAmount = firstMoney(get('pending'));
@@ -595,7 +599,7 @@ export function fieldsFromLines(lines, ctx = {}) {
     paidInFull, occasion,
     rush: asap || starred || !!when.midnight, midnight: !!when.midnight, datePassed: !!when.datePassed,
     senderName, senderPhone, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
-    vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: [...whenNotes, ...get('note').filter(Boolean)],
+    vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: [...whenNotes, ...get('note').filter(Boolean), ...get('occasion').filter(Boolean)],
   };
   return { fields, warnings };
 }
