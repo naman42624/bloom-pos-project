@@ -839,6 +839,8 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       return fail(res, 400, 'Pick 1 to 30 designs to share.');
     }
     const db = await getDb();
+    const wmSettings = await gm.watermarkSettings(db);
+    const version = gm.watermarkVersion(wmSettings);
     const out = [];
     const seen = new Set();
     for (const id of raw) {
@@ -856,8 +858,6 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
         continue;
       }
       // display -> watermark -> code stamp. Rebuilt when the watermark settings changed.
-      const wmSettings = await gm.watermarkSettings(db);
-      const version = gm.watermarkVersion(wmSettings);
       const wm = await gm.ensureMediaWatermarks(db, cover, wmSettings);
       if (!wm) { seen.delete(d.id); continue; }
       let rel = cover.share_path;
@@ -1099,6 +1099,7 @@ router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, asy
     const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
     await db.prepare("UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(rel, req.user.id);
     if (old && old.value && old.value !== rel) gm.removeFiles([old.value]);
+    gm.startWatermarkBackfill(getDb);
     return res.json({ success: true, data: { logo_url: url(rel) } });
   } catch (err) {
     return next(err);
@@ -1114,6 +1115,7 @@ router.delete('/watermark-logo', authorize('owner'), async (req, res, next) => {
     const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
     await db.prepare("UPDATE settings SET value = '', updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(req.user.id);
     if (old && old.value) gm.removeFiles([old.value]);
+    gm.startWatermarkBackfill(getDb);
     return res.json({ success: true });
   } catch (err) {
     return next(err);

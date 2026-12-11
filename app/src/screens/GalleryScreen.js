@@ -12,7 +12,7 @@ import GalleryLinkSheet from '../components/GalleryLinkSheet';
 import GalleryTagSheet from '../components/GalleryTagSheet';
 import GalleryChoiceSheet from '../components/GalleryChoiceSheet';
 import ShareReadySheet from '../components/ShareReadySheet';
-import { prepareWebByIds, shareNativeByIds, buildShowItems } from '../utils/galleryShare';
+import { prepareWebByIds, shareNativeByIds } from '../utils/galleryShare';
 import { titleFromView } from '../utils/galleryLinks';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
@@ -208,21 +208,10 @@ export default function GalleryScreen({ navigation, route }) {
 
   const onMakeLink = () => setLinkSheet(true);
 
-  const onShowCustomer = async () => {
-    if (busyRef.current || selected.size === 0) return;
-    busyRef.current = true;
-    setWorking('Opening...');
-    try {
-      const rows = items.filter((d) => selected.has(d.id));
-      const shown = await buildShowItems(api, rows);
-      if (shown.length === 0) { showAlert('Nothing to show', 'These designs have no photo yet.'); return; }
-      navigation.navigate('GalleryShow', { items: shown });
-    } catch (e) {
-      showAlert("Couldn't open", (e && e.message) || 'Check the connection and try again.');
-    } finally {
-      busyRef.current = false;
-      setWorking('');
-    }
+  // Only the design ids go on: the customer screen fetches watermarked pictures itself.
+  const onShowCustomer = () => {
+    if (selected.size === 0) return;
+    navigation.navigate('GalleryShow', { designIds: items.filter((d) => selected.has(d.id)).map((d) => d.id) });
   };
 
   const typeName = (types.find((t) => t.id === typeId) || {}).name;

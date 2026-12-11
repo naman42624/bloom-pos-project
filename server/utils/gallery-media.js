@@ -477,6 +477,44 @@ async function ensureMediaWatermarks(db, media, s) {
   }
 }
 
+// Rebuilds watermarked copies for every photo that is out of date, oldest
+// first, one at a time, in small pages. Never throws. A newer run (started
+// after a setting change) makes an older one stop early.
+let backfillRun = 0;
+async function backfillWatermarks(db) {
+  backfillRun += 1;
+  const mine = backfillRun;
+  let done = 0;
+  try {
+    const s = await watermarkSettings(db);
+    const version = watermarkVersion(s);
+    let lastId = 0;
+    for (;;) {
+      if (mine !== backfillRun) break;
+      const rows = await db.prepare(
+        `SELECT m.* FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+          WHERE d.deleted_at IS NULL AND m.id > ? AND m.wm_version IS DISTINCT FROM ?
+          ORDER BY m.id LIMIT 20`
+      ).all(lastId, version);
+      if (!rows.length) break;
+      for (const m of rows) {
+        if (mine !== backfillRun) return done;
+        lastId = m.id;
+        if (await ensureMediaWatermarks(db, m, s)) done += 1;
+      }
+    }
+  } catch (_e) { /* a later run or the next view will retry */ }
+  return done;
+}
+
+// Fire and forget: used after a settings change and at boot.
+function startWatermarkBackfill(getDbFn, delayMs = 0) {
+  const t = setTimeout(() => {
+    Promise.resolve().then(() => getDbFn()).then((db) => backfillWatermarks(db)).catch(() => {});
+  }, delayMs);
+  if (t.unref) t.unref();
+}
+
 // Runs fn over items with at most `limit` in flight; results keep item order.
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
@@ -527,6 +565,8 @@ module.exports = {
   saveWatermarkLogo,
   makeWatermarked,
   ensureMediaWatermarks,
+  backfillWatermarks,
+  startWatermarkBackfill,
   mapLimit,
   freeDiskMb,
   removeFiles,

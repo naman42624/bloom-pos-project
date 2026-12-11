@@ -1,18 +1,56 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  View, Text, StyleSheet, FlatList, TouchableOpacity, Image, Linking, Platform, useWindowDimensions, StatusBar,
+  View, Text, StyleSheet, FlatList, TouchableOpacity, Image, Linking, Platform, useWindowDimensions, StatusBar, ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { mediaUrl } from '../utils/gallery';
+import api from '../services/api';
 
-// Show customer: full-screen, black, swipe through designs. It is given only
-// [{ code, kind, url, poster }], so there is no price here to show.
+const LOAD_ERROR = "Couldn't load the pictures. Check the internet and try again.";
+
+// One slide per picture, built only from what the server's customer view sent back.
+function toSlides(designs) {
+  const out = [];
+  (designs || []).forEach((d) => {
+    (d.media || []).forEach((m) => {
+      if (m.kind === 'video') {
+        if (m.video_url) out.push({ code: d.code, kind: 'video', url: m.video_url, poster: m.poster_url || m.display_url || null });
+      } else if (m.display_url) {
+        out.push({ code: d.code, kind: 'photo', url: m.display_url, poster: null });
+      }
+    });
+  });
+  return out;
+}
+
+// Show customer: full-screen, black, swipe through designs. The screen is given
+// only design ids. Every picture comes from the server's customer view, which
+// sends watermarked copies and no price, so a clean file can never be shown here.
 export default function GalleryShowScreen({ navigation, route }) {
-  const items = (route.params && route.params.items) || [];
+  const designIds = (route.params && route.params.designIds) || [];
+  const idsKey = designIds.join(',');
+  const [items, setItems] = useState([]);
+  const [status, setStatus] = useState('loading'); // loading | ready | empty | error
   const { width, height } = useWindowDimensions();
   const [index, setIndex] = useState(0);
   const listRef = useRef(null);
+
+  const load = useCallback(async () => {
+    setStatus('loading');
+    try {
+      const res = await api.galleryCustomerView(idsKey ? idsKey.split(',').map(Number) : []);
+      const slides = toSlides(res && res.designs);
+      setItems(slides);
+      setIndex(0);
+      setStatus(slides.length ? 'ready' : 'empty');
+    } catch (_e) {
+      setItems([]);
+      setStatus('error');
+    }
+  }, [idsKey]);
+
+  useEffect(() => { load(); }, [load]);
 
   const goTo = (i) => {
     if (i < 0 || i >= items.length) return;
@@ -72,6 +110,20 @@ export default function GalleryShowScreen({ navigation, route }) {
           ) : null}
         </>
       ) : null}
+      {status !== 'ready' ? (
+        <View style={styles.center} pointerEvents="box-none">
+          {status === 'loading' ? <ActivityIndicator size="large" color={Colors.white} accessibilityLabel="Loading pictures" /> : null}
+          {status === 'error' ? (
+            <>
+              <Text style={styles.message} accessibilityLiveRegion="polite">{LOAD_ERROR}</Text>
+              <TouchableOpacity onPress={load} accessibilityRole="button" accessibilityLabel="Try again" style={styles.retry}>
+                <Text style={styles.doneText}>Try again</Text>
+              </TouchableOpacity>
+            </>
+          ) : null}
+          {status === 'empty' ? <Text style={styles.message}>These designs have no photo yet.</Text> : null}
+        </View>
+      ) : null}
       <View style={styles.topBar} pointerEvents="box-none">
         <Text style={styles.counter}>{items.length ? `${index + 1} of ${items.length}` : ''}</Text>
         <TouchableOpacity onPress={() => navigation.goBack()} accessibilityRole="button" accessibilityLabel="Done" style={styles.done}>
@@ -84,6 +136,9 @@ export default function GalleryShowScreen({ navigation, route }) {
 
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: Colors.black },
+  center: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: Spacing.lg },
+  message: { fontSize: FontSize.xl, color: Colors.white, textAlign: 'center', marginBottom: Spacing.lg },
+  retry: { minHeight: 52, minWidth: 140, paddingHorizontal: Spacing.lg, borderRadius: BorderRadius.full, backgroundColor: 'rgba(255,255,255,0.22)', alignItems: 'center', justifyContent: 'center' },
   fill: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   codeWrap: { position: 'absolute', left: 0, right: 0, bottom: Spacing.xl, alignItems: 'center' },
   code: { fontSize: 44, fontWeight: '800', color: Colors.white, letterSpacing: 1, textShadowColor: 'rgba(0,0,0,0.8)', textShadowRadius: 8 },

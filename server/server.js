@@ -262,6 +262,9 @@ httpServer.listen(PORT, () => {
   // Staff pay account: payday reminders to the owner, once at boot then hourly (after 08:00 shop time)
   require('./utils/pay-reminders').schedulePayReminders(getAsyncDb);
 
+  // Gallery: build watermarked copies for photos that have none yet, 30 s after boot
+  require('./utils/gallery-media').startWatermarkBackfill(getAsyncDb, 30 * 1000);
+
   // Spare bill numbers: reserve ended shop days after 00:30, remind after 09:00 (every 30 minutes)
   require('./utils/bill-spares').scheduleBillSpares(getAsyncDb);
 

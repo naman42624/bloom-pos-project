@@ -1599,6 +1599,45 @@ check('watermark: ensureMediaWatermarks builds copies, reuses them, rebuilds on 
   WM.files.push(fin2.wm_thumb_path, fin2.wm_display_path);
 });
 
+check('watermark: backfillWatermarks leaves every live photo on the current version', async () => {
+  await wmBackup();
+  const db = await getDb();
+  const owner = await ownerToken();
+  U.staff = U.staff || await makeUser('counter_staff', `98999${String(runTag).padStart(5, '0')}`);
+  const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
+  const r = track(await upload(U.staff, await jpeg(700, 500, runTag + 779, 'horiz'), 'bf.jpg', 'image/jpeg', { type_id: String(tr.id) }));
+  assert(r.status === 201, `upload ${r.status}`);
+  // a switch change makes every stored copy out of date
+  const off = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '0' } });
+  assert(off.status === 200, `switch ${off.status}`);
+  const s = await gm.watermarkSettings(db);
+  const version = gm.watermarkVersion(s);
+  const done = await gm.backfillWatermarks(db);
+  // a row whose source is missing or not a real picture cannot be built, so it is left out
+  const left = await db.prepare(
+    `SELECT m.kind, m.display_path, m.thumb_path, m.poster_path FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+      WHERE d.deleted_at IS NULL AND m.wm_version IS DISTINCT FROM ?`
+  ).all(version);
+  const buildable = [];
+  for (const m of left) {
+    const src = m.kind === 'video' ? m.poster_path : m.display_path;
+    try {
+      await sharp(path.join(UPLOADS, src)).metadata();
+      await sharp(path.join(UPLOADS, m.thumb_path || src)).metadata();
+      buildable.push(m);
+    } catch (_e) { /* a file that is not a real picture cannot be built */ }
+  }
+  assert(buildable.length === 0, `${buildable.length} buildable photos still out of date (rebuilt ${done})`);
+  const mine = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').get(r.data.design.id);
+  assert(mine.wm_display_path && fs.existsSync(path.join(UPLOADS, mine.wm_display_path)), 'copy missing on disk');
+  // a second call has nothing left to do
+  assert((await gm.backfillWatermarks(db)) === 0, 'second run should rebuild nothing');
+  await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: WM.backup.gallery_watermark_on } });
+  await gm.backfillWatermarks(db);
+  const fin = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').get(r.data.design.id);
+  WM.files.push(fin.wm_thumb_path, fin.wm_display_path);
+});
+
 check('watermark: manager and counter staff cannot change it', async () => {
   await editFixtures();
   const png = await sharp({ create: { width: 50, height: 50, channels: 4, background: { r: 1, g: 2, b: 3, alpha: 1 } } }).png().toBuffer();

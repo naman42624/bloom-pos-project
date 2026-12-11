@@ -203,21 +203,6 @@ test('titleFromView and whatsappLinkUrl', () => {
   assert.strictEqual(gl.titleFromView(undefined, [], 9), '9 designs');
   assert.strictEqual(gl.whatsappLinkUrl('https://a.b/g/x'), 'https://wa.me/?text=https%3A%2F%2Fa.b%2Fg%2Fx');
 });
-atest('buildShowItems returns only code, kind, url, poster (no price leaks)', async () => {
-  const rows = [
-    { id: 1, code: 'TR-1', price_min: 500, cover: { kind: 'photo', thumb_url: '/t.jpg', display_url: '/d.jpg' } },
-    { id: 2, code: 'CR-2', cover: { kind: 'video', display_url: '/p.jpg' } },
-    { id: 3, code: 'OT-3', cover: null },
-  ];
-  const api = { galleryDesign: async () => ({ data: { price: { min: 1 }, media: [{ kind: 'video', video_url: '/v.mp4', poster_url: '/p2.jpg' }] } }) };
-  const r = await sh.buildShowItems(api, rows);
-  assert.deepStrictEqual(r, [
-    { code: 'TR-1', kind: 'photo', url: '/d.jpg', poster: null },
-    { code: 'CR-2', kind: 'video', url: '/v.mp4', poster: '/p2.jpg' },
-  ]);
-  assert.ok(!JSON.stringify(r).includes('price'));
-});
-
 const gline = loadModule(path.join(__dirname, '../src/utils/galleryLine.js'));
 const sal = loadModule(path.join(__dirname, '../src/utils/scanAddLine.js'));
 test('galleryLine names the line, leaves the price empty and keeps the id', () => {

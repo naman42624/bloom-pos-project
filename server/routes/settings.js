@@ -311,6 +311,11 @@ router.put(
       });
       tx();
 
+      // The watermark text or switch changed: rebuild the customer copies in the background
+      if ('gallery_watermark_on' in settings || 'shop_name' in settings) {
+        require('../utils/gallery-media').startWatermarkBackfill(getAsyncDb);
+      }
+
       // Clear timezone cache if timezone was updated
       if ('timezone' in settings) {
         clearTimezoneCache();
