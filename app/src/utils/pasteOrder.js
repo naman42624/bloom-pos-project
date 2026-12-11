@@ -91,11 +91,26 @@ function realDay(y, mo, d) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 // Words that may sit next to a bare 10/12 on a line that is still just a date.
-const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send)\b/gi;
+const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send|subah|shaam|dopahar|raat|midnight|between|to)\b/gi;
 function onlyWhenWordsLeft(rest) {
   return rest.replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, ' ').replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g, ' ')
     .replace(WHEN_FILLER, ' ').replace(/[^a-z0-9]+/gi, '') === '';
 }
+
+// True when the text is only date/time words and numbers ("evening 6-7", "kal shaam 6 baje").
+// Time words need this unless the line already reads as When, so "Night market road" stays an address.
+function pureWhen(rest) {
+  return onlyWhenWordsLeft(rest.replace(/\d+(?:st|nd|rd|th)?/gi, ' '));
+}
+// Hour as written plus an optional am/pm to 24 h; a bare 1-8 is pm, 9-11 am, 12 noon (ruling P1).
+function hourOf(h, ap) {
+  if (ap) return ap === 'pm' ? (h < 12 ? h + 12 : h) : (h === 12 ? 0 : h);
+  return h >= 1 && h <= 8 ? h + 12 : h;
+}
+const hhmm = (h, min) => (h >= 0 && h <= 23 && min <= 59 ? `${pad(h)}:${pad(min)}` : null);
+const dayBefore = (isoDate) => { const [y, mo, d] = isoDate.split('-').map(Number); return addDays({ y, mo, d }, -1); };
+const TIME_WORDS = [[/\b(?:morning|subah)\b/, '12:00'], [/\b(?:afternoon|dopahar)\b/, '16:00'],
+  [/\b(?:evening|shaam)\b/, '20:00'], [/\b(?:night|raat)\b/, '22:00']];
 
 // Reads a delivery date and/or time. The shop date comes from the given time zone, never the device.
 // Returns only the keys found (date, time, asap, badDate) or null. badDate is the text of a date that
@@ -121,21 +136,59 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
   if (found) t = t.replace(found, ' ');
 
   if (found) {
-    let year = today.y;
-    if (iso(year, month, day) < todayIso) year += 1;
-    if (day >= 1 && realDay(year, month, day)) res.date = iso(year, month, day);
+    let year = today.y, passed = false;
+    if (iso(year, month, day) < todayIso) {
+      // Up to 31 days ago the date is read as this year and flagged; older ones mean next year.
+      const ago = (Date.UTC(today.y, today.mo - 1, today.d) - Date.UTC(year, month - 1, day)) / 86400000;
+      if (ago <= 31) passed = true; else year += 1;
+    }
+    if (day >= 1 && realDay(year, month, day)) { res.date = iso(year, month, day); if (passed) res.datePassed = true; }
     else res.badDate = found.trim();
   } else if (/\b(tomorrow|tmrw|tomorow|kal)\b/.test(low)) res.date = addDays(today, 1);
   else if (/\b(today|aaj)\b/.test(low)) res.date = todayIso;
 
   if (/\b(abhi|asap|urgent|right now|immediately)\b/.test(low)) { res.asap = true; if (!res.date && !res.badDate) res.date = todayIso; }
 
-  const tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
-  if (tm) {
-    let h = Number(tm[1]); const min = tm[2] ? Number(tm[2]) : 0; const ap = tm[3] && tm[3].toLowerCase();
-    if (ap && h >= 1 && h <= 12) { if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; res.time = `${pad(h)}:${pad(min)}`; }
-    else if (!ap) res.time = `${pad(h)}:${pad(min)}`;
+  // The words below ("midnight", "before 5", "6-7", "evening") only count on a line that is just
+  // date/time words, or one already known to be a When line.
+  const wordy = lenient || pureWhen(t);
+  const lowT = t.toLowerCase();
+
+  // Midnight: 23:59 on the night before the date (tonight when there is no date).
+  if (wordy && /\bmidnight\b|\b12\s*baje\s*raat\b|\braat\s*12\b/.test(lowT)) {
+    let d = res.date || null;
+    const ord = !d && lowT.match(/\b(\d{1,2})(?:st|nd|rd|th)\b/);
+    if (ord) { // "12th midnight": the next 12th, this month if it has not passed
+      let mo = today.mo, y = today.y;
+      if (iso(y, mo, Number(ord[1])) < todayIso) { mo += 1; if (mo > 12) { mo = 1; y += 1; } }
+      if (realDay(y, mo, Number(ord[1]))) d = iso(y, mo, Number(ord[1]));
+    }
+    res.date = d && d !== todayIso ? dayBefore(d) : todayIso;
+    res.time = '23:59'; res.midnight = true;
+    return res;
   }
+
+  let hm = null;
+  const before = wordy && (lowT.match(/\b(?:before|till|until)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/)
+    || lowT.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*tak\b/));
+  const range = wordy && !before && lowT.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:-|–|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/);
+  if (before) hm = hhmm(hourOf(Number(before[1]), before[3]), before[2] ? Number(before[2]) : 0);
+  else if (range) { // a range gives the later time
+    const ap = range[6] || range[3];
+    hm = hhmm(hourOf(Number(range[4]), ap), range[5] ? Number(range[5]) : 0);
+  } else {
+    const tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) || t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+    if (tm) {
+      let h = Number(tm[1]); const min = tm[2] ? Number(tm[2]) : 0; const ap = tm[3] && tm[3].toLowerCase();
+      if (ap && h >= 1 && h <= 12) { if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; hm = `${pad(h)}:${pad(min)}`; }
+      else if (!ap) hm = `${pad(h)}:${pad(min)}`;
+    } else if (wordy) {
+      const bj = lowT.match(/\b(\d{1,2})(?::(\d{2}))?\s*baje\b/);
+      if (bj) hm = hhmm(hourOf(Number(bj[1]), null), bj[2] ? Number(bj[2]) : 0);
+      else for (const [re, at] of TIME_WORDS) if (re.test(lowT)) { hm = at; break; }
+    }
+  }
+  if (hm) res.time = hm;
   return Object.keys(res).length ? res : null;
 }
 
@@ -283,7 +336,7 @@ function labelByContent(lines, ctx) {
     const t = line.text.trim();
     if (line.label === null) {
       if (looksLikePhone(t)) line.label = 'phone';
-      else if (/^-\s*\S/.test(t) && (last === 'card' || last === 'from') && !hasItemWord(t)) line.label = 'from';
+      else if (/^-\s*\S/.test(t) && (last === 'card' || last === 'from') && !hasItemWord(t) && !itemParts(t).some((x) => x.value != null)) line.label = 'from';
       else if (hasItemWord(t)) line.label = 'item';
       else if (readWhen(t, ctx)) line.label = 'when';
       else if (itemParts(t).some((x) => x.value != null)) line.label = 'item';
@@ -331,15 +384,15 @@ function lineValue(lines, i, heads) {
   let v = t;
   if (h && h.label === line.label) {
     v = h.rest;
-    // "Customer name" right before "Delivery at" is the customer's name, not a heading.
-    const next = lines[i + 1];
-    if (v === '' && !h.sep && line.label === 'customer' && (!next || next.label !== 'customer')) v = t;
+    // A bare heading ('Receiver name', 'Customer name') is a placeholder: it keeps its label and gives no value.
   } else if (h && h.label === 'total' && line.label === 'item') v = h.rest; // "Total 4 gajre ..." is an item
   if (['item', 'from', 'note'].includes(line.label)) v = v.replace(/^[-•]\s*/, '');
   return trimTail(stripStars(v));
 }
 
 const firstMoney = (vals) => { for (const v of vals) { const n = readMoney(v); if (n != null) return n; } return null; };
+
+const PASSED = 'This date has already passed — check it';
 
 export function fieldsFromLines(lines, ctx = {}) {
   const c = withDefaults(ctx);
@@ -367,6 +420,7 @@ export function fieldsFromLines(lines, ctx = {}) {
     if (got) {
       for (const [k, val] of Object.entries(got)) if (k !== 'badDate' && when[k] == null) when[k] = val;
       // A day that does not exist (31/4) sets no date; the words are kept in the note.
+      if (got.datePassed && !warnings.includes(PASSED)) warnings.push(PASSED);
       if (got.badDate) { warnings.push(`Date looks wrong: ${got.badDate}`); asNote(); }
       return;
     }
@@ -398,9 +452,17 @@ export function fieldsFromLines(lines, ctx = {}) {
     if (long && !readPhone(line.text)) warnings.push(`Phone looks wrong: ${long}`);
   }
 
-  const froms = get('from').filter(Boolean);
+  // Sender lines go to the sender, not the card; a phone on one becomes the sender phone.
+  let senderPhone = null;
+  const senders = [];
+  for (const v of get('from').filter(Boolean)) {
+    const ph = readPhone(v);
+    let name = v;
+    if (ph) { if (!senderPhone) senderPhone = ph; name = v.replace(/(?:\+?91[\s-]?|0)?\d(?:[\s-]?\d){9}/, ' ').replace(/\s+/g, ' ').replace(/^[\s,:\-–]+|[\s,:\-–]+$/g, ''); }
+    if (name) senders.push(name);
+  }
+  const senderName = senders.join(', ');
   const card = get('card').filter(Boolean);
-  if (froms.length) card.push(`From: ${froms.join(', ')}`);
 
   const items = get('item').filter(Boolean);
   const parts = items.flatMap((v) => itemParts(v));
@@ -441,7 +503,8 @@ export function fieldsFromLines(lines, ctx = {}) {
   const fields = {
     asap, date, time, timeGuessed, fulfilment, fulfilmentGuessed, receiverName, receiverPhone, address,
     cardMessage: card.join('\n'), itemText: items.join(', '), itemParts: parts, price, priceSource,
-    rush: asap || starred, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
+    rush: asap || starred || !!when.midnight, midnight: !!when.midnight, datePassed: !!when.datePassed,
+    senderName, senderPhone, advance, plan, codAmount, pendingAmount, pickupPayAmount, customerHint,
     vendorId: vendor ? vendor.id : null, vendorRef: get('vendor_ref').find(Boolean) || '', notes: [...whenNotes, ...get('note').filter(Boolean)],
   };
   return { fields, warnings };

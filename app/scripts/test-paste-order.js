@@ -56,7 +56,8 @@ test('readWhen', () => {
   deq(p.readWhen('Date - 10th dec 10 am', tz), { date: '2026-12-10', time: '10:00' });
   deq(p.readWhen('11th December', tz), { date: '2026-12-11' }); deq(p.readWhen('10:30 AM', tz), { time: '10:30' });
   deq(p.readWhen('For tomorrow', tz), { date: '2026-12-10' }); deq(p.readWhen('Tomorrow 10 AM', tz), { date: '2026-12-10', time: '10:00' });
-  deq(p.readWhen('10th Dec', { now: new Date('2026-12-11T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2027-12-10' });
+  deq(p.readWhen('10th Dec', { now: new Date('2026-12-11T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-10', datePassed: true }); // 1 day ago: this year, flagged
+  deq(p.readWhen('10th Dec', { now: new Date('2027-01-20T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2027-12-10' }); // 41 days ago: next year
   // 23:30 IST on the 9th: still the 9th in the shop, so tomorrow is the 10th (UTC would also say 9th here)
   deq(p.readWhen('tomorrow', { now: new Date('2026-12-09T18:00:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-10' });
   // 00:30 IST on the 10th, but still the 9th in UTC: tomorrow must be the 11th
@@ -71,14 +72,14 @@ const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, ve
 
 test('E1-E4: asap, labelled, unlabelled item, no date', () => {
   m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
-  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); ok(r('e2').cardMessage.includes('From:'));
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
   m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
   m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
 });
 test('E5-E8: cod + bad phone, blocks, customer hint, comma split', () => {
   m(r('e5'), { plan: 'cod', codAmount: 500, price: 500, receiverPhone: null }); ok(p.parseOrderMessage(F.e5, ctx).warnings.some(w => w.startsWith('Phone looks wrong')));
   m(r('e6'), { receiverPhone: '9876543206', address: 'pims hospital' }); ok(r('e6').itemText.includes('16 Ferrero'));
-  m(r('e7'), { customerHint: 'Customer name', price: 1000, priceSource: 'total', address: 'abcd bakery' });
+  m(r('e7'), { customerHint: '', price: 1000, priceSource: 'total', address: 'abcd bakery' });
   m(r('e8'), { receiverName: 'receiver_name', address: 'addrees', receiverPhone: '9876543208' });
 });
 test('E9-E12: pickup, stars, pending dues, qty x @price', () => {
@@ -123,7 +124,7 @@ test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
   m(p.parseOrderMessage('Kal 10 am\nBunch FOO', ctx).fields, { date: '2026-12-10', time: '10:00' });
   for (const w of ['urgent', 'asap']) m(p.parseOrderMessage(`${w}\nBunch FOO`, ctx).fields, { asap: true, rush: true, date: '2026-12-09', time: null });
   deq(p.readWhen('10/12', tz), { date: '2026-12-10' });
-  deq(p.readWhen('5/12 6 pm', tz), { date: '2027-12-05', time: '18:00' });
+  deq(p.readWhen('5/12 6 pm', tz), { date: '2026-12-05', datePassed: true, time: '18:00' });
   eq(p.readPhone('9876543210 9876543211'), '9876543210');
   const two = p.parseOrderMessage('Ravi\n9876543210 9876543211\nBunch FOO', ctx);
   eq(two.fields.receiverPhone, '9876543210'); ok(!two.warnings.some(w => w.startsWith('Phone looks wrong')));
@@ -131,8 +132,8 @@ test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
 
 test('fix 4a: an unreadable Date/Time heading is a note, not ASAP', () => {
   const fx = p.parseOrderMessage('Time - evening\nRavi\n9876543210\nBunch FOO', ctx).fields;
-  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true });
-  ok(fx.notes.includes('Time: evening'));
+  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '20:00', timeGuessed: false }); // "evening" is a time word now
+  ok(!fx.notes.includes('Time: evening'));
   const dx = p.parseOrderMessage('Date - after diwali\nBunch FOO', ctx).fields;
   m(dx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true }); ok(dx.notes.includes('Date: after diwali'));
 });
@@ -225,6 +226,47 @@ test('I2: a delivery with no address warns', () => {
   ok(p.warningText('No address found').includes('next screen'));
   ok(!p.parseOrderMessage(F.e9, ctx).warnings.includes('No address found'));
   ok(!p.parseOrderMessage(F.e7, ctx).warnings.includes('No address found'));
+});
+
+// ---- Task 1 (v2): sender, card, time words, midnight, past dates, placeholders ----
+const fixtures = Object.keys(F).map((k) => F[k]); // E1..E12 in order
+const P = (t, extra = {}) => p.parseOrderMessage(t, { ...tz, words: [], isOwner: true, vendors: [], ...extra }).fields;
+test('sender lines fill sender, not card', () => {
+  const f2 = P(fixtures[1]); eq(f2.senderName, 'sender name'); eq(f2.cardMessage, '');
+  const f4 = P(fixtures[3]); eq(f4.senderName, 'sender name 1 🫶🏻, sender name 2 🫶🏻'); eq(f4.cardMessage, 'Happy birthday');
+  const f8 = P(fixtures[7]); eq(f8.senderName, 'Sender name'); eq(f8.cardMessage, 'Happy anniversary mom and dad.');
+  const f11 = P(fixtures[10]); eq(f11.senderName, 'Abcdddd'); eq(f11.cardMessage, 'Happy birthday');
+  eq(P('From - Ravi 9876500001\nItem bunch').senderPhone, '9876500001');
+  eq(P('From - Ravi 9876500001\nItem bunch').senderName, 'Ravi');
+  eq(P('Item bunch').senderName, ''); eq(P('Item bunch').senderPhone, null);
+});
+test('time-of-day words mean "by"', () => {
+  for (const [t, time] of [['Time - morning', '12:00'], ['subah', '12:00'], ['tomorrow afternoon', '16:00'], ['evening', '20:00'],
+    ['shaam', '20:00'], ['raat', '22:00'], ['night', '22:00'], ['evening 6-7', '19:00'], ['between 4 to 5 pm', '17:00'],
+    ['10-11 am', '11:00'], ['before 12', '12:00'], ['till 5', '17:00'], ['kal shaam 6 baje', '18:00']]) {
+    const f = P(t); eq(f.time, time, t); eq(f.timeGuessed, false, t);
+  }
+  eq(P('kal shaam 6 baje').date, '2026-12-10'); eq(P('tomorrow afternoon').date, '2026-12-10');
+});
+test('midnight is 23:59 the night before, rush', () => {
+  const f = P('12th midnight'); m(f, { date: '2026-12-11', time: '23:59', midnight: true, rush: true });
+  m(P('Midnight delivery'), { date: '2026-12-09', time: '23:59', midnight: true });
+  m(P('raat 12 baje'), { date: '2026-12-09', time: '23:59' });
+  eq(P('Midnight delivery').receiverName, ''); eq(P('evening 6-7').address, '');
+});
+test('a recent past date stays this year and warns', () => {
+  const r = p.parseOrderMessage('Date - 5th December', { ...tz, words: [], isOwner: true, vendors: [] });
+  eq(r.fields.date, '2026-12-05'); eq(r.fields.datePassed, true); ok(r.warnings.includes('This date has already passed — check it'));
+  eq(P('Date - 1st October').date, '2027-10-01');
+});
+test('placeholder headings give no value', () => {
+  const f = P(fixtures[0]); eq(f.receiverName, ''); eq(f.address, '');
+  eq(P(fixtures[6]).customerHint, '');
+});
+test('task 1: later-hour rule and unrelated lines stay as they were', () => {
+  eq(P('before 9').time, '09:00'); eq(P('till 8 pm').time, '20:00'); eq(P('11 am to 1 pm').time, '13:00');
+  eq(P('Ravi\nFlat 4-5 night market road\n9876543210\nBunch FOO').address, 'Flat 4-5 night market road');
+  eq(P('Item bunch').datePassed, false); eq(P('Item bunch').midnight, false);
 });
 
 let failed = 0;
