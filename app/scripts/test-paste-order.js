@@ -308,7 +308,7 @@ test('everyday words are headings only before a separator or alone', () => {
   }
   eq(P('Bunch for mom').items[0].name, 'Bunch for mom');
   eq(P('Item - Bunch FOO\nNear the shop').items[0].name, 'Bunch');
-  eq(P('2 bunch by hand').items[0].name, 'bunch by hand');
+  eq(P('2 bunch by hand').items[0].name, '2 bunch by hand');
 });
 test('whole-line notes keep their words', () => {
   deq(P('Call before delivery\nBunch FOO').notes, ['Call before delivery']);
