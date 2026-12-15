@@ -23,6 +23,12 @@ test('display_url / thumb_url are read only from the customer view result', () =
   uses.forEach((u) => assert.ok(/^m\./.test(u), `unexpected use: ${u}`));
   assert.ok(/forEach\(m=>/.test(code) || /forEach\(\(m\)=>/.test(code), 'm is not the customer view media row');
 });
+test('more than 60 designs says so plainly and offers no retry', () => {
+  assert.ok(code.includes('Pick up to 60 designs to show.'));
+  assert.ok(/toomany/.test(code));
+  const g = require('fs').readFileSync(path.join(__dirname, '../src/screens/GalleryScreen.js'), 'utf8');
+  assert.ok(/selected\.size > 60/.test(g) && g.includes('Pick up to 60 designs to show.'));
+});
 test('failure copy, retry and spinner are present', () => {
   assert.ok(code.includes("Couldn't load the pictures. Check the internet and try again."));
   assert.ok(/Try again/.test(code));

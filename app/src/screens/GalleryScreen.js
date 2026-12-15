@@ -211,6 +211,7 @@ export default function GalleryScreen({ navigation, route }) {
   // Only the design ids go on: the customer screen fetches watermarked pictures itself.
   const onShowCustomer = () => {
     if (selected.size === 0) return;
+    if (selected.size > 60) { showAlert('Too many designs', 'Pick up to 60 designs to show.'); return; }
     navigation.navigate('GalleryShow', { designIds: items.filter((d) => selected.has(d.id)).map((d) => d.id) });
   };
 

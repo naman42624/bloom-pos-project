@@ -13,6 +13,7 @@ const router = express.Router();
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { verifySlipToken } = require('../utils/slip-token');
 const { getChecklistForSale, setCheck } = require('../utils/load-checks');
+const gm = require('../utils/gallery-media');
 
 // Own in-memory per-IP fixed-window limiter, same shape as track.js and
 // deliberately not sharing its state. 60/min because the page polls.
@@ -77,6 +78,23 @@ router.use((req, res, next) => {
   next();
 });
 
+// A line picture may be a gallery picture chosen at checkout, stored as its clean file.
+// This public page must only ever show the watermarked copy of those: a gallery path
+// is swapped for the copy, and if the copy cannot be made the picture is left out.
+// Any other path (product or staff photos) is returned unchanged.
+async function publicImageUrl(db, wmSettings, imageUrl) {
+  if (!imageUrl) return null;
+  const m = String(imageUrl).replace(/[?#].*$/, '').match(/(?:^|\/)uploads\/(gallery\/.+)$/) || String(imageUrl).replace(/[?#].*$/, '').match(/^\/?(gallery\/.+)$/);
+  if (!m) return imageUrl;
+  const row = await db.prepare(
+    `SELECT m.* FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+      WHERE (m.display_path = ? OR m.thumb_path = ?) AND d.deleted_at IS NULL LIMIT 1`
+  ).get(m[1], m[1]);
+  if (!row) return imageUrl;
+  const wm = await gm.ensureMediaWatermarks(db, row, wmSettings);
+  return wm && wm.wm_display_path ? `/uploads/${wm.wm_display_path}` : null;
+}
+
 router.get('/:token', async (req, res, next) => {
   try {
     const db = await getAsyncDb();
@@ -96,6 +114,12 @@ router.get('/:token', async (req, res, next) => {
       WHERE si.sale_id = ?
       ORDER BY si.id ASC
     `).all(sale.id);
+
+    const wmSettings = await gm.watermarkSettings(db);
+    for (const r of itemRows) {
+      r.custom_image_url = await publicImageUrl(db, wmSettings, r.custom_image_url);
+      r.item_image_url = await publicImageUrl(db, wmSettings, r.item_image_url);
+    }
 
     const attachmentRows = await db.prepare(`
       SELECT sale_item_id, type, file_url, duration_seconds

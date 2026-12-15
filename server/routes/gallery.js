@@ -1080,7 +1080,6 @@ function runLogoMulter(req, res, next) {
     return next(err);
   });
 }
-let lastPreviewRel = null;
 
 // POST /api/gallery/watermark-logo
 router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, async (req, res, next) => {
@@ -1136,17 +1135,16 @@ router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => 
     ).get();
     let rel = null;
     if (row && row.display_path && fs.existsSync(gm.absOf(row.display_path))) {
-      try { rel = await gm.makeWatermarked(row.display_path, s); } catch (_e) {
+      try { rel = await gm.makeWatermarked(row.display_path, s, gm.PREVIEW_PREFIX); } catch (_e) {
         return fail(res, 500, "Couldn't make the preview. Try again, or upload the logo again.");
       }
     }
     if (!rel) {
       sample = gm.newTarget('.jpg', 'wm');
       await sharp({ create: { width: 800, height: 600, channels: 3, background: { r: 200, g: 200, b: 200 } } }).jpeg({ quality: 85 }).toFile(sample.abs);
-      rel = await gm.makeWatermarked(sample.rel, s);
+      rel = await gm.makeWatermarked(sample.rel, s, gm.PREVIEW_PREFIX);
     }
-    if (lastPreviewRel) gm.removeFiles([lastPreviewRel]);
-    lastPreviewRel = rel;
+    gm.cleanPreviewFiles(rel); // older previews, including ones left by an earlier server run
     res.set('Cache-Control', 'no-store');
     return res.json({ success: true, url: url(rel) });
   } catch (err) {

@@ -408,6 +408,27 @@ test('pasteToCheckout: pickup with no sender makes the receiver the customer', (
   eq(d.senderName, 'Abcdddd'); eq(d.receiverName, 'Mrs Sarika');
 });
 
+test('final I1: a bare hour range line is a time, never a date', () => {
+  const base = 'Deliver to Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const [line, time] of [['5-6', '18:00'], ['6-7', '19:00'], ['12-1', '13:00']]) {
+    const f = P(base + line);
+    eq(f.date, '2026-12-09', line); eq(f.time, time, line);
+  }
+  eq(P(base + 'Time: 5-6').time, '18:00'); eq(P(base + 'evening 6-7').time, '19:00');
+  eq(P(base + '14/12').date, '2026-12-14'); eq(P(base + '14-12').date, '2026-12-14'); eq(P(base + '14-12-2026').date, '2026-12-14');
+});
+test('final I2: an ASAP word inside a note sentence is not rush', () => {
+  const f = P('Deliver on 14/12 evening\nRiya 9876543210\nAddress: 5 Park Road\n2 red roses 500\nSurprise hai, jaldi mat batana');
+  eq(f.date, '2026-12-14'); eq(f.time, '20:00'); eq(f.asap, false); eq(f.rush, false);
+  ok(f.notes.some((x) => /jaldi mat batana/.test(x)));
+  const g = P('Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\nJaldi chahiye');
+  eq(g.asap, true); eq(g.rush, true);
+});
+test('final I3: a total with no item line becomes one line for Quick Checkout', () => {
+  const v = p.pasteToCheckout(P('Deliver to Riya 9876543210\nAddress: 5 Park Road\nTotal 1200'), { isOwner: true });
+  deq(v.items, [{ name: 'Order from WhatsApp', quantity: 1, price: 1200 }]);
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log('ok   ' + n); } catch (e) { failed++; console.log('FAIL ' + n + '\n  ' + e.message); }

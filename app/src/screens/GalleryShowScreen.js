@@ -7,6 +7,8 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { mediaUrl } from '../utils/gallery';
 import api from '../services/api';
 
+const MAX_SHOW = 60;
+const TOO_MANY = 'Pick up to 60 designs to show.';
 const LOAD_ERROR = "Couldn't load the pictures. Check the internet and try again.";
 
 // One slide per picture, built only from what the server's customer view sent back.
@@ -37,6 +39,7 @@ export default function GalleryShowScreen({ navigation, route }) {
   const listRef = useRef(null);
 
   const load = useCallback(async () => {
+    if (idsKey && idsKey.split(',').length > MAX_SHOW) { setItems([]); setStatus('toomany'); return; }
     setStatus('loading');
     try {
       const res = await api.galleryCustomerView(idsKey ? idsKey.split(',').map(Number) : []);
@@ -121,6 +124,7 @@ export default function GalleryShowScreen({ navigation, route }) {
               </TouchableOpacity>
             </>
           ) : null}
+          {status === 'toomany' ? <Text style={styles.message} accessibilityLiveRegion="polite">{TOO_MANY}</Text> : null}
           {status === 'empty' ? <Text style={styles.message}>These designs have no photo yet.</Text> : null}
         </View>
       ) : null}

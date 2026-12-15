@@ -36,15 +36,15 @@ function ensureDir() {
   fs.mkdirSync(GALLERY_DIR, { recursive: true });
 }
 
-function randomName(ext) {
+function randomName(ext, prefix = '') {
   const e = ext ? (String(ext).startsWith('.') ? String(ext) : `.${ext}`) : '';
-  return `${crypto.randomBytes(16).toString('hex')}${e.toLowerCase()}`;
+  return `${prefix}${crypto.randomBytes(16).toString('hex')}${e.toLowerCase()}`;
 }
 
 // Makes a fresh relative path (gallery/<hex>.<ext>) and its absolute twin.
 // `sub` puts it in a sub-folder of gallery/ (created on demand).
-function newTarget(ext, sub) {
-  const rel = sub ? `gallery/${sub}/${randomName(ext)}` : `gallery/${randomName(ext)}`;
+function newTarget(ext, sub, prefix = '') {
+  const rel = sub ? `gallery/${sub}/${randomName(ext, prefix)}` : `gallery/${randomName(ext, prefix)}`;
   const abs = path.join(UPLOADS_DIR, rel);
   if (sub) fs.mkdirSync(path.dirname(abs), { recursive: true });
   return { rel, abs };
@@ -414,12 +414,12 @@ async function watermarkLayer(w, h, s) {
 
 // A JPEG under gallery/wm/ the same size as the source. With the switch off, or
 // with neither logo nor shop name, it is a plain re-encode.
-async function makeWatermarked(srcRel, s) {
+async function makeWatermarked(srcRel, s, prefix = '') {
   const src = absOf(srcRel);
   const meta = await sharp(src).metadata();
   const w = meta.width;
   const h = meta.height;
-  const out = newTarget('.jpg', 'wm');
+  const out = newTarget('.jpg', 'wm', prefix);
   try {
     let img = sharp(src);
     if (s.on) {
@@ -549,8 +549,25 @@ function cleanStaleTmp(dir = path.join(GALLERY_DIR, 'tmp'), maxAgeMs = 60 * 60 *
   return removed;
 }
 
+// The owner's watermark preview files are named preview-<hex>.jpg in gallery/wm/.
+// Removes every one except `keepRel`; media copies (random names) are never touched.
+const PREVIEW_PREFIX = 'preview-';
+function cleanPreviewFiles(keepRel = null) {
+  let removed = 0;
+  const dir = path.join(GALLERY_DIR, 'wm');
+  let names;
+  try { names = fs.readdirSync(dir); } catch (_e) { return 0; }
+  for (const name of names) {
+    if (!name.startsWith(PREVIEW_PREFIX) || (keepRel && keepRel === `gallery/wm/${name}`)) continue;
+    try { fs.unlinkSync(path.join(dir, name)); removed += 1; } catch (_e) { /* gone */ }
+  }
+  return removed;
+}
+
 module.exports = {
   GALLERY_DIR,
+  PREVIEW_PREFIX,
+  cleanPreviewFiles,
   cleanStaleTmp,
   GalleryMediaError,
   randomName,

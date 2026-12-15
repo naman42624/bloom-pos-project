@@ -1537,7 +1537,7 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   const good = track(await upload(U.staff, await jpeg(800, 600, runTag + 555, 'asc'), 'pv.jpg', 'image/jpeg', { type_id: String(tr.id) }));
   assert(good.status === 201, `preview photo ${good.status}`);
   const pv = await send(owner, 'GET', '/watermark-preview');
-  assert(pv.status === 200 && pv.body.success === true && /^\/uploads\/gallery\/wm\/[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
+  assert(pv.status === 200 && pv.body.success === true && /^\/uploads\/gallery\/wm\/preview-[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
   assert(fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'preview file missing');
   // replacing removes the old logo file
   const up2 = await postLogo(owner, png, 'logo2.png', 'image/png');
@@ -1549,8 +1549,13 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   assert((await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get()).value === '', 'setting not cleared');
   assert(!fs.existsSync(path.join(UPLOADS, rel2)), 'logo file not removed');
   // the preview works with no logo too (shop name text)
+  const stray = `gallery/wm/preview-${'d'.repeat(32)}.jpg`; // left by an earlier server run
+  fs.writeFileSync(path.join(UPLOADS, stray), 'x');
   const pv2 = await send(owner, 'GET', '/watermark-preview');
   assert(pv2.status === 200 && pv2.body.url, `preview 2 ${pv2.status}`);
+  assert(!fs.existsSync(path.join(UPLOADS, stray)), 'stray preview file not cleaned');
+  assert(!fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'old preview file not cleaned');
+  assert(fs.existsSync(path.join(UPLOADS, pv2.body.url.replace('/uploads/', ''))), 'new preview file missing');
   // a newest photo that cannot be read gives a plain error, not a grey sample
   const dm = (await mediaOf(good.data.design.id))[0];
   fs.writeFileSync(path.join(UPLOADS, dm.display_path), 'not an image');

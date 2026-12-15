@@ -262,6 +262,9 @@ httpServer.listen(PORT, () => {
   // Staff pay account: payday reminders to the owner, once at boot then hourly (after 08:00 shop time)
   require('./utils/pay-reminders').schedulePayReminders(getAsyncDb);
 
+  // Gallery: drop watermark preview files left by earlier runs
+  require('./utils/gallery-media').cleanPreviewFiles();
+
   // Gallery: build watermarked copies for photos that have none yet, 30 s after boot
   require('./utils/gallery-media').startWatermarkBackfill(getAsyncDb, 30 * 1000);
 
