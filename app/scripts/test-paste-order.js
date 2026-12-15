@@ -417,6 +417,21 @@ test('final I1: a bare hour range line is a time, never a date', () => {
   eq(P(base + 'Time: 5-6').time, '18:00'); eq(P(base + 'evening 6-7').time, '19:00');
   eq(P(base + '14/12').date, '2026-12-14'); eq(P(base + '14-12').date, '2026-12-14'); eq(P(base + '14-12-2026').date, '2026-12-14');
 });
+test('final I1 leftover: a two-part dash date is never read months ahead', () => {
+  const base = 'Deliver to Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const line of ['5-7', '4-6', '6-8', 'On 5-6', 'for 5-6']) {
+    const f = P(base + line);
+    eq(f.date, '2026-12-09', line);
+  }
+  eq(P(base + '5-7').time, '19:00'); eq(P(base + '4-6').time, '18:00');
+  eq(P(base + 'On 5-1').date, '2027-01-05'); eq(P(base + 'Date: 20-12').date, '2026-12-20');
+  eq(P(base + '5-7-2027').date, '2027-07-05'); eq(P(base + '5/7').date, '2027-07-05');
+});
+test('final: polite ASAP lines are still rush, polite notes are not', () => {
+  const base = 'Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const line of ['Please deliver asap', 'Urgent please', 'Abhi bhejo please']) eq(P(base + line).rush, true, line);
+  eq(P(base + 'Please call before coming, jaldi mat karna').rush, false);
+});
 test('final I2: an ASAP word inside a note sentence is not rush', () => {
   const f = P('Deliver on 14/12 evening\nRiya 9876543210\nAddress: 5 Park Road\n2 red roses 500\nSurprise hai, jaldi mat batana');
   eq(f.date, '2026-12-14'); eq(f.time, '20:00'); eq(f.asap, false); eq(f.rush, false);

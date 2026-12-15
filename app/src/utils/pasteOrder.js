@@ -102,7 +102,7 @@ function realDay(y, mo, d) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 // Words that may sit next to a bare 10/12 on a line that is still just a date.
-const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send|subah|shaam|dopahar|raat|midnight|between|to|tonight|parso|parson|day|after|tomorrow|turant|jaldi|chahiye|right|now|immediately|fast|jitna|ho|sake|bhejo|next|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi;
+const WHEN_FILLER = /\b(?:date|time|delivery|deliver|on|by|at|for|the|of|before|after|around|till|until|today|tomorrow|tmrw|tomorow|kal|aaj|morning|evening|afternoon|night|noon|asap|urgent|abhi|ko|se|tak|baje|pe|hai|bhejna|send|subah|shaam|dopahar|raat|midnight|between|to|tonight|parso|parson|day|after|tomorrow|turant|jaldi|chahiye|right|now|immediately|fast|jitna|ho|sake|bhejo|please|pls|plz|ji|bhai|next|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi;
 function onlyWhenWordsLeft(rest) {
   return rest.replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, ' ').replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g, ' ')
     .replace(WHEN_FILLER, ' ').replace(/[^a-z0-9]+/gi, '') === '';
@@ -124,6 +124,13 @@ const TIME_WORDS = [[/\b(?:morning|subah)\b/, '12:00'], [/\b(?:afternoon|dopahar
   [/\b(?:evening|shaam)\b/, '20:00'], [/\b(?:night|raat|tonight)\b/, '22:00']];
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
+// Days from today to the next day/month (this year, or next year once passed).
+const daysAhead = (today, day, month) => {
+  const now = Date.UTC(today.y, today.mo - 1, today.d);
+  let at = Date.UTC(today.y, month - 1, day);
+  if (at < now) at = Date.UTC(today.y + 1, month - 1, day);
+  return (at - now) / 86400000;
+};
 const isHourRange = (a, b) => { a = Number(a); b = Number(b); return (b === a + 1 && b <= 12) || (a === 12 && b === 1); };
 
 // Reads a delivery date and/or time. The shop date comes from the given time zone, never the device.
@@ -154,6 +161,8 @@ export function readWhen(text, { now, timeZone, lenient = false }) {
     && !(mm[0].split('-').length === 2 && /^\s*\d{1,2}\s*-\s*\d{1,2}\s*$/.test(t) && isHourRange(mm[1], mm[2]))
     // a two-part 10-12 is a date only when nothing but a Date word sits beside it ("evening 6-7" is a time)
     && (mm[0].split('-').length > 2 || /^(?:[^a-z0-9]|date|on|for)*$/i.test(t.replace(mm[0], ' ')))
+    // a two-part 5-7 more than 90 days ahead is a time slot, not a date (5-1 in December is still 5 January)
+    && (mm[0].split('-').length > 2 || daysAhead(today, Number(mm[1]), Number(mm[2])) <= 90)
     && Number(mm[2]) >= 1 && Number(mm[2]) <= 12) {
     day = Number(mm[1]); month = Number(mm[2]); found = mm[0]; // 10-12-2026 is a date, never a time range
   }
