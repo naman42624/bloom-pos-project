@@ -1,13 +1,15 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
-  View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity, ActivityIndicator,
+  View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity, ActivityIndicator, Switch, Image,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as ImagePicker from 'expo-image-picker';
 import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import Button from '../components/Button';
 import { showConfirm } from '../utils/alert';
 import { parseServerDate } from '../utils/datetime';
-import { TAG_GROUP_LABELS, TAG_GROUP_ORDER, formatBytes } from '../utils/gallery';
+import { TAG_GROUP_LABELS, TAG_GROUP_ORDER, formatBytes, mediaUrl } from '../utils/gallery';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../constants/theme';
 
 const EXPIRY_CHOICES = [
@@ -194,6 +196,8 @@ function AddTag({ group, onAdd }) {
 }
 
 export default function GallerySettingsScreen() {
+  const { user } = useAuth();
+  const isOwner = !!user && user.role === 'owner';
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [types, setTypes] = useState([]);
@@ -212,6 +216,23 @@ export default function GallerySettingsScreen() {
   const [newError, setNewError] = useState('');
   const [newBusy, setNewBusy] = useState(false);
   const [tagError, setTagError] = useState('');
+  const [wmOn, setWmOn] = useState(true);
+  const [wmHasLogo, setWmHasLogo] = useState(false);
+  const [wmPreview, setWmPreview] = useState('');
+  const [wmBusy, setWmBusy] = useState('');
+  const [wmError, setWmError] = useState('');
+  const wmLock = useRef(false);
+
+  const refreshPreview = useCallback(async () => {
+    try {
+      const r = await api.galleryWatermarkPreview();
+      setWmPreview(r && r.url ? `${mediaUrl(r.url)}?t=${Date.now()}` : '');
+      setWmError('');
+    } catch (err) {
+      setWmPreview('');
+      setWmError(problem(err, "Couldn't make the preview. Try again, or upload the logo again."));
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -226,6 +247,8 @@ export default function GallerySettingsScreen() {
       setSavedPhone(num);
       const d = String((settings.gallery_link_default_days && settings.gallery_link_default_days.value) || '30');
       setDays(['7', '30', '90', '0'].includes(d) ? d : '30');
+      setWmOn(!(settings.gallery_watermark_on && String(settings.gallery_watermark_on.value).trim() === '0'));
+      setWmHasLogo(!!(settings.gallery_watermark_logo && String(settings.gallery_watermark_logo.value || '').trim()));
     } catch (_err) {
       setLoadError('Could not load the gallery settings. Check your connection and tap Try again.');
       setLoading(false);
@@ -241,6 +264,7 @@ export default function GallerySettingsScreen() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { if (isOwner && !loading && !loadError) refreshPreview(); }, [isOwner, loading, loadError, refreshPreview]);
 
   const reloadTypes = async () => {
     const t = await api.galleryTypes();
@@ -335,6 +359,44 @@ export default function GallerySettingsScreen() {
     }
   };
 
+  // Watermark (owner only). One action at a time; each says plainly what went wrong.
+  const wmRun = async (label, work) => {
+    if (wmLock.current) return;
+    wmLock.current = true;
+    setWmBusy(label);
+    setWmError('');
+    try {
+      await work();
+      await refreshPreview();
+    } catch (err) {
+      setWmError(problem(err, 'Could not save. Check the internet and try again.'));
+    } finally {
+      wmLock.current = false;
+      setWmBusy('');
+    }
+  };
+  const toggleWm = (value) => {
+    const before = wmOn;
+    setWmOn(value);
+    return wmRun('Saving…', async () => {
+      try { await api.updateSettings({ gallery_watermark_on: value ? '1' : '0' }); } catch (err) { setWmOn(before); throw err; }
+    });
+  };
+  const pickLogo = () => wmRun('Uploading…', async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 1, allowsEditing: false });
+    if (result.canceled || !result.assets || !result.assets.length) return;
+    await api.galleryUploadWatermarkLogo(result.assets[0]);
+    setWmHasLogo(true);
+  });
+  const removeLogo = () => {
+    showConfirm(
+      'Remove the logo?',
+      'Customers will see your shop name on the pictures instead.',
+      () => wmRun('Removing…', async () => { await api.galleryRemoveWatermarkLogo(); setWmHasLogo(false); }),
+      { confirmLabel: 'Remove', destructive: true },
+    );
+  };
+
   const pickDays = async (value) => {
     if (value === days) return;
     const before = days;
@@ -412,6 +474,34 @@ export default function GallerySettingsScreen() {
         })}
       </View>
       {daysError ? <Text style={styles.error} accessibilityLiveRegion="polite">{daysError}</Text> : null}
+
+      {/* Watermark (owner only) */}
+      {isOwner ? (
+        <>
+          <Text style={styles.section}>Watermark</Text>
+          <Text style={styles.hint}>Pictures you show or send to customers carry your logo, so they cannot be passed off as someone else's. Your own staff screens stay clean.</Text>
+          <View style={[styles.card, styles.switchRow]}>
+            <Text style={styles.switchLabel}>Put the watermark on customer pictures</Text>
+            <Switch value={wmOn} onValueChange={toggleWm} disabled={!!wmBusy} accessibilityLabel="Put the watermark on customer pictures" trackColor={{ true: Colors.primary + '80' }} thumbColor={wmOn ? Colors.primary : Colors.textLight} />
+          </View>
+          <View style={styles.chips}>
+            <TouchableOpacity style={styles.chip} onPress={pickLogo} disabled={!!wmBusy} accessibilityRole="button" accessibilityLabel={wmHasLogo ? 'Change logo' : 'Upload logo'}>
+              <Text style={styles.chipText}>{wmHasLogo ? 'Change logo' : 'Upload logo'}</Text>
+            </TouchableOpacity>
+            {wmHasLogo ? (
+              <TouchableOpacity style={styles.chip} onPress={removeLogo} disabled={!!wmBusy} accessibilityRole="button" accessibilityLabel="Remove logo">
+                <Text style={styles.chipText}>Remove</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <Text style={[styles.hint, { marginTop: Spacing.sm }]}>No logo? Your shop name is used. A PNG or JPG, 5 MB or smaller.</Text>
+          {wmBusy ? <Text style={styles.okText}>{wmBusy}</Text> : null}
+          {wmError ? <Text style={styles.error} accessibilityLiveRegion="polite">{wmError}</Text> : null}
+          {wmPreview ? (
+            <Image source={{ uri: wmPreview }} style={styles.wmPreview} resizeMode="contain" accessibilityLabel="Preview of a watermarked picture" />
+          ) : null}
+        </>
+      ) : null}
 
       {/* Types */}
       <Text style={styles.section}>Design types</Text>
@@ -500,6 +590,9 @@ const styles = StyleSheet.create({
   chipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   chipText: { fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
   chipTextOn: { color: '#FFFFFF' },
+  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 56 },
+  switchLabel: { flex: 1, fontSize: FontSize.md, color: Colors.text, marginRight: Spacing.md },
+  wmPreview: { width: '100%', height: 260, marginTop: Spacing.sm, borderRadius: BorderRadius.md, backgroundColor: Colors.surfaceAlt },
   error: { fontSize: FontSize.sm, color: Colors.danger, marginTop: Spacing.sm },
   okText: { fontSize: FontSize.sm, color: Colors.success, marginTop: Spacing.sm, fontWeight: '600' },
   backupOk: { fontSize: FontSize.md, color: Colors.textSecondary },

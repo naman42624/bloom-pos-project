@@ -1,5 +1,6 @@
 const express = require('express');
 const multer = require('multer');
+const sharp = require('sharp');
 const path = require('path');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -207,7 +208,7 @@ router.post('/upload', authorize(...GALLERY_SELL), diskGuard, runMulter, async (
           const nd = await tx.prepare('SELECT id, code FROM gallery_designs WHERE id = ?').get(near.design_id);
           nearInfo = { design_id: nd.id, code: nd.code };
         }
-        return { id: designId, code, near: nearInfo };
+        return { id: designId, code, near: nearInfo, mediaId: media.lastInsertRowid };
       });
     } catch (e) {
       if (e && e.code === '23505' && /sha256/i.test(`${e.constraint || ''} ${e.message || ''}`)) {
@@ -219,6 +220,11 @@ router.post('/upload', authorize(...GALLERY_SELL), diskGuard, runMulter, async (
       throw e;
     }
     committed = true;
+    // Best effort: a failure here is healed the first time a customer needs the copy.
+    try {
+      const m = await db.prepare('SELECT * FROM gallery_media WHERE id = ?').get(result.mediaId);
+      if (m) await gm.ensureMediaWatermarks(db, m, await gm.watermarkSettings(db));
+    } catch (_e) { /* healed later */ }
     return res.status(201).json({
       success: true,
       data: { status: 'added', design: { id: result.id, code: result.code }, near_duplicate: result.near },
@@ -297,6 +303,8 @@ function parsePrice(v) {
 // The async adapter JSON-encodes arrays, so ids go in as a Postgres array literal (ids are validated integers).
 const pgArr = (a) => `{${a.join(',')}}`;
 const mediaFiles = (row) => MEDIA_PATHS.map((k) => row[k]).filter(Boolean);
+// Watermarked copies are rebuilt on demand and not backed up, so they are removed uncounted.
+const wmFiles = (row) => [row.wm_thumb_path, row.wm_display_path].filter(Boolean);
 
 // POST /api/gallery/designs/bulk
 router.post('/designs/bulk', authorize(...GALLERY_EDIT), async (req, res, next) => {
@@ -500,11 +508,12 @@ router.post('/designs/delete-forever', authorize('owner'), async (req, res, next
       await tx.prepare('DELETE FROM gallery_link_designs WHERE design_id = ANY(?::int[])').run(pgArr(ids));
       await tx.prepare('DELETE FROM gallery_design_tags WHERE design_id = ANY(?::int[])').run(pgArr(ids));
       await tx.prepare('UPDATE gallery_designs SET deleted_at = NOW(), cover_media_id = NULL, updated_at = NOW() WHERE id = ANY(?::int[])').run(pgArr(ids));
-      return { files: media.flatMap(mediaFiles), n: ids.length };
+      return { files: media.flatMap(mediaFiles), wm: media.flatMap(wmFiles), n: ids.length };
     });
     if (out.bad) return fail(res, 400, 'Only archived designs can be deleted for good. Archive them first.');
     const removed = gm.removeFilesCounted(out.files);
     gm.noteDeletedFiles(removed.count);
+    gm.removeFiles(out.wm);
     return res.json({ success: true, data: { deleted: out.n, files_removed: removed.count, bytes_freed: removed.bytes } });
   } catch (err) {
     return next(err);
@@ -604,12 +613,13 @@ router.delete('/media/:id', authorize(...GALLERY_EDIT), async (req, res, next) =
       } else if (d && d.cover_media_id === id) {
         await tx.prepare('UPDATE gallery_designs SET cover_media_id = ?, updated_at = NOW() WHERE id = ?').run(next.id, m.design_id);
       }
-      return { files: mediaFiles(m), archived, designDeleted };
+      return { files: mediaFiles(m), wm: wmFiles(m), archived, designDeleted };
     });
     if (!out) return fail(res, 404, "We couldn't find that photo.");
     if (out.forbidden) return fail(res, 403, 'Only the owner can delete photos for good.');
     const removed = gm.removeFilesCounted(out.files);
     gm.noteDeletedFiles(removed.count);
+    gm.removeFiles(out.wm);
     return res.json({ success: true, data: { deleted: true, design_archived: out.archived, design_deleted: out.designDeleted, bytes_freed: removed.bytes } });
   } catch (err) {
     return next(err);
@@ -829,6 +839,8 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       return fail(res, 400, 'Pick 1 to 30 designs to share.');
     }
     const db = await getDb();
+    const wmSettings = await gm.watermarkSettings(db);
+    const version = gm.watermarkVersion(wmSettings);
     const out = [];
     const seen = new Set();
     for (const id of raw) {
@@ -845,16 +857,24 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
         out.push({ design_id: d.id, code: d.code, kind: 'video', url: url(cover.video_path), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
         continue;
       }
+      // display -> watermark -> code stamp. Rebuilt when the watermark settings changed.
+      const wm = await gm.ensureMediaWatermarks(db, cover, wmSettings);
+      if (!wm) { seen.delete(d.id); continue; }
       let rel = cover.share_path;
-      if (!rel) {
-        const fresh = await gm.makeShareCopy(cover.display_path, d.code);
-        const won = await db.prepare('UPDATE gallery_media SET share_path = ? WHERE id = ? AND share_path IS NULL RETURNING share_path').get(fresh, cover.id);
+      if (!rel || cover.share_wm_version !== version || !fs.existsSync(gm.absOf(rel))) {
+        const fresh = await gm.makeShareCopy(wm.wm_display_path, d.code);
+        const won = await db.prepare(
+          `UPDATE gallery_media SET share_path = ?, share_wm_version = ?
+            WHERE id = ? AND share_path IS NOT DISTINCT FROM ? AND share_wm_version IS NOT DISTINCT FROM ?
+          RETURNING share_path`
+        ).get(fresh, version, cover.id, cover.share_path || null, cover.share_wm_version || null);
         if (won) {
           rel = won.share_path;
+          if (cover.share_path) gm.noteDeletedFiles(gm.removeFilesCounted([cover.share_path]).count);
         } else {
           gm.removeFiles([fresh]);
-          const cur = await db.prepare('SELECT share_path FROM gallery_media WHERE id = ?').get(cover.id);
-          if (!cur || !cur.share_path) { seen.delete(d.id); continue; }
+          const cur = await db.prepare('SELECT share_path, share_wm_version FROM gallery_media WHERE id = ?').get(cover.id);
+          if (!cur || !cur.share_path || cur.share_wm_version !== version) { seen.delete(d.id); continue; }
           rel = cur.share_path;
         }
       }
@@ -864,6 +884,49 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
     }
     return res.json({ success: true, data: out });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/gallery/customer-view  { design_ids: [1..60] }
+// Watermarked pictures only, for showing a customer on a screen.
+router.post('/customer-view', authorize(...GALLERY_SELL), async (req, res, next) => {
+  try {
+    const raw = req.body && req.body.design_ids;
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 60 || !raw.every(isId)) {
+      return fail(res, 400, 'Pick up to 60 designs to show.');
+    }
+    const db = await getDb();
+    const wmSettings = await gm.watermarkSettings(db);
+    const designs = [];
+    const seen = new Set();
+    for (const id of raw) {
+      const hit = await resolveDesign(db, String(id));
+      if (!hit || seen.has(hit.design.id)) continue;
+      seen.add(hit.design.id);
+      designs.push(hit.design);
+    }
+    const built = await gm.mapLimit(designs, 4, async (d) => {
+      const media = await db.prepare(
+        `SELECT * FROM gallery_media WHERE design_id = ?
+          ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, sort_order, id`
+      ).all(d.id, d.cover_media_id || 0);
+      const outs = [];
+      for (const m of media) {
+        const wm = await gm.ensureMediaWatermarks(db, m, wmSettings);
+        if (!wm) continue;
+        outs.push({
+          kind: m.kind,
+          thumb_url: url(wm.wm_thumb_path),
+          display_url: url(wm.wm_display_path),
+          poster_url: m.kind === 'video' ? url(wm.wm_display_path) : null,
+          video_url: url(m.video_path),
+        });
+      }
+      return outs.length ? { id: d.id, code: d.code, media: outs } : null;
+    });
+    return res.json({ success: true, designs: built.filter(Boolean) });
   } catch (err) {
     return next(err);
   }
@@ -996,6 +1059,98 @@ router.post('/links/:id/off', authorize(...GALLERY_SELL), async (req, res, next)
     return res.json({ success: true, data: { id: row.id, disabled_at: row.disabled_at } });
   } catch (err) {
     return next(err);
+  }
+});
+
+// ---- Watermark (owner) ----
+const WM_LOGO_MSG = 'Upload a PNG or JPG logo, 5 MB or smaller.';
+const logoUpload = multer({
+  storage,
+  limits: { fileSize: 5 * MB },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase();
+    cb(null, ['.png', '.jpg', '.jpeg'].includes(ext) && ['image/png', 'image/jpeg'].includes(mime));
+  },
+});
+function runLogoMulter(req, res, next) {
+  logoUpload.single('logo')(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) return fail(res, 400, WM_LOGO_MSG);
+    return next(err);
+  });
+}
+
+// POST /api/gallery/watermark-logo
+router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, async (req, res, next) => {
+  const tmp = req.file && req.file.path;
+  try {
+    if (!req.file) return fail(res, 400, WM_LOGO_MSG);
+    let format = null;
+    try { format = (await sharp(tmp).metadata()).format; } catch (_e) { format = null; }
+    if (format !== 'png' && format !== 'jpeg') return fail(res, 400, WM_LOGO_MSG);
+    let rel;
+    try { rel = await gm.saveWatermarkLogo(tmp); } catch (e) {
+      if (e instanceof gm.GalleryMediaError) return fail(res, 400, WM_LOGO_MSG);
+      throw e;
+    }
+    const db = await getDb();
+    const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
+    await db.prepare("UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(rel, req.user.id);
+    if (old && old.value && old.value !== rel) gm.removeFiles([old.value]);
+    gm.startWatermarkBackfill(getDb);
+    return res.json({ success: true, data: { logo_url: url(rel) } });
+  } catch (err) {
+    return next(err);
+  } finally {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch (_e) { /* gone */ } }
+  }
+});
+
+// DELETE /api/gallery/watermark-logo
+router.delete('/watermark-logo', authorize('owner'), async (req, res, next) => {
+  try {
+    const db = await getDb();
+    const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
+    await db.prepare("UPDATE settings SET value = '', updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(req.user.id);
+    if (old && old.value) gm.removeFiles([old.value]);
+    gm.startWatermarkBackfill(getDb);
+    return res.json({ success: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/gallery/watermark-preview: the newest photo (or a grey sample)
+// with today's watermark settings. Never cached.
+router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => {
+  let sample = null;
+  try {
+    const db = await getDb();
+    const s = await gm.watermarkSettings(db);
+    const row = await db.prepare(
+      `SELECT m.display_path FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+        WHERE m.kind = 'photo' AND m.display_path IS NOT NULL AND d.deleted_at IS NULL
+        ORDER BY m.id DESC LIMIT 1`
+    ).get();
+    let rel = null;
+    if (row && row.display_path && fs.existsSync(gm.absOf(row.display_path))) {
+      try { rel = await gm.makeWatermarked(row.display_path, s, gm.PREVIEW_PREFIX); } catch (_e) {
+        return fail(res, 500, "Couldn't make the preview. Try again, or upload the logo again.");
+      }
+    }
+    if (!rel) {
+      sample = gm.newTarget('.jpg', 'wm');
+      await sharp({ create: { width: 800, height: 600, channels: 3, background: { r: 200, g: 200, b: 200 } } }).jpeg({ quality: 85 }).toFile(sample.abs);
+      rel = await gm.makeWatermarked(sample.rel, s, gm.PREVIEW_PREFIX);
+    }
+    gm.cleanPreviewFiles(rel); // older previews, including ones left by an earlier server run
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, url: url(rel) });
+  } catch (err) {
+    return next(err);
+  } finally {
+    if (sample) gm.removeFiles([sample.rel]);
   }
 });
 

@@ -232,15 +232,10 @@ export default function GalleryDesignScreen({ navigation, route }) {
     } finally { setBusy(false); }
   });
 
-  // Only code, kind, address and poster go to the customer screen, never the design object.
+  // Only the design id goes to the customer screen. It fetches watermarked pictures itself.
   const onShowCustomer = () => {
-    const shown = (design.media || [])
-      .map((m) => (m.kind === 'video'
-        ? { code: design.code, kind: 'video', url: m.video_url, poster: m.poster_url || m.display_url || null }
-        : { code: design.code, kind: 'photo', url: m.display_url, poster: null }))
-      .filter((m) => m.url);
-    if (shown.length === 0) { showAlert('Nothing to show', 'This design has no photo yet.'); return; }
-    navigation.navigate('GalleryShow', { items: shown });
+    if ((design.media || []).length === 0) { showAlert('Nothing to show', 'This design has no photo yet.'); return; }
+    navigation.navigate('GalleryShow', { designIds: [design.id] });
   };
 
   const media = design ? (design.media || []) : [];

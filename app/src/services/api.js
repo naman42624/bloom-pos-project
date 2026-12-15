@@ -2103,6 +2103,31 @@ class ApiService {
       ? this.request(`/gallery/types/${id}`, { method: 'PUT', body: JSON.stringify(rest) })
       : this.request('/gallery/types', { method: 'POST', body: JSON.stringify(rest) });
   }
+  // Watermark logo (owner). asset: { uri, fileName, mimeType } from the image picker.
+  async galleryUploadWatermarkLogo(asset) {
+    const uri = asset && asset.uri;
+    const isPng = /png/i.test((asset && asset.mimeType) || '') || /\.png(\?|$)/i.test(uri || '');
+    const name = (asset && asset.fileName) || (isPng ? 'logo.png' : 'logo.jpg');
+    const type = (asset && asset.mimeType) || (isPng ? 'image/png' : 'image/jpeg');
+    const formData = new FormData();
+    if (Platform.OS === 'web') {
+      const response = await fetch(uri);
+      formData.append('logo', await response.blob(), name);
+    } else {
+      formData.append('logo', { uri, name, type });
+    }
+    return this.request('/gallery/watermark-logo', { method: 'POST', body: formData, headers: {} });
+  }
+  galleryRemoveWatermarkLogo() {
+    return this.request('/gallery/watermark-logo', { method: 'DELETE' });
+  }
+  galleryWatermarkPreview() {
+    return this.request('/gallery/watermark-preview');
+  }
+  // Watermarked pictures only, for showing a customer on the screen.
+  galleryCustomerView(designIds) {
+    return this.request('/gallery/customer-view', { method: 'POST', body: JSON.stringify({ design_ids: designIds }) });
+  }
   galleryShare(ids) {
     return this.request('/gallery/share', { method: 'POST', body: JSON.stringify({ design_ids: ids }) });
   }

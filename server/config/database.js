@@ -1912,6 +1912,10 @@ function ensureCompatibilityColumns() {
   `);
   ensureColumn('sale_items', 'gallery_design_id', 'INTEGER');
   ensureColumn('gallery_designs', 'deleted_at', 'TIMESTAMP');
+  ensureColumn('gallery_media', 'wm_thumb_path', 'TEXT');
+  ensureColumn('gallery_media', 'wm_display_path', 'TEXT');
+  ensureColumn('gallery_media', 'wm_version', 'TEXT');
+  ensureColumn('gallery_media', 'share_wm_version', 'TEXT');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_type ON gallery_designs (type_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_designs_merged ON gallery_designs (merged_into_id)');
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_media_design ON gallery_media (design_id)');
@@ -1921,6 +1925,8 @@ function ensureCompatibilityColumns() {
   {
     const gallerySettings = [
       ['gallery_whatsapp_number', '', 'Shop WhatsApp number used by the gallery Ask price button'],
+      ['gallery_watermark_logo', '', 'Relative path of the logo stamped on shared gallery photos (empty = shop name text)'],
+      ['gallery_watermark_on', '1', 'Stamp a faint watermark on gallery photos shown to customers: 1 on, 0 off'],
       ['gallery_link_default_days', '30', 'Days a gallery link stays open by default'],
       ['gallery_min_free_disk_mb', '2048', 'Gallery uploads stop when free disk space is below this many MB'],
     ];

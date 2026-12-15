@@ -108,27 +108,3 @@ export async function shareNativeByIds(api, ids, origin, onProgress) {
   return shareDesigns(items, { platform: 'native', share: shareOneNative, onProgress });
 }
 
-// Show customer: only { code, kind, url, poster } ever leaves this function, never the detail
-// object, so no price or note can reach the customer screen. Photos use the display image from
-// the grid row; a video needs its file address, which only the design detail has.
-export async function buildShowItems(api, rows) {
-  const out = [];
-  for (const d of rows) {
-    const c = d.cover;
-    if (c && c.kind === 'video') {
-      let video = null;
-      try {
-        const res = await api.galleryDesign(d.id);
-        const media = (res.data && res.data.media) || [];
-        video = media.find((m) => m.kind === 'video' && m.video_url) || null;
-      } catch (e) { /* fall back to the poster below */ }
-      if (video) {
-        out.push({ code: d.code, kind: 'video', url: video.video_url, poster: video.poster_url || video.display_url || c.display_url || null });
-        continue;
-      }
-    }
-    const pic = c && (c.display_url || c.thumb_url);
-    if (pic) out.push({ code: d.code, kind: 'photo', url: pic, poster: null });
-  }
-  return out;
-}

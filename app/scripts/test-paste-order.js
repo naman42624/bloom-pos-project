@@ -56,7 +56,8 @@ test('readWhen', () => {
   deq(p.readWhen('Date - 10th dec 10 am', tz), { date: '2026-12-10', time: '10:00' });
   deq(p.readWhen('11th December', tz), { date: '2026-12-11' }); deq(p.readWhen('10:30 AM', tz), { time: '10:30' });
   deq(p.readWhen('For tomorrow', tz), { date: '2026-12-10' }); deq(p.readWhen('Tomorrow 10 AM', tz), { date: '2026-12-10', time: '10:00' });
-  deq(p.readWhen('10th Dec', { now: new Date('2026-12-11T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2027-12-10' });
+  deq(p.readWhen('10th Dec', { now: new Date('2026-12-11T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-10', datePassed: true }); // 1 day ago: this year, flagged
+  deq(p.readWhen('10th Dec', { now: new Date('2027-01-20T04:30:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2027-12-10' }); // 41 days ago: next year
   // 23:30 IST on the 9th: still the 9th in the shop, so tomorrow is the 10th (UTC would also say 9th here)
   deq(p.readWhen('tomorrow', { now: new Date('2026-12-09T18:00:00Z'), timeZone: 'Asia/Kolkata' }), { date: '2026-12-10' });
   // 00:30 IST on the 10th, but still the 9th in UTC: tomorrow must be the 11th
@@ -71,14 +72,16 @@ const r = (k) => p.parseOrderMessage(F[k], { ...tz, words: [], isOwner: true, ve
 
 test('E1-E4: asap, labelled, unlabelled item, no date', () => {
   m(r('e1'), { asap: true, date: '2026-12-09', rush: true, price: 650, plan: 'open', fulfilment: 'delivery' });
-  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); ok(r('e2').address.includes('Landmark:')); ok(r('e2').cardMessage.includes('From:'));
+  m(r('e2'), { date: '2026-12-10', time: '10:00', fulfilment: 'delivery' }); eq(r('e2').address, '');
+  // "Address- address" and "Landmark- landmark" echo their headings: placeholders
+  eq(r('e2').cardMessage, ''); eq(r('e2').senderName, 'sender name');
   m(r('e3'), { date: '2026-12-10', time: '10:00', cardMessage: 'Happy Anniversary' }); ok(r('e3').itemText.startsWith('6 Red roses'));
   m(r('e4'), { date: '2026-12-09', time: '17:00', timeGuessed: true, rush: true }); ok(r('e4').notes.some(n => /photo/i.test(n)));
 });
 test('E5-E8: cod + bad phone, blocks, customer hint, comma split', () => {
   m(r('e5'), { plan: 'cod', codAmount: 500, price: 500, receiverPhone: null }); ok(p.parseOrderMessage(F.e5, ctx).warnings.some(w => w.startsWith('Phone looks wrong')));
   m(r('e6'), { receiverPhone: '9876543206', address: 'pims hospital' }); ok(r('e6').itemText.includes('16 Ferrero'));
-  m(r('e7'), { customerHint: 'Customer name', price: 1000, priceSource: 'total', address: 'abcd bakery' });
+  m(r('e7'), { customerHint: '', price: 1000, priceSource: 'total', address: 'abcd bakery' });
   m(r('e8'), { receiverName: 'receiver_name', address: 'addrees', receiverPhone: '9876543208' });
 });
 test('E9-E12: pickup, stars, pending dues, qty x @price', () => {
@@ -123,7 +126,7 @@ test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
   m(p.parseOrderMessage('Kal 10 am\nBunch FOO', ctx).fields, { date: '2026-12-10', time: '10:00' });
   for (const w of ['urgent', 'asap']) m(p.parseOrderMessage(`${w}\nBunch FOO`, ctx).fields, { asap: true, rush: true, date: '2026-12-09', time: null });
   deq(p.readWhen('10/12', tz), { date: '2026-12-10' });
-  deq(p.readWhen('5/12 6 pm', tz), { date: '2027-12-05', time: '18:00' });
+  deq(p.readWhen('5/12 6 pm', tz), { date: '2026-12-05', datePassed: true, time: '18:00' });
   eq(p.readPhone('9876543210 9876543211'), '9876543210');
   const two = p.parseOrderMessage('Ravi\n9876543210 9876543211\nBunch FOO', ctx);
   eq(two.fields.receiverPhone, '9876543210'); ok(!two.warnings.some(w => w.startsWith('Phone looks wrong')));
@@ -131,8 +134,8 @@ test('fix 4: kal, urgent/asap, 10/12, two phones on a line', () => {
 
 test('fix 4a: an unreadable Date/Time heading is a note, not ASAP', () => {
   const fx = p.parseOrderMessage('Time - evening\nRavi\n9876543210\nBunch FOO', ctx).fields;
-  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true });
-  ok(fx.notes.includes('Time: evening'));
+  m(fx, { asap: false, rush: false, date: '2026-12-09', time: '20:00', timeGuessed: false }); // "evening" is a time word now
+  ok(!fx.notes.includes('Time: evening'));
   const dx = p.parseOrderMessage('Date - after diwali\nBunch FOO', ctx).fields;
   m(dx, { asap: false, rush: false, date: '2026-12-09', time: '17:00', timeGuessed: true }); ok(dx.notes.includes('Date: after diwali'));
 });
@@ -225,6 +228,220 @@ test('I2: a delivery with no address warns', () => {
   ok(p.warningText('No address found').includes('next screen'));
   ok(!p.parseOrderMessage(F.e9, ctx).warnings.includes('No address found'));
   ok(!p.parseOrderMessage(F.e7, ctx).warnings.includes('No address found'));
+});
+
+// ---- Task 1 (v2): sender, card, time words, midnight, past dates, placeholders ----
+const fixtures = Object.keys(F).map((k) => F[k]); // E1..E12 in order
+const P = (t, extra = {}) => p.parseOrderMessage(t, { ...tz, words: [], isOwner: true, vendors: [], ...extra }).fields;
+test('sender lines fill sender, not card', () => {
+  const f2 = P(fixtures[1]); eq(f2.senderName, 'sender name'); eq(f2.cardMessage, '');
+  const f4 = P(fixtures[3]); eq(f4.senderName, 'sender name 1 🫶🏻, sender name 2 🫶🏻'); eq(f4.cardMessage, 'Happy birthday');
+  const f8 = P(fixtures[7]); eq(f8.senderName, 'Sender name'); eq(f8.cardMessage, 'Happy anniversary mom and dad.');
+  const f11 = P(fixtures[10]); eq(f11.senderName, 'Abcdddd'); eq(f11.cardMessage, 'Happy birthday');
+  eq(P('From - Ravi 9876500001\nItem bunch').senderPhone, '9876500001');
+  eq(P('From - Ravi 9876500001\nItem bunch').senderName, 'Ravi');
+  eq(P('Item bunch').senderName, ''); eq(P('Item bunch').senderPhone, null);
+});
+test('time-of-day words mean "by"', () => {
+  for (const [t, time] of [['Time - morning', '12:00'], ['subah', '12:00'], ['tomorrow afternoon', '16:00'], ['evening', '20:00'],
+    ['shaam', '20:00'], ['raat', '22:00'], ['night', '22:00'], ['evening 6-7', '19:00'], ['between 4 to 5 pm', '17:00'],
+    ['10-11 am', '11:00'], ['before 12', '12:00'], ['till 5', '17:00'], ['kal shaam 6 baje', '18:00']]) {
+    const f = P(t); eq(f.time, time, t); eq(f.timeGuessed, false, t);
+  }
+  eq(P('kal shaam 6 baje').date, '2026-12-10'); eq(P('tomorrow afternoon').date, '2026-12-10');
+});
+test('midnight is 23:59 the night before, rush', () => {
+  const f = P('12th midnight'); m(f, { date: '2026-12-11', time: '23:59', midnight: true, rush: true });
+  m(P('Midnight delivery'), { date: '2026-12-09', time: '23:59', midnight: true });
+  m(P('raat 12 baje'), { date: '2026-12-09', time: '23:59' });
+  eq(P('Midnight delivery').receiverName, ''); eq(P('evening 6-7').address, '');
+});
+test('a recent past date stays this year and warns', () => {
+  const r = p.parseOrderMessage('Date - 5th December', { ...tz, words: [], isOwner: true, vendors: [] });
+  eq(r.fields.date, '2026-12-05'); eq(r.fields.datePassed, true); ok(r.warnings.includes('This date has already passed — check it'));
+  eq(P('Date - 1st October').date, '2027-10-01');
+});
+test('placeholder headings give no value', () => {
+  const f = P(fixtures[0]); eq(f.receiverName, ''); eq(f.address, '');
+  eq(P(fixtures[6]).customerHint, '');
+});
+test('task 1: later-hour rule and unrelated lines stay as they were', () => {
+  eq(P('before 9').time, '09:00'); eq(P('till 8 pm').time, '20:00'); eq(P('11 am to 1 pm').time, '13:00');
+  eq(P('Ravi\nFlat 4-5 night market road\n9876543210\nBunch FOO').address, 'Flat 4-5 night market road');
+  eq(P('Item bunch').datePassed, false); eq(P('Item bunch').midnight, false);
+});
+
+test('fix round 1: dates with dashes, placeholder echo, midnight on the day, raat 12:30', () => {
+  for (const t of ['10-12-2026', 'Date - 10-12-2026', 'Date - 10-12']) { const f = P(t); m(f, { date: '2026-12-10', timeGuessed: true, time: '17:00' }); }
+  eq(P('evening 6-7').time, '19:00'); eq(P('10-11 am').time, '11:00');
+  eq(P('Address - address').address, ''); eq(P('Receiver name - receiver name').receiverName, ''); eq(P('Address - 12 MG road').address, '12 MG road');
+  const on12 = { ...tz, now: new Date('2026-12-12T04:30:00Z') };
+  const r12 = p.parseOrderMessage('12th midnight', { ...on12, words: [], isOwner: true, vendors: [] });
+  m(r12.fields, { date: '2026-12-11', time: '23:59', midnight: true, datePassed: true }); ok(r12.warnings.includes('This date has already passed — check it'));
+  m(P('today midnight'), { date: '2026-12-09', midnight: true });
+  const h = P('raat 12:30'); m(h, { time: '00:30', midnight: false, date: '2026-12-09' }); eq(P('12:30 raat').time, '00:30');
+});
+
+const pw = (words) => ({ ...tz, words, isOwner: true, vendors: [] });
+test('built-in phrase table', () => {
+  for (const [line, label] of [['turant', 'when'], ['jaldi bhejo', 'when'], ['parso', 'when'], ['tonight', 'when'],
+    ['khud le jayenge', 'pickup'], ['takeaway', 'pickup'], ['msg - hbd', 'card'], ['likhna hai - love you', 'card'],
+    ['regards - Amit', 'from'], ['bhejne wala - Amit', 'from'], ['opp city mall', 'landmark'], ['pata - 12 MG road', 'address'],
+    ['cash on delivery 700', 'cod'], ['delivery pe payment 700', 'cod'], ['udhaar', 'pending'], ['baad mein dega', 'pending'],
+    ['baaki 300', 'pickup_pay'], ['payment done', 'paid'], ['gpay done', 'paid'], ['full paid', 'paid'],
+    ['call before', 'note'], ['surprise hai', 'note'], ['ring mat karna', 'note'], ['booking amount 200', 'advance'],
+    ['jitna jaldi ho sake', 'when'], ['fast', 'when'], ['day after tomorrow', 'when'], ['aaj raat', 'when'], ['friday', 'when'],
+    ['shop se le lenge', 'pickup'], ['self pickup', 'pickup'], ['mob - 9876543210', 'phone'], ['rcvr - Ravi', 'receiver'],
+    ['to - Ravi', 'receiver'], ['near - city mall', 'landmark'], ['by - Amit', 'from'], ['add - 12 MG road', 'address'],
+    ['no. - 9876543210', 'phone'], ['token 100', 'advance'], ['credit', 'pending'], ['remaining 400', 'pickup_pay'],
+    ['paid online', 'paid'], ['upi done', 'paid'], ['pay on delivery 500', 'cod'], ['collect cash 500', 'cod'],
+    ['photo bhejna', 'note'], ["don't call", 'note'], ['call karke', 'note'], ['wishes - Happy bday', 'card'],
+    ['occasion - birthday', 'occasion']]) {
+    eq(p.labelLines(line, pw([]))[0].label, label, line);
+  }
+});
+test('everyday words are headings only before a separator or alone', () => {
+  // each line must not take the label its first word would give it as a heading
+  for (const [line, not] of [['Bunch for mom', 'receiver'], ['Near the shop', 'landmark'], ['Name tag ribbon', 'receiver'],
+    ['Dairy milk by Cadbury', 'from'], ['No. of roses 12', 'phone']]) {
+    ok(p.labelLines(line, pw([]))[0].label !== not, line);
+  }
+  eq(P('Bunch for mom').items[0].name, 'Bunch for mom');
+  eq(P('Item - Bunch FOO\nNear the shop').items[0].name, 'Bunch');
+  eq(P('2 bunch by hand').items[0].name, '2 bunch by hand');
+});
+test('whole-line notes keep their words', () => {
+  deq(P('Call before delivery\nBunch FOO').notes, ['Call before delivery']);
+  eq(P('Surprise birthday cake FOO').items.length, 1);
+});
+test('occasion words fill occasion', () => {
+  eq(P('Message - Happy bday').occasion, 'birthday'); eq(P('anniversary flowers\nItem bunch').occasion, 'anniversary');
+  eq(P('get well soon').occasion, 'get_well'); eq(P('condolence wreath').occasion, 'sympathy');
+  eq(P('Item bunch').occasion, null); eq(P('wedding shaadi').occasion, null);
+  eq(P('Mother\'s day special\nItem bunch').occasion, 'mothers_day');
+});
+test('paid in full', () => {
+  eq(P('Total 900\npayment done').paidInFull, true); eq(P('Total 900').paidInFull, false);
+  eq(P('Total 900\ngpay done\nBunch').paidInFull, true);
+  const d = P('Total 900\npaid 400'); eq(d.paidInFull, false); eq(d.advance, 400);
+});
+test('item names lose price codes and amounts', () => {
+  deq(P(F.e1).items, [{ name: 'Standing bunch of red and pink flowers with 5 Dairy milk', quantity: 1, price: 650 }]);
+  deq(P(F.e5).items, [{ name: 'Bunch', quantity: 1, price: 500 }]);
+  deq(P(F.e10).items, [{ name: 'Standing bunch', quantity: 1, price: 600 }]);
+});
+test('every part priced -> one line each', () => {
+  deq(P('Item - 3 fruit n nut EE, 8 dairy milk BO').items,
+    [{ name: 'fruit n nut', quantity: 3, price: 55 }, { name: 'dairy milk', quantity: 8, price: 20 }]);
+  eq(P(F.e7).items.length, 1); eq(P(F.e7).items[0].price, 1000);
+  deq(P(F.e12).items, [{ name: 'gajre gypso and pink carnations petals', quantity: 4, price: 450 }]);
+  eq(P('Item - 3 fruit n nut EE, 8 dairy milk BO\nTotal 500').items.length, 1); // total differs from the sum
+});
+test('weekday, parso and urgency words in When', () => {
+  eq(P('parso').date, '2026-12-11'); eq(P('day after tomorrow').date, '2026-12-11');
+  eq(P('friday').date, '2026-12-11'); eq(P('wednesday').date, '2026-12-16'); // today is Wednesday
+  m(P('tonight'), { date: '2026-12-09', time: '22:00' });
+  m(P('turant'), { asap: true, rush: true }); m(P('jitna jaldi ho sake'), { asap: true });
+});
+test('learned words still win over built-in', () => {
+  eq(p.labelLines('turant', pw([{ phrase: 'turant', meaning: 'note' }]))[0].label, 'note');
+  eq(p.labelLines('udhaar', pw([{ phrase: 'udhaar', meaning: 'note' }]))[0].label, 'note');
+});
+test('new labels have names', () => {
+  ok(p.LABELS.includes('paid') && p.LABELS.includes('occasion')); eq(p.LABEL_NAMES.paid, 'Paid in full'); eq(p.LABEL_NAMES.occasion, 'Occasion');
+});
+test('fix round 1: occasion lines keep their normal label and text', () => {
+  for (const line of ['get well soon', 'condolence wreath', 'Royal Wedding Hall']) ok(p.labelLines(line, pw([]))[0].label !== 'occasion', line);
+  eq(P('get well soon').occasion, 'get_well');
+  ok(P('Ravi\nRoyal Wedding Hall, MG road\n9876543210\nBunch FOO').address.includes('Royal Wedding Hall'));
+  const by = p.fieldsFromLines([{ text: 'Happy bday dear', label: 'occasion' }], pw([])).fields;
+  eq(by.occasion, 'birthday'); ok(by.notes.includes('Happy bday dear'));
+});
+test('fix round 1: weekday and tonight words only on date lines', () => {
+  for (const [line, not] of [['Sunday Market Lane', 'when'], ['Parsons Road', 'when'], ['Tonight Club, MG road', 'when'], ['Friday Cafe', 'when']]) {
+    ok(p.labelLines(line, pw([]))[0].label !== not, line);
+  }
+  eq(P('Tonight Club, MG road\n9876543210\nBunch FOO').date, '2026-12-09');
+  { const tc = P('Tonight Club, MG road\n9876543210\nBunch FOO'); ok((tc.receiverName + tc.address).includes('Tonight Club')); }
+  eq(P('friday evening').date, '2026-12-11'); eq(P('Date - Monday').date, '2026-12-14');
+});
+test('fix round 1: price code removed by token', () => {
+  eq(P('Item - Standing bunch * FOO').items[0].name, 'Standing bunch');
+  eq(P('Item - 2 roses * FOO').items[0].name, 'roses');
+});
+test('fix round 1: paid amount equal to the total is paid in full', () => {
+  let x = P('Total 900\npayment done 900'); eq(x.paidInFull, true); eq(x.advance, null);
+  x = P('Bunch FOO\ngpay done 600'); eq(x.paidInFull, true); eq(x.advance, null);
+  x = P('Total 900\npaid 400'); eq(x.paidInFull, false); eq(x.advance, 400);
+});
+test('fix round 1: bare Note heading opens no block', () => {
+  const ls = p.labelLines('Note\nBunch FOO', pw([]));
+  eq(ls[0].label, 'note'); eq(ls[1].label, 'item');
+});
+
+// ---- Task 4 (v2): paste fills Quick Checkout ----
+test('pasteToCheckout: E11 owner', () => {
+  const v = p.pasteToCheckout(P(fixtures[10]), { isOwner: true });
+  m(v, { channel: 'whatsapp', orderType: 'delivery', scheduledDate: '2026-12-10', scheduledTime: '09:00', senderName: 'Abcdddd',
+    receiverName: 'Mrs Sarika', cardMessage: 'Happy birthday', occasion: 'birthday', paymentMode: 'credit', rush: true });
+});
+test('pasteToCheckout: E9 pickup with advance, staff', () => {
+  const v = p.pasteToCheckout(P(fixtures[8]), { isOwner: false });
+  m(v, { orderType: 'pickup', paymentMode: 'open', advance: null, vendorId: null });
+  ok(v.notes.includes('Advance ₹100 — taken by owner?'));
+});
+test('pasteToCheckout: cod on pickup -> open; cod delivery -> later', () => {
+  eq(p.pasteToCheckout(P('Self pick\nItem bunch\nCOD 500'), { isOwner: true }).paymentMode, 'open');
+  eq(p.pasteToCheckout(P(fixtures[4]), { isOwner: true }).paymentMode, 'later');
+});
+test('pasteToCheckout: midnight note', () => {
+  ok(p.pasteToCheckout(P('12th midnight\nItem bunch'), { isOwner: true }).notes.includes('Midnight — night of 11 Dec'));
+});
+test('pasteToCheckout: staff paid-in-full note and no vendor', () => {
+  const v = p.pasteToCheckout(P('Total 900\npayment done 900'), { isOwner: false });
+  eq(v.paidInFull, false); ok(v.notes.includes('Paid in full — taken by owner?')); eq(v.vendorRef, '');
+});
+test('pasteToCheckout: pickup with no sender makes the receiver the customer', () => {
+  const v = p.pasteToCheckout(P(fixtures[11]), { isOwner: true });
+  eq(v.orderType, 'pickup'); eq(v.senderPhone, '9876543210'); eq(v.receiverPhone, '');
+  const d = p.pasteToCheckout(P(fixtures[10]), { isOwner: true });
+  eq(d.senderName, 'Abcdddd'); eq(d.receiverName, 'Mrs Sarika');
+});
+
+test('final I1: a bare hour range line is a time, never a date', () => {
+  const base = 'Deliver to Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const [line, time] of [['5-6', '18:00'], ['6-7', '19:00'], ['12-1', '13:00']]) {
+    const f = P(base + line);
+    eq(f.date, '2026-12-09', line); eq(f.time, time, line);
+  }
+  eq(P(base + 'Time: 5-6').time, '18:00'); eq(P(base + 'evening 6-7').time, '19:00');
+  eq(P(base + '14/12').date, '2026-12-14'); eq(P(base + '14-12').date, '2026-12-14'); eq(P(base + '14-12-2026').date, '2026-12-14');
+});
+test('final I1 leftover: a two-part dash date is never read months ahead', () => {
+  const base = 'Deliver to Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const line of ['5-7', '4-6', '6-8', 'On 5-6', 'for 5-6']) {
+    const f = P(base + line);
+    eq(f.date, '2026-12-09', line);
+  }
+  eq(P(base + '5-7').time, '19:00'); eq(P(base + '4-6').time, '18:00');
+  eq(P(base + 'On 5-1').date, '2027-01-05'); eq(P(base + 'Date: 20-12').date, '2026-12-20');
+  eq(P(base + '5-7-2027').date, '2027-07-05'); eq(P(base + '5/7').date, '2027-07-05');
+});
+test('final: polite ASAP lines are still rush, polite notes are not', () => {
+  const base = 'Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\n';
+  for (const line of ['Please deliver asap', 'Urgent please', 'Abhi bhejo please']) eq(P(base + line).rush, true, line);
+  eq(P(base + 'Please call before coming, jaldi mat karna').rush, false);
+});
+test('final I2: an ASAP word inside a note sentence is not rush', () => {
+  const f = P('Deliver on 14/12 evening\nRiya 9876543210\nAddress: 5 Park Road\n2 red roses 500\nSurprise hai, jaldi mat batana');
+  eq(f.date, '2026-12-14'); eq(f.time, '20:00'); eq(f.asap, false); eq(f.rush, false);
+  ok(f.notes.some((x) => /jaldi mat batana/.test(x)));
+  const g = P('Riya 9876543210\nAddress: 5 Park Road\n2 red roses 500\nJaldi chahiye');
+  eq(g.asap, true); eq(g.rush, true);
+});
+test('final I3: a total with no item line becomes one line for Quick Checkout', () => {
+  const v = p.pasteToCheckout(P('Deliver to Riya 9876543210\nAddress: 5 Park Road\nTotal 1200'), { isOwner: true });
+  deq(v.items, [{ name: 'Order from WhatsApp', quantity: 1, price: 1200 }]);
 });
 
 let failed = 0;

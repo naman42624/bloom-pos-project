@@ -299,6 +299,49 @@ check('bad token, tracking token, and missing sale give 404', async () => {
   assert(a.status === 404 && b.status === 404 && c.status === 404, `Expected 404s, got ${a.status}/${b.status}/${c.status}`);
 });
 
+check('public slip shows only the watermarked copy of a gallery picture; other images unchanged', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const sharp = require('sharp');
+  const gm = require('../utils/gallery-media');
+  const db = await getDb();
+  const tag = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+  const rel = `gallery/slipwm${tag}.jpg`;
+  await sharp({ create: { width: 640, height: 480, channels: 3, background: { r: 10, g: 120, b: 60 } } }).jpeg().toFile(gm.absOf(rel));
+  const type = await db.prepare('SELECT id FROM gallery_types ORDER BY id LIMIT 1').get();
+  const design = await db.prepare('INSERT INTO gallery_designs (type_id, code) VALUES (?, ?)').run(type.id, `ZW${tag}`.slice(0, 20));
+  const media = await db.prepare("INSERT INTO gallery_media (design_id, kind, display_path, thumb_path, sha256) VALUES (?, 'photo', ?, ?, ?)")
+    .run(design.lastInsertRowid, rel, rel, tag.padEnd(64, 'a'));
+  try {
+    const owner = await slipOwner();
+    const s = await createSlipSale(owner.token, 'delivery', { items: [
+      { quantity: 1, unit_price: 100, product_name: 'Gallery pic item', image_url: `/uploads/${rel}` },
+      { quantity: 1, unit_price: 100, product_name: 'Staff pic item', image_url: '/uploads/general/some-staff-photo.jpg' },
+    ] });
+    const res = await api('GET', `/slip/${s.token}`, null);
+    assert(res.status === 200, `slip ${res.status}`);
+    const raw = JSON.stringify(res.body);
+    assert(!raw.includes(rel), 'clean gallery path appears on the public slip');
+    const url = res.body.data.items[0].photos[0] && res.body.data.items[0].photos[0].url;
+    assert(/^\/uploads\/gallery\/wm\/[0-9a-f]+\.jpg$/.test(url || ''), `expected a wm copy, got ${url}`);
+    assert(fs.existsSync(gm.absOf(url.replace('/uploads/', ''))), 'wm copy file missing');
+    assert(res.body.data.items[1].photos[0].url === '/uploads/general/some-staff-photo.jpg', 'other image changed');
+    // if the copy cannot be made the picture is left out, never the clean path
+    const row = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE id = ?').get(media.lastInsertRowid);
+    gm.removeFiles([row.wm_thumb_path, row.wm_display_path, rel]);
+    await db.prepare('UPDATE gallery_media SET wm_version = NULL WHERE id = ?').run(media.lastInsertRowid);
+    const res2 = await api('GET', `/slip/${s.token}`, null);
+    assert(res2.status === 200 && !JSON.stringify(res2.body).includes(rel), 'clean path shown when copy failed');
+    assert(res2.body.data.items[0].photos.length === 0, `expected no picture, got ${JSON.stringify(res2.body.data.items[0].photos)}`);
+  } finally {
+    const row = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE id = ?').get(media.lastInsertRowid);
+    if (row) gm.removeFiles([row.wm_thumb_path, row.wm_display_path]);
+    gm.removeFiles([rel]);
+    await db.prepare('DELETE FROM gallery_media WHERE id = ?').run(media.lastInsertRowid);
+    await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(design.lastInsertRowid);
+  }
+});
+
 check('slip expires 7 days after completion: 8 days gives 404, 6 days gives 200', async () => {
   const owner = await slipOwner();
   const s = await createSlipSale(owner.token, 'pickup');
