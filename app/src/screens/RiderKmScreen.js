@@ -42,7 +42,7 @@ import { showAlert, showConfirm } from '../utils/alert';
 import {
   stretchLabel, netText, clockText, dayLabel, rangeLabel, moneyText, settleDays, settleMoneyLines,
   upiCodOrders, settleChoices, moveButtonLabel, checkMoveAmount, pastSettlementText,
-  trimUpiOwn, canChangeReading, withinBackDays, shopToday, usualHomeProblem,
+  trimUpiOwn, canChangeReading, withinBackDays, shopToday, usualHomeProblem, kmMoneyView, settleWaitingNote,
 } from '../utils/riderKm';
 import KmReadingForm from '../components/expenses/KmReadingForm';
 import ImageModal from '../components/ImageModal';
@@ -197,6 +197,7 @@ export default function RiderKmScreen({ route, navigation }) {
   }
 
   const unsettled = acct.unsettled || {};
+  const moneyView = kmMoneyView(acct.money, name, { mine });
   const history = acct.history || [];
   const left = acct.rider && acct.rider.is_active === false;
 
@@ -210,6 +211,21 @@ export default function RiderKmScreen({ route, navigation }) {
           <Text style={styles.summaryText}>
             {`Not settled yet: ${num(unsettled.paid_km || 0)} km · ${moneyText(unsettled.amount_paise || 0)}`}
           </Text>
+          {/* The full working, so the money shown always matches the settle (fix 2026-12-22). */}
+          {moneyView && moneyView.lines.length > 1 && moneyView.lines.slice(1).map((l) => (
+            <View key={l.key}>
+              <View style={styles.moneyLine}>
+                <Text style={styles.moneyLabel}>{l.label}</Text>
+                <Text style={styles.moneyValue}>{l.amount}</Text>
+              </View>
+              {!!l.hint && <Text style={styles.moneyHint}>{l.hint}</Text>}
+            </View>
+          ))}
+          {moneyView && (
+            <Text style={[styles.moneyHeadline, moneyView.owes && styles.moneyOwes]} accessibilityRole="header">
+              {moneyView.headline}
+            </Text>
+          )}
           {acct.open_day && (
             <Text style={styles.hint}>
               {mine
@@ -672,6 +688,7 @@ function SettleSheet({ visible, userId, name, locationId, isOwner, navigation, o
                   ))}
                 </View>
               ))}
+              {!!settleWaitingNote(lines) && <Text style={styles.hint}>{settleWaitingNote(lines)}</Text>}
               {upiCodOrders(lines).map((d) => {
                 const on = upiOwn.includes(d.delivery_id);
                 return (
@@ -1011,6 +1028,12 @@ const styles = StyleSheet.create({
   scroll: { padding: Spacing.md, paddingBottom: Spacing.xl, width: '100%', maxWidth: 800, alignSelf: 'center' },
   summary: { marginBottom: Spacing.sm, gap: Spacing.xs },
   summaryText: { fontSize: FontSize.lg, fontWeight: '800', color: Colors.text, fontVariant: ['tabular-nums'] },
+  moneyLine: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: Spacing.sm },
+  moneyLabel: { flex: 1, fontSize: FontSize.md, color: Colors.text },
+  moneyValue: { fontSize: FontSize.md, fontWeight: '700', color: Colors.text, fontVariant: ['tabular-nums'] },
+  moneyHint: { fontSize: FontSize.sm, color: Colors.textSecondary },
+  moneyHeadline: { fontSize: FontSize.lg, fontWeight: '800', color: Colors.text, marginTop: Spacing.xs },
+  moneyOwes: { color: Colors.error },
   hint: { fontSize: FontSize.md, color: Colors.textSecondary },
   note: {
     flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.xs, marginBottom: Spacing.sm, padding: Spacing.sm,
