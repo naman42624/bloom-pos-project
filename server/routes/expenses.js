@@ -596,7 +596,7 @@ router.get('/suggest', authenticate, authorize('owner', 'manager', 'employee', '
     }
     const db = await getAsyncDb();
     const sinceStr = localToday(new Date(Date.now() - 29 * 86400000));
-    const cols = `i.id, i.name, i.category, i.usual_amount, i.last_given_to_user_id, i.last_given_to_name, gu.name AS last_user_name`;
+    const cols = `i.id, i.name, i.category, i.usual_amount, i.is_rider_petrol, i.last_given_to_user_id, i.last_given_to_name, gu.name AS last_user_name`;
     // Counter staff never get a salary item (its amount or person) here.
     const noSalary = isBossRole(req.user.role) ? '' : " AND i.category <> 'salary'";
     const base = `FROM expense_items i LEFT JOIN users gu ON gu.id = i.last_given_to_user_id WHERE i.is_active = TRUE AND i.merged_into IS NULL${noSalary}`;
@@ -633,6 +633,8 @@ router.get('/suggest', authenticate, authorize('owner', 'manager', 'employee', '
       name: r.name,
       category: r.category,
       usual_amount: r.usual_amount == null ? null : Number(r.usual_amount),
+      // The app asks which rider got it (rider petrol counts against km money).
+      is_rider_petrol: !!r.is_rider_petrol,
       last_given_to: (r.last_given_to_user_id || r.last_given_to_name)
         ? {
             user_id: r.last_given_to_user_id ? Number(r.last_given_to_user_id) : null,
@@ -658,6 +660,7 @@ const ITEM_NOT_FOUND_MESSAGE = 'That item was not found. Pull down to refresh.';
 
 const RIDER_PETROL_PICK_MESSAGE = 'Pick the rider from the list so it counts against their km.';
 const RIDER_OWN_PETROL_MESSAGE = "A rider's own petrol is covered by their km pay — no need to add it.";
+const RIDER_PETROL_WHO_MESSAGE = 'Pick the rider who got the petrol — or tap Not for a rider.';
 // Rows a rider km settlement wrote or counted (expenses.km_settlement_id).
 // Their money stays as settled; the settlement already netted it.
 const KM_SETTLED_CHANGE_MESSAGE = 'This is part of a settled km account, so the amount, method, item and person stay as they are. You can still change the note or photo.';
@@ -1306,6 +1309,13 @@ router.post(
       // A rider's own petrol is paid through km money, never owed back.
       if (item && item.is_rider_petrol && ownPocket && (await isRiderUser(adb, paidBy))) {
         return res.status(400).json({ success: false, message: RIDER_OWN_PETROL_MESSAGE });
+      }
+      // Shop cash or UPI for rider petrol with nobody picked never counts
+      // against any rider's km, so it must name the rider or say it is not
+      // for one (the shop's own petrol, fix 2026-12-22).
+      if (item && item.is_rider_petrol && !is_return && (payment_method === 'cash' || payment_method === 'upi')
+          && !givenTo.given_to_user_id && !givenTo.given_to_name && req.body.not_for_rider !== true) {
+        return res.status(400).json({ success: false, message: RIDER_PETROL_WHO_MESSAGE });
       }
       const itemId = item ? item.id : null;
       const finalDescription = composeDescription(item ? item.name : (description || ''), note);

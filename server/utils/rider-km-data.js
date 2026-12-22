@@ -245,6 +245,17 @@ async function computeSettlement(db, userId, { forUpdate = false, upiOwnIds = []
     days.set(date, d);
   }
 
+  // Petrol handed over after the cutoff (or while the day is still open)
+  // waits for the next going-home reading. It is not settled now, but the
+  // balance people see includes it (fix 2026-12-22). Not needed inside a
+  // money transaction.
+  let petrolWaiting = [];
+  if (!forUpdate) {
+    const counted = new Set(items.petrolRows.map((e) => e.id));
+    petrolWaiting = (await collectOpenItems(db, userId, fmtLocal(new Date()))).petrolRows.filter((e) => !counted.has(e.id));
+  }
+  const petrolWaitingPaise = petrolWaiting.reduce((t, e) => t + e.amount_paise, 0);
+
   const lines = {
     stretches_by_day: [...days.values()],
     by_rate: priced.byRate.map((g) => ({ rate: g.rate, km: g.km, amount_paise: g.amountPaise })),
@@ -258,12 +269,17 @@ async function computeSettlement(db, userId, { forUpdate = false, upiOwnIds = []
     supply_held_paise: items.supplyHeldPaise,
     cod,
     cod_held_paise: codHeldPaise,
+    petrol_waiting: petrolWaiting,
+    petrol_waiting_paise: petrolWaitingPaise,
   };
   const covers = !!cutoff || corrections.length > 0 || items.petrolRows.length > 0
     || codCovered.length > 0 || items.shoppingRows.length > 0;
   return {
     lines,
     netPaise: net,
+    // What the rider and shop owe each other now: the settle figure less
+    // petrol still waiting for a going-home reading. Unknown with a gap open.
+    balanceNowPaise: gapsOpen ? null : net - petrolWaitingPaise,
     gapsOpen,
     cutoff,
     lastSettlementId: inputs.lastSettlement ? Number(inputs.lastSettlement.id) : null,
@@ -440,6 +456,21 @@ async function lastCarry(db, userId) {
   };
 }
 
+// The full working for the km page and the rider (fix 2026-12-22).
+function moneyBlock(s) {
+  return {
+    km_paise: s.lines.km_paise,
+    petrol_taken_paise: s.lines.petrol_taken_paise,
+    petrol_waiting_paise: s.lines.petrol_waiting_paise,
+    carried_in_paise: s.lines.carried_in_paise,
+    supply_held_paise: s.lines.supply_held_paise,
+    cod_held_paise: s.lines.cod_held_paise,
+    gaps_open: s.gapsOpen,
+    settle_paise: s.gapsOpen ? null : s.netPaise,
+    balance_paise: s.balanceNowPaise,
+  };
+}
+
 // Payroll's km line: only the carried balance is offered. Anything still to
 // net (km, gaps, petrol, cash COD, supply money) means Settle km first.
 async function payrollKm(db, userId, name) {
@@ -499,8 +530,9 @@ async function riderMoneySummary(db, userId) {
     unsettled_paise: s.lines.km_paise,
     petrol_taken_paise: s.lines.petrol_taken_paise,
     cod_held_paise: s.lines.cod_held_paise,
+    petrol_waiting_paise: s.lines.petrol_waiting_paise,
     gaps_open: s.gapsOpen,
-    balance_paise: s.gapsOpen ? null : s.netPaise,
+    balance_paise: s.balanceNowPaise,
     last: last.map((r) => ({
       id: Number(r.id), action: r.action, created_at: r.created_at,
       for_salary: !!(r.lines_json && r.lines_json.for_salary === true),
@@ -517,5 +549,5 @@ async function riderMoneySummary(db, userId) {
 module.exports = {
   accountStart, loadReadings, loadChainInputs, isRider, fmtLocal,
   collectOpenItems, computeSettlement, commitSettlement, lockRider, SETTLE_MSG,
-  payrollKm, lockCarryForPayroll, applyCarryAtPayroll, riderMoneySummary,
+  payrollKm, lockCarryForPayroll, applyCarryAtPayroll, riderMoneySummary, moneyBlock,
 };
