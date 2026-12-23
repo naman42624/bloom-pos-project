@@ -4,6 +4,7 @@ import api from '../services/api';
 import { leavePush } from '../services/pushDevice';
 import { readToken, saveToken, clearToken } from '../services/tokenStore';
 import { stopRiderSharing } from '../hooks/useDeliveryTracking';
+import { cardForStatus } from '../utils/shiftGate';
 
 const AuthContext = createContext(null);
 
@@ -107,7 +108,19 @@ const initialState = {
   // True when this phone was a helper's and has just been released: show the
   // shared lock screen (staff roster) even though nobody is signed in.
   deviceLock: false,
+  // Shift pass (spec 2026-12-23 §4.6): null, 'off_shift' or 'off_wifi'. Set
+  // by any request the gate refuses, or by GET /shift/status; RootNavigator
+  // shows the matching card over the app.
+  shiftCard: null,
+  // Last GET /shift/status answer (for "Your shift ended at ...").
+  shiftStatus: null,
 };
+
+const NO_SHIFT = { shiftCard: null, shiftStatus: null };
+
+// Only counter staff, employees and florists can be off shift (server
+// GATED_ROLES); the same roles that share the counter device.
+const canBeOffShift = (user) => isSharedDeviceStaffRole(user?.role);
 
 // The server's access-ended copy ("Your access ended on 15 Nov. ...").
 export function isAccessEndedMessage(message) {
@@ -121,6 +134,7 @@ function authReducer(state, action) {
     case 'RESTORE_TOKEN':
       return {
         ...state,
+        ...NO_SHIFT,
         user: action.user,
         token: action.token,
         locations: action.locations || [],
@@ -145,6 +159,7 @@ function authReducer(state, action) {
       // ended): show only that helper's PIN pad, with the reason if any.
       return {
         ...state,
+        ...NO_SHIFT,
         user: null,
         token: null,
         locations: [],
@@ -162,6 +177,7 @@ function authReducer(state, action) {
       // off): back to the shop's shared lock screen, saying why.
       return {
         ...state,
+        ...NO_SHIFT,
         user: null,
         token: null,
         locations: [],
@@ -177,6 +193,7 @@ function authReducer(state, action) {
     case 'LOGIN':
       return {
         ...state,
+        ...NO_SHIFT,
         user: action.user,
         token: action.token,
         locations: action.locations || [],
@@ -196,6 +213,7 @@ function authReducer(state, action) {
     case 'LOGOUT':
       return {
         ...state,
+        ...NO_SHIFT,
         user: null,
         token: null,
         locations: [],
@@ -210,6 +228,14 @@ function authReducer(state, action) {
       return { ...state, activeLocation: action.location };
     case 'SET_SETTINGS':
       return { ...state, settings: action.settings || {} };
+    case 'SHIFT_REFUSED':
+      if (!state.isAuthenticated || state.shiftCard === action.card) return state;
+      return { ...state, shiftCard: action.card };
+    case 'SHIFT_STATUS':
+      if (!state.isAuthenticated || state.user?.id !== action.userId) return state;
+      return { ...state, shiftCard: action.card, shiftStatus: action.status };
+    case 'SHIFT_STARTED':
+      return { ...state, shiftCard: null, shiftStatus: null };
     case 'SET_LOADING':
       return { ...state, isLoading: action.isLoading };
     default:
@@ -225,6 +251,28 @@ export function AuthProvider({ children }) {
   // (started when the join page opened) must not overwrite the new helper
   // session afterwards, so every restore step checks this and stops.
   const joinedRef = useRef(false);
+
+  // Any request the shift gate refuses shows the matching card.
+  useEffect(() => {
+    api.setShiftRefusalListener((card) => rawDispatch({ type: 'SHIFT_REFUSED', card }));
+    return () => api.setShiftRefusalListener(null);
+  }, []);
+
+  // Asks the server which card to show (Off shift, Off Wi-Fi or none).
+  // Never throws: a failed check leaves the card as it is.
+  const refreshShift = useCallback(async (forUser) => {
+    const user = forUser || state.user;
+    if (!canBeOffShift(user)) return null;
+    const asked = api.token;
+    try {
+      const status = await api.shiftStatus();
+      if (api.token !== asked) return null; // signed out or switched meanwhile
+      rawDispatch({ type: 'SHIFT_STATUS', userId: user.id, card: cardForStatus(status), status });
+      return status;
+    } catch (e) {
+      return null;
+    }
+  }, [state.user]);
 
   // Restore saved session on app start
   useEffect(() => {
@@ -258,6 +306,7 @@ export function AuthProvider({ children }) {
               personalDevice,
             });
             dispatch({ type: 'SET_SETTINGS', settings: settingsRes.data?.settings || {} });
+            if (!joinedRef.current) refreshShift(response.data.user);
           } catch (err) {
             try {
               await clearSessionKeys();
@@ -329,6 +378,7 @@ export function AuthProvider({ children }) {
     }
 
     dispatch({ type: 'LOGIN', user, token, locations, activeLocation, personalDevice: null });
+    refreshShift(user);
 
     try {
       const settingsRes = await api.getSettings();
@@ -355,6 +405,7 @@ export function AuthProvider({ children }) {
     }
 
     dispatch({ type: 'LOGIN', user, token, locations, activeLocation });
+    refreshShift(user);
 
     if (canReadSettings(user)) {
       try {
@@ -456,6 +507,14 @@ export function AuthProvider({ children }) {
     const leaving = api.token;
     await leavePush();
     if (api.token !== leaving) return; // someone else signed in meanwhile
+    // End this phone's shift pass while the session still works (3 s at most).
+    if (canBeOffShift(state.user)) {
+      await Promise.race([
+        api.leaveShift().catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
+      if (api.token !== leaving) return;
+    }
     // A rider's location sharing ends with their sign-out (never blocks it).
     try { await stopRiderSharing(); } catch (e) { /* carry on signing out */ }
     api.clearToken();
@@ -518,6 +577,8 @@ export function AuthProvider({ children }) {
     setDeviceLocationId,
     getDeviceLocationId,
     refreshSettings,
+    refreshShift,
+    shiftStarted: () => dispatch({ type: 'SHIFT_STARTED' }),
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

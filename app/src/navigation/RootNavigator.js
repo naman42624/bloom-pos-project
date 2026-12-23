@@ -6,6 +6,10 @@ import { useAuth, isSharedDeviceStaffRole } from '../context/AuthContext';
 import AuthNavigator from './AuthNavigator';
 import MainNavigator from './MainNavigator';
 import LockScreen from '../screens/LockScreen';
+import StartShiftScreen from '../screens/StartShiftScreen';
+import AttendanceScreen from '../screens/AttendanceScreen';
+import MyPayScreen from '../screens/MyPayScreen';
+import ShiftGateCard from '../components/ShiftGateCard';
 import LoadingScreen from '../components/LoadingScreen';
 import useIdleLock from '../hooks/useIdleLock';
 import usePushNotifications from '../hooks/usePushNotifications';
@@ -16,8 +20,23 @@ import { AlertProvider, useAlerts } from '../context/AlertContext';
 import UrgentAlertBanner from '../components/UrgentAlertBanner';
 import { armChime } from '../utils/chime';
 import { navigationRef } from './navigationRef';
+import { Colors } from '../constants/theme';
 
 const LockStack = createNativeStackNavigator();
+const ShiftStack = createNativeStackNavigator();
+
+// Off shift / Off Wi-Fi (spec 2026-12-23 §4.6): the card, and the few places
+// an off-shift person may still go (server/utils/shift-routes.js).
+function ShiftNavigator() {
+  return (
+    <ShiftStack.Navigator screenOptions={{ headerTintColor: Colors.text, headerStyle: { backgroundColor: Colors.surface } }}>
+      <ShiftStack.Screen name="ShiftCard" component={ShiftGateCard} options={{ headerShown: false }} />
+      <ShiftStack.Screen name="StartShift" component={StartShiftScreen} options={{ title: 'Start shift' }} />
+      <ShiftStack.Screen name="ShiftAttendance" component={AttendanceScreen} options={{ title: 'My attendance' }} />
+      <ShiftStack.Screen name="ShiftMyPay" component={MyPayScreen} options={{ title: 'My pay' }} />
+    </ShiftStack.Navigator>
+  );
+}
 
 function LockedNavigator() {
   return (
@@ -53,7 +72,7 @@ function BelowBanner({ locked, children }) {
 }
 
 export default function RootNavigator() {
-  const { isAuthenticated, isLoading, isSetupComplete, locked, lock, user, personalDevice, deviceLock } = useAuth();
+  const { isAuthenticated, isLoading, isSetupComplete, locked, lock, user, personalDevice, deviceLock, shiftCard } = useAuth();
   // Idle-lock only applies to shared-device staff roles (employee/
   // counter_staff/florist_staff). Owner/manager/delivery_partner/customer
   // use their own personal device and must never be auto-locked into the
@@ -134,6 +153,17 @@ export default function RootNavigator() {
           <NavigationContainer ref={navigationRef} key={`main-${user?.id}`} onStateChange={bump} onReady={flushTaps}>
             <MainNavigator />
           </NavigationContainer>
+          {/* Off shift / Off Wi-Fi card over the still-mounted app, like the
+              lock below (which covers it while up): back on shift, the app
+              is exactly where it was, half-typed order included. Keyed by
+              card so switching between the two starts on the card. */}
+          {shiftCard && (
+            <View style={StyleSheet.absoluteFill}>
+              <NavigationContainer key={`shift-${user?.id}-${shiftCard}`}>
+                <ShiftNavigator />
+              </NavigationContainer>
+            </View>
+          )}
           {locked && (
             <View style={StyleSheet.absoluteFill}>
               <NavigationContainer>

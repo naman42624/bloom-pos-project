@@ -226,7 +226,7 @@ export default function DashboardScreen({ navigation }) {
   // Page-layout threshold (1100), deliberately NOT the board's 900 — see the
   // doc comment in hooks/useBreakpoint.js for why these are two numbers.
   const { isDesktop } = useBreakpoint();
-  const { user, activeLocation, settings, locked } = useAuth();
+  const { user, activeLocation, settings, locked, shiftCard } = useAuth();
   const timezone = settings?.timezone?.value || 'Asia/Kolkata';
 
   const [refreshing, setRefreshing] = useState(false);
@@ -715,6 +715,14 @@ export default function DashboardScreen({ navigation }) {
     }
     wasLockedRef.current = locked;
   }, [locked, fetchDashboard]);
+
+  // Same for the Off shift / Off Wi-Fi card (also an overlay): once it
+  // closes (shift started, back on the shop Wi-Fi), load what it refused.
+  const hadShiftCardRef = useRef(false);
+  useEffect(() => {
+    if (hadShiftCardRef.current && !shiftCard) fetchDashboard();
+    hadShiftCardRef.current = !!shiftCard;
+  }, [shiftCard, fetchDashboard]);
 
   useLiveRefresh(['order', 'delivery', 'production', 'order_request'], () => fetchDashboard({ silent: true }));
 

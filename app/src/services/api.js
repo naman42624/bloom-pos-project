@@ -4,6 +4,8 @@
 import { Platform } from 'react-native';
 import { friendlyMessage, NETWORK_MESSAGE } from '../utils/friendlyError';
 import { accountingQuery } from '../utils/accountingRules';
+import { deviceHeaders } from '../utils/deviceIdentity';
+import { shiftCardFor } from '../utils/shiftGate';
 
 // const LAN_IP = '159.89.173.40';
 
@@ -31,6 +33,25 @@ export function getApiOrigin() {
 class ApiService {
   constructor() {
     this.token = null;
+    this.shiftRefusalListener = null;
+  }
+
+  // AuthContext listens here: a 403 OFF_SHIFT / OFF_WIFI from any request
+  // shows the Off shift / Off Wi-Fi card (spec 2026-12-23 §4.6).
+  setShiftRefusalListener(listener) {
+    this.shiftRefusalListener = listener;
+  }
+
+  // usedToken: the session the request went out with. An answer that comes
+  // back after a log out or a PIN switch says nothing about the new person.
+  noteShiftRefusal(failure, usedToken) {
+    const card = shiftCardFor(failure);
+    if (!card || !usedToken || usedToken !== this.token || !this.shiftRefusalListener) return;
+    try {
+      this.shiftRefusalListener(card);
+    } catch (e) {
+      console.warn('Shift card listener failed:', e && e.message);
+    }
   }
 
   setToken(token) {
@@ -48,20 +69,24 @@ class ApiService {
     return `${getApiOrigin()}${normalized}`;
   }
 
+  // options.skipShiftCard: this caller shows the gate's answer itself (Start shift).
   async request(endpoint, options = {}) {
     const url = `${API_BASE_URL}${endpoint}`;
     const isFormData = options.body instanceof FormData;
+    const { skipShiftCard, ...fetchOptions } = options;
+    const usedToken = this.token && !options.noAuth ? this.token : null;
     const headers = {
       ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(await deviceHeaders()),
       ...options.headers,
     };
 
-    if (this.token && !options.noAuth) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    if (usedToken) {
+      headers['Authorization'] = `Bearer ${usedToken}`;
     }
 
     try {
-      const response = await fetch(url, { ...options, headers });
+      const response = await fetch(url, { ...fetchOptions, headers });
       // A proxy error page (502/504 from Nginx) is HTML, not JSON
       const data = await response.json().catch(() => ({}));
 
@@ -73,6 +98,7 @@ class ApiService {
           code: data.code,
           body: data,
         };
+        if (!skipShiftCard) this.noteShiftRefusal(failure, usedToken);
         // D45: staff see what happened and what to do (utils/friendlyError.js)
         throw { ...failure, raw_message: failure.message, message: friendlyMessage(failure) };
       }
@@ -86,6 +112,42 @@ class ApiService {
         message: NETWORK_MESSAGE,
       };
     }
+  }
+
+  // Multipart upload with the session and device headers (fetch sets the
+  // multipart Content-Type itself).
+  async postForm(url, formData) {
+    const usedToken = this.token;
+    const headers = { ...(await deviceHeaders()) };
+    if (usedToken) headers['Authorization'] = `Bearer ${usedToken}`;
+    const response = await fetch(url, { method: 'POST', headers, body: formData });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      this.noteShiftRefusal({ status: response.status, code: data.code }, usedToken);
+      throw { status: response.status, code: data.code, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
+    }
+    return data;
+  }
+
+  // ─── Shift pass (/api/shift) ────────────────────────────────
+  // Which card to show: { required, wifi_check, state, pass, ended_reason, ended_at }.
+  shiftStatus() {
+    return this.request('/shift/status');
+  }
+
+  // The phone scanned (or typed) the code on the counter screen. The screen
+  // shows the gate's answer itself (e.g. not on the shop Wi-Fi).
+  startShift(locationId, code) {
+    return this.request('/shift/start', {
+      method: 'POST',
+      body: JSON.stringify({ location_id: locationId, code }),
+      skipShiftCard: true,
+    });
+  }
+
+  // Log out on this phone ends its pass.
+  leaveShift() {
+    return this.request('/shift/leave', { method: 'POST', skipShiftCard: true });
   }
 
   // ─── Auth ────────────────────────────────────────────────
@@ -355,13 +417,7 @@ class ApiService {
     }
 
     const url = `${API_BASE_URL}/materials/${materialId}/image`;
-    const headers = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-
-    const response = await fetch(url, { method: 'POST', headers, body: formData });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
-    return data;
+    return this.postForm(url, formData);
   }
 
   // ─── Suppliers ──────────────────────────────────────────
@@ -515,24 +571,11 @@ class ApiService {
     if (isPrimary) formData.append('is_primary', '1');
 
     const url = `${API_BASE_URL}/products/${productId}/images`;
-    const headers = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-
-    const response = await fetch(url, { method: 'POST', headers, body: formData });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
-    return data;
+    return this.postForm(url, formData);
   }
 
   async uploadGenericImage(formData) {
-    const response = await fetch(`${API_BASE_URL}/upload`, {
-      method: 'POST',
-      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      body: formData,
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
-    return data;
+    return this.postForm(`${API_BASE_URL}/upload`, formData);
   }
 
   deleteProductImage(productId, imageId) {
@@ -706,13 +749,7 @@ class ApiService {
     if (saleItemId) formData.append('sale_item_id', String(saleItemId));
 
     const url = `${API_BASE_URL}/sales/${saleId}/attachments`;
-    const headers = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-
-    const response = await fetch(url, { method: 'POST', headers, body: formData });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
-    return data;
+    return this.postForm(url, formData);
   }
 
   // Checkout drafts: store a voice note before any sale exists. Returns { data: { url, duration_seconds } }.
@@ -1051,14 +1088,7 @@ class ApiService {
   async uploadSlipImport(file) {
     const formData = new FormData();
     formData.append('file', file);
-    const response = await fetch(`${API_BASE_URL}/customer-history/imports`, {
-      method: 'POST',
-      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      body: formData,
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw { status: response.status, raw_message: data.message, errors: data.errors, message: friendlyMessage({ status: response.status, message: data.message || 'Upload failed', errors: data.errors }) };
-    return data;
+    return this.postForm(`${API_BASE_URL}/customer-history/imports`, formData);
   }
   checkSlipImport(id, body) {
     return this.request(`/customer-history/imports/${id}/check`, { method: 'POST', body: JSON.stringify(body) });
@@ -2033,14 +2063,17 @@ class ApiService {
   }
   // file: a web File, or { uri, name, type } on native. fields: { type_id, taken_at }.
   // onProgress(0..1) is called while the file goes up.
-  galleryUpload(file, fields = {}, onProgress) {
+  async galleryUpload(file, fields = {}, onProgress) {
     const formData = new FormData();
     formData.append('file', file);
     Object.entries(fields).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') formData.append(k, String(v)); });
+    const usedToken = this.token;
+    const device = await deviceHeaders();
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_BASE_URL}/gallery/upload`);
-      if (this.token) xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      if (usedToken) xhr.setRequestHeader('Authorization', `Bearer ${usedToken}`);
+      Object.entries(device).forEach(([k, v]) => xhr.setRequestHeader(k, v));
       if (onProgress && xhr.upload) {
         xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
       }
@@ -2049,6 +2082,7 @@ class ApiService {
         try { data = JSON.parse(xhr.responseText); } catch (e) { data = {}; }
         if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
         const failure = { status: xhr.status, message: data.message || '', errors: data.errors, code: data.code, body: data };
+        this.noteShiftRefusal(failure, usedToken);
         // The server's own copy for too-big (413) and disk-full (507) is already plain: keep it as is.
         const keep = (xhr.status === 413 || xhr.status === 507) && failure.message;
         reject({ ...failure, raw_message: failure.message, message: keep ? failure.message : friendlyMessage(failure) });
