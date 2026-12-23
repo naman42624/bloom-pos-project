@@ -29,6 +29,15 @@ test('a missing or bad address matches nothing', () => {
   assert.strictEqual(rules.sameNetwork('', ''), false);
 });
 
+test('loopback and private addresses are recognised', () => {
+  for (const ip of ['127.0.0.1', '::ffff:127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.1', '192.168.1.20', '::1', 'fd12:3456::1', 'fe80::1%en0']) {
+    assert.strictEqual(rules.isPrivateAddress(ip), true, ip);
+  }
+  for (const ip of ['49.36.10.5', '172.32.0.1', '172.15.0.1', '2401:4900::1', '', null]) {
+    assert.strictEqual(rules.isPrivateAddress(ip), false, String(ip));
+  }
+});
+
 test('start shift code: current and previous window only', () => {
   const s = 'unit-secret';
   const t = 1800000000000;
@@ -81,6 +90,15 @@ test('pass ends one hour after closing, else at the next midnight', () => {
 test('pass day is the shop-local day, not the UTC day', () => {
   // 02:00 IST Tuesday is still Monday in UTC.
   assert.strictEqual(endsAt(HOURS, '2026-12-22T02:00:00'), ist('2026-12-22T22:00:00').toISOString());
+});
+
+test('a closing time after midnight ends the pass the next morning', () => {
+  const late = '{"tuesday":{"open":"10:00","close":"01:00"},"wednesday":{"open":"10:00","close":"01:00"}}';
+  assert.strictEqual(endsAt(late, '2026-12-22T10:00:00'), ist('2026-12-23T02:00:00').toISOString());
+  // Started at 00:30 Wednesday: still Tuesday night's shift.
+  assert.strictEqual(endsAt(late, '2026-12-23T00:30:00'), ist('2026-12-23T02:00:00').toISOString());
+  // Started Wednesday 03:00: Wednesday's own late closing.
+  assert.strictEqual(endsAt(late, '2026-12-23T03:00:00'), ist('2026-12-24T02:00:00').toISOString());
 });
 
 test('wifi grace is three minutes', () => {

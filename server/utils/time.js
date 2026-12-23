@@ -8,9 +8,10 @@ let cacheExpiry = 0;
 function getTimezone() {
   const now = Date.now();
   if (cachedTimezone && now < cacheExpiry) return cachedTimezone;
+  // Required here so the pure helpers below load without a database. Outside
+  // the try: a database module that fails to load must crash, not default.
+  const { getDb } = require('../config/database');
   try {
-    // Required here so the pure helpers below load without a database.
-    const { getDb } = require('../config/database');
     const db = getDb();
     const row = db.prepare("SELECT value FROM settings WHERE key = 'timezone'").get();
     cachedTimezone = (row && row.value) || 'Asia/Kolkata';
