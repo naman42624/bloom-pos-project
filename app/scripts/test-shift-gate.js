@@ -271,6 +271,15 @@ asyncTests.push({ name: 'link refresher: reloads once on a failed picture after 
   assert.strictEqual(bad.onImageError(), true);
 } });
 
+test('shop device ping: at once when a key appears, then every 5 minutes; never without a key', () => {
+  const M = g.SHOP_PING_MS;
+  assert.strictEqual(g.shouldShopPing({ hasKey: false, hadKey: false, lastPingAt: 0, now: 1e6 }), false);
+  assert.strictEqual(g.shouldShopPing({ hasKey: true, hadKey: false, lastPingAt: 1e6, now: 1e6 + 1000 }), true, 'a key just approved');
+  assert.strictEqual(g.shouldShopPing({ hasKey: true, hadKey: true, lastPingAt: 1e6, now: 1e6 + M - 1 }), false);
+  assert.strictEqual(g.shouldShopPing({ hasKey: true, hadKey: true, lastPingAt: 1e6, now: 1e6 + M }), true);
+  assert.strictEqual(g.shouldShopPing({ hasKey: false, hadKey: true, lastPingAt: 0, now: 1e9 }), false, 'key removed');
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

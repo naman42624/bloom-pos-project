@@ -526,7 +526,7 @@ export default function GallerySettingsScreen() {
           {rolesError ? <Text style={styles.error} accessibilityLiveRegion="polite">{rolesError}</Text> : null}
 
           <Text style={styles.section}>Watermark</Text>
-          <Text style={styles.hint}>Pictures your staff see, send or show always carry your logo and their name. So do customer links and order slips. This switch changes only the pictures you yourself show or send to a customer.</Text>
+          <Text style={styles.hint}>Pictures your staff see in the app carry your logo and their name. Pictures they show or send to a customer, customer links and order slips carry your logo. This switch changes only the pictures you yourself show or send to a customer.</Text>
           <View style={[styles.card, styles.switchRow]}>
             <Text style={styles.switchLabel}>Put the logo on pictures I show or send to customers</Text>
             <Switch value={wmOn} onValueChange={toggleWm} disabled={!!wmBusy} accessibilityLabel="Put the logo on pictures I show or send to customers" trackColor={{ true: Colors.primary + '80' }} thumbColor={wmOn ? Colors.primary : Colors.textLight} />

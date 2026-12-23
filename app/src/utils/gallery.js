@@ -204,10 +204,19 @@ const VIEW_ACTION_LABELS = {
   show_customer: 'Showed a customer',
   original: 'Downloaded the original',
   screenshot: 'Took a screenshot',
+  link: 'Made a customer link',
 };
 export function viewActionLabel(action) {
   return VIEW_ACTION_LABELS[action] || String(action || '');
 }
+
+// The gallery refused because this person is not clocked in (server code
+// GALLERY_CLOCK_IN): the screen offers a Clock in button.
+export function needsClockIn(err) {
+  return !!err && err.code === 'GALLERY_CLOCK_IN';
+}
+export const CLOCK_IN_NO_SHOP = 'Pick your shop on the home screen first, then tap Clock in.';
+export const CLOCK_IN_FAILED = "We couldn't clock you in. Check the connection and tap Clock in again.";
 
 // ─── Who can see the gallery (owner setting gallery_roles) ───
 export const GALLERY_ROLE_CHOICES = [

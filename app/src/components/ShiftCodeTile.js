@@ -14,7 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { getShopDeviceKey } from '../utils/deviceIdentity';
 import {
-  CODE_REFRESH_MS, SHOP_PING_MS, formatShiftCode, secondsLeftNow, secondsLeftLabel, shiftCodeProblem,
+  CODE_REFRESH_MS, formatShiftCode, secondsLeftNow, secondsLeftLabel, shiftCodeProblem, shouldShopPing,
 } from '../utils/shiftGate';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
@@ -130,18 +130,26 @@ export default function ShiftCodeTile({ mode = 'device', locationId = null, paus
   );
 }
 
-// Signed in on a shop device: GET /shift/ping every 5 minutes.
+// Signed in on a shop device: GET /shift/ping every 5 minutes. The key is
+// looked at every few seconds (like the tile), so a device approved while the
+// app is open starts pinging without a reload.
 export function ShopDevicePing() {
   useEffect(() => {
-    let timer = null;
     let stopped = false;
-    getShopDeviceKey().then((key) => {
-      if (!key || stopped) return;
-      const ping = () => { api.shiftPing().catch(() => {}); };
-      ping();
-      timer = setInterval(ping, SHOP_PING_MS);
+    let hadKey = false;
+    let lastPingAt = 0;
+    const look = () => getShopDeviceKey().then((key) => {
+      if (stopped) return;
+      const hasKey = !!key;
+      if (shouldShopPing({ hasKey, hadKey, lastPingAt, now: Date.now() })) {
+        lastPingAt = Date.now();
+        api.shiftPing().catch(() => {});
+      }
+      hadKey = hasKey;
     }).catch(() => {});
-    return () => { stopped = true; if (timer) clearInterval(timer); };
+    look();
+    const timer = setInterval(look, CODE_REFRESH_MS);
+    return () => { stopped = true; clearInterval(timer); };
   }, []);
   return null;
 }

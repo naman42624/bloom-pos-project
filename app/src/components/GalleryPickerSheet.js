@@ -3,7 +3,8 @@ import { View, Text, StyleSheet, Modal, TouchableOpacity, TextInput, ActivityInd
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import api from '../services/api';
-import { mediaUrl } from '../utils/gallery';
+import { useAuth } from '../context/AuthContext';
+import { mediaUrl, needsClockIn, CLOCK_IN_NO_SHOP, CLOCK_IN_FAILED } from '../utils/gallery';
 
 const COLS = 3;
 
@@ -16,12 +17,17 @@ export default function GalleryPickerSheet({ visible, onClose, onPick }) {
   const [types, setTypes] = useState({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [clockInNeeded, setClockInNeeded] = useState(false);
+  const [clockingIn, setClockingIn] = useState(false);
+  const clockInLock = useRef(false);
+  const { activeLocation } = useAuth();
   const reqRef = useRef(0);
 
   const load = useCallback(async (text) => {
     const mine = ++reqRef.current;
     setLoading(true);
     setError('');
+    setClockInNeeded(false);
     try {
       const res = await api.galleryDesigns({ q: text || undefined, limit: 40 });
       if (mine !== reqRef.current) return;
@@ -29,11 +35,33 @@ export default function GalleryPickerSheet({ visible, onClose, onPick }) {
     } catch (e) {
       if (mine !== reqRef.current) return;
       setRows([]);
-      setError("We couldn't load the gallery. Check the connection and tap Try again.");
+      if (needsClockIn(e)) {
+        setClockInNeeded(true);
+        setError(e.message);
+      } else {
+        setError("We couldn't load the gallery. Check the connection and tap Try again.");
+      }
     } finally {
       if (mine === reqRef.current) setLoading(false);
     }
   }, []);
+
+  // Not clocked in (spec 2026-12-23 §5 case 5): clock in here, then load.
+  const clockIn = useCallback(async () => {
+    if (clockInLock.current) return;
+    if (!activeLocation || !activeLocation.id) { setError(CLOCK_IN_NO_SHOP); return; }
+    clockInLock.current = true;
+    setClockingIn(true);
+    try {
+      await api.clockIn({ location_id: activeLocation.id, method: 'manual' });
+      await load(q.trim());
+    } catch (e) {
+      setError((e && e.message) || CLOCK_IN_FAILED);
+    } finally {
+      clockInLock.current = false;
+      setClockingIn(false);
+    }
+  }, [activeLocation, load, q]);
 
   useEffect(() => {
     if (!visible) return;
@@ -91,6 +119,16 @@ export default function GalleryPickerSheet({ visible, onClose, onPick }) {
         />
         {loading && rows.length === 0 ? (
           <ActivityIndicator style={{ marginTop: Spacing.xl }} color={Colors.primary} />
+        ) : error && clockInNeeded ? (
+          <View style={styles.center}>
+            <Text style={styles.msg}>{error}</Text>
+            <TouchableOpacity onPress={clockIn} disabled={clockingIn} accessibilityRole="button" accessibilityState={{ busy: clockingIn }} style={styles.retry}>
+              {clockingIn ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.retryText}>Clock in</Text>}
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => load(q.trim())} disabled={clockingIn} accessibilityRole="button" style={styles.secondary}>
+              <Text style={styles.secondaryText}>Try again</Text>
+            </TouchableOpacity>
+          </View>
         ) : error ? (
           <View style={styles.center}>
             <Text style={styles.msg}>{error}</Text>
@@ -133,4 +171,6 @@ const styles = StyleSheet.create({
   msg: { fontSize: FontSize.md, color: Colors.textSecondary, textAlign: 'center' },
   retry: { marginTop: Spacing.md, minHeight: 48, paddingHorizontal: Spacing.lg, justifyContent: 'center', backgroundColor: Colors.primary, borderRadius: BorderRadius.md },
   retryText: { color: Colors.white, fontWeight: '700', fontSize: FontSize.md },
+  secondary: { marginTop: Spacing.sm, minHeight: 48, paddingHorizontal: Spacing.lg, justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: Colors.primary, borderRadius: BorderRadius.md },
+  secondaryText: { color: Colors.primary, fontWeight: '700', fontSize: FontSize.md },
 });

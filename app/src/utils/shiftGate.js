@@ -65,6 +65,13 @@ export const WIFI_CHECK_OFF_NOTE = 'If this is off, anyone with a started shift 
 export const CODE_REFRESH_MS = 5000;
 export const SHOP_PING_MS = 5 * 60 * 1000;
 
+// Signed in on a shop device: ping at once when the key first shows up (a
+// device approved while the app was open), then every SHOP_PING_MS.
+export function shouldShopPing({ hasKey, hadKey, lastPingAt, now }) {
+  if (!hasKey) return false;
+  return !hadKey || now - (lastPingAt || 0) >= SHOP_PING_MS;
+}
+
 // "Shift pass required" may be turned on only when the shop has a shop device.
 export function hasShopDeviceFor(devices, locationId) {
   if (!locationId || !Array.isArray(devices)) return false;

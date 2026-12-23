@@ -298,6 +298,13 @@ test('delete for good copy', () => {
   assert.strictEqual(g.freedCopy(3, null), 'Deleted 3 designs.');
 });
 
+test('view log label for a customer link; clock-in refusal is recognised', () => {
+  assert.strictEqual(g.viewActionLabel('link'), 'Made a customer link');
+  assert.strictEqual(g.needsClockIn({ status: 403, code: 'GALLERY_CLOCK_IN', message: 'Clock in to see the gallery.' }), true);
+  assert.strictEqual(g.needsClockIn({ status: 403, code: 'GALLERY_ROLE_OFF' }), false);
+  assert.strictEqual(g.needsClockIn(null), false);
+});
+
 let failed = 0;
 (async () => {
   for (const t of tests) {
