@@ -69,22 +69,34 @@ function sendGalleryFile(res, rel) {
 }
 
 // The stored file this person gets for this size, or null.
+// The watermark on/off switch only changes what the owner gets for a
+// customer (customer_* and share). Anything signed for anyone else always
+// carries the logo.
 async function fileFor(db, media, size, user) {
   const owner = user.role === 'owner';
   const video = media.kind === 'video';
+  const cleanDisplay = video ? (media.poster_path || media.display_path) : media.display_path;
   if (size === 'original') return video ? media.video_path : media.hq_path;
   if (size === 'video') return video ? media.video_path : null; // Task 7: watermarked copy for non-owners
-  if (size === 'share') return video ? null : media.share_path;
   if (owner && STAMPED_SIZES.includes(size)) {
     return size === 'thumb' ? (media.thumb_path || media.display_path) : media.display_path;
   }
   const s = await gm.watermarkSettings(db);
+  if (size === 'share') {
+    if (video) return null;
+    if (owner) return media.share_path;
+    // A staff link must never serve a plain copy the owner made with the switch off.
+    const d = await db.prepare('SELECT code FROM gallery_designs WHERE id = ?').get(media.design_id);
+    return d ? gm.ensureShareCopy(db, media, d.code, s, false) : null;
+  }
   // Staff (managers and riders too): logo always on, plus their name and the day.
   // A customer opening their own order line gets the customer copy.
   if (STAMPED_SIZES.includes(size) && user.role !== 'customer') {
     return gm.stampedCopy(media, size, user, todayStr(), s);
   }
-  // Customer copies: follow the watermark on/off switch.
+  // The owner's own customer copy with the switch off: the plain picture.
+  if (owner && !s.on) return size === 'customer_thumb' ? (media.thumb_path || cleanDisplay) : cleanDisplay;
+  // Customer copies: the logo copy.
   const wm = await gm.ensureMediaWatermarks(db, media, s);
   if (!wm) return null;
   return (size === 'thumb' || size === 'customer_thumb') ? wm.wm_thumb_path : wm.wm_display_path;

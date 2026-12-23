@@ -437,10 +437,17 @@ async function makeWatermarked(srcRel, s, prefix = '') {
   return out.rel;
 }
 
-// Makes sure the media row has watermarked copies for the current settings.
-// Returns { wm_thumb_path, wm_display_path }, or null when the source is
-// missing or anything fails. Never throws.
-async function ensureMediaWatermarks(db, media, s) {
+// The on/off switch only changes what the owner makes for a customer (the
+// owner's own Show customer and share). Every copy anyone else can reach
+// (staff, the public link page, the slip) carries the logo whatever the
+// switch says (spec 2026-12-23 §9 item 1, controller ruling 2026-12-24).
+const logoOn = (s) => ({ ...s, on: true });
+
+// Makes sure the media row has watermarked copies (logo always on) for the
+// current logo and shop name. Returns { wm_thumb_path, wm_display_path }, or
+// null when the source is missing or anything fails. Never throws.
+async function ensureMediaWatermarks(db, media, settings) {
+  const s = logoOn(settings);
   const version = watermarkVersion(s);
   const made = [];
   try {
@@ -476,6 +483,47 @@ async function ensureMediaWatermarks(db, media, s) {
     return { wm_thumb_path: thumb, wm_display_path: display };
   } catch (_e) {
     removeFiles(made);
+    return null;
+  }
+}
+
+// The stamped share copy of a photo (design code bottom-right), kept in
+// gallery_media.share_path. plain=true is the owner's own share with the
+// switch off: made from the clean display picture. Otherwise it is made from
+// the logo copy. The stored version says which, so a link signed for staff
+// never serves a plain copy the owner made. Returns the relative path or
+// null. Never throws.
+async function ensureShareCopy(db, media, code, settings, plain = false) {
+  let fresh = null;
+  try {
+    if (!media || media.kind === 'video') return null;
+    const version = plain ? watermarkVersion({ ...settings, on: false }) : watermarkVersion(logoOn(settings));
+    if (media.share_path && media.share_wm_version === version && fs.existsSync(absOf(media.share_path))) return media.share_path;
+    let src = media.display_path;
+    if (!plain) {
+      const wm = await ensureMediaWatermarks(db, media, settings);
+      if (!wm) return null;
+      src = wm.wm_display_path;
+    }
+    if (!src || !fs.existsSync(absOf(src))) return null;
+    fresh = await makeShareCopy(src, code);
+    const won = await db.prepare(
+      `UPDATE gallery_media SET share_path = ?, share_wm_version = ?
+        WHERE id = ? AND share_path IS NOT DISTINCT FROM ? AND share_wm_version IS NOT DISTINCT FROM ?
+      RETURNING share_path`
+    ).get(fresh, version, media.id, media.share_path || null, media.share_wm_version || null);
+    if (won) {
+      if (media.share_path) noteDeletedFiles(removeFilesCounted([media.share_path]).count);
+      fresh = null;
+      return won.share_path;
+    }
+    removeFiles([fresh]);
+    fresh = null;
+    const cur = await db.prepare('SELECT share_path, share_wm_version FROM gallery_media WHERE id = ?').get(media.id);
+    if (cur && cur.share_path && cur.share_wm_version === version && fs.existsSync(absOf(cur.share_path))) return cur.share_path;
+    return null;
+  } catch (_e) {
+    if (fresh) removeFiles([fresh]);
     return null;
   }
 }
@@ -577,7 +625,7 @@ async function backfillWatermarks(db) {
   const mine = backfillRun;
   let done = 0;
   try {
-    const s = await watermarkSettings(db);
+    const s = logoOn(await watermarkSettings(db));
     const version = watermarkVersion(s);
     let lastId = 0;
     for (;;) {
@@ -675,6 +723,8 @@ module.exports = {
   saveWatermarkLogo,
   makeWatermarked,
   ensureMediaWatermarks,
+  ensureShareCopy,
+  logoOn,
   WM_OPACITY,
   watermarkLayer,
   STAMP_DIR,

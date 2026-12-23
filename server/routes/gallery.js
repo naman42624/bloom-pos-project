@@ -845,7 +845,6 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
     }
     const db = await getDb();
     const wmSettings = await gm.watermarkSettings(db);
-    const version = gm.watermarkVersion(wmSettings);
     const out = [];
     const seen = new Set();
     for (const id of raw) {
@@ -862,27 +861,11 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
         out.push({ design_id: d.id, code: d.code, kind: 'video', url: fileUrlFor(req.user, cover, 'video'), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
         continue;
       }
-      // display -> watermark -> code stamp. Rebuilt when the watermark settings changed.
-      const wm = await gm.ensureMediaWatermarks(db, cover, wmSettings);
-      if (!wm) { seen.delete(d.id); continue; }
-      let rel = cover.share_path;
-      if (!rel || cover.share_wm_version !== version || !fs.existsSync(gm.absOf(rel))) {
-        const fresh = await gm.makeShareCopy(wm.wm_display_path, d.code);
-        const won = await db.prepare(
-          `UPDATE gallery_media SET share_path = ?, share_wm_version = ?
-            WHERE id = ? AND share_path IS NOT DISTINCT FROM ? AND share_wm_version IS NOT DISTINCT FROM ?
-          RETURNING share_path`
-        ).get(fresh, version, cover.id, cover.share_path || null, cover.share_wm_version || null);
-        if (won) {
-          rel = won.share_path;
-          if (cover.share_path) gm.noteDeletedFiles(gm.removeFilesCounted([cover.share_path]).count);
-        } else {
-          gm.removeFiles([fresh]);
-          const cur = await db.prepare('SELECT share_path, share_wm_version FROM gallery_media WHERE id = ?').get(cover.id);
-          if (!cur || !cur.share_path || cur.share_wm_version !== version) { seen.delete(d.id); continue; }
-          rel = cur.share_path;
-        }
-      }
+      // display -> watermark -> code stamp, rebuilt when the settings changed.
+      // Only the owner's own share follows the on/off switch; anyone else's
+      // always carries the logo.
+      const rel = await gm.ensureShareCopy(db, cover, d.code, wmSettings, req.user.role === 'owner' && !wmSettings.on);
+      if (!rel) { seen.delete(d.id); continue; }
       // The link serves the cover's share copy (rel above), read again when it is opened.
       out.push({ design_id: d.id, code: d.code, kind: 'photo', url: fileUrlFor(req.user, cover, 'share'), filename: `${d.code}.jpg`, mime: 'image/jpeg', text: d.code });
     }

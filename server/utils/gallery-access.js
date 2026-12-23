@@ -10,15 +10,17 @@ function canSeePrice(role) {
 }
 
 // ---- Who may see the gallery right now (spec 2026-12-23 §4.7, §10 item 2) ----
-// The owner always. A manager always (no clock-in needed). Counter staff,
-// employees and florists only when the owner ticked their role in
-// "Who can see the gallery" (setting gallery_roles) and while clocked in today.
-// The role lists above stay the maximum; the ticks only narrow them.
+// The owner always. Everyone else only when the owner ticked their role in
+// "Who can see the gallery" (setting gallery_roles). Counter staff, employees
+// and florists also need to be clocked in: an open clock-in started in the
+// last 24 hours, so a late night past midnight keeps working. Managers need
+// no clock-in. The role lists above stay the maximum; the ticks only narrow them.
 const CLOCK_IN_ROLES = ['counter_staff', 'employee', 'florist_staff'];
 const DEFAULT_GALLERY_ROLES = 'manager,counter_staff,employee';
 const MSG_NOT_GALLERY = "You can't open the gallery.";
 const MSG_ROLE_OFF = "The owner hasn't turned on the gallery for your role.";
 const MSG_CLOCK_IN = 'Clock in to see the gallery.';
+const CLOCK_IN_HOURS = 24;
 
 async function galleryRoles(db) {
   const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
@@ -32,15 +34,15 @@ async function galleryAllowed(db, user, _req) {
   if (!user) return { ok: false, status: 401, code: 'GALLERY_NOT_ALLOWED', message: MSG_NOT_GALLERY };
   if (user.role === 'owner') return { ok: true };
   if (!GALLERY_BROWSE.includes(user.role)) return { ok: false, status: 403, code: 'GALLERY_NOT_ALLOWED', message: MSG_NOT_GALLERY };
-  if (user.role === 'manager') return { ok: true };
   if (!(await galleryRoles(db)).includes(user.role)) {
     return { ok: false, status: 403, code: 'GALLERY_ROLE_OFF', message: MSG_ROLE_OFF };
   }
   if (CLOCK_IN_ROLES.includes(user.role)) {
-    const { todayStr } = require('./time');
+    // clock_in is stored as UTC wall time (attendance.js insertClockIn, nowLocal()).
+    const since = new Date(Date.now() - CLOCK_IN_HOURS * 60 * 60 * 1000).toISOString();
     const open = await db.prepare(
-      'SELECT 1 AS ok FROM attendance WHERE user_id = ? AND date = ? AND clock_in IS NOT NULL AND clock_out IS NULL LIMIT 1'
-    ).get(user.id, todayStr());
+      'SELECT 1 AS ok FROM attendance WHERE user_id = ? AND clock_out IS NULL AND clock_in > CAST(? AS timestamp) LIMIT 1'
+    ).get(user.id, since);
     if (!open) return { ok: false, status: 403, code: 'GALLERY_CLOCK_IN', message: MSG_CLOCK_IN };
   }
   return { ok: true };

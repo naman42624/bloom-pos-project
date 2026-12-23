@@ -1651,11 +1651,12 @@ check('watermark: backfillWatermarks leaves every live photo on the current vers
   const tr = await db.prepare("SELECT id FROM gallery_types WHERE code_prefix = 'TR'").get();
   const r = track(await upload(U.staff, await jpeg(700, 500, runTag + 779, 'horiz'), 'bf.jpg', 'image/jpeg', { type_id: String(tr.id) }));
   assert(r.status === 201, `upload ${r.status}`);
-  // a switch change makes every stored copy out of date
+  // The stored copies always carry the logo (the switch only changes what the
+  // owner gets), so after a switch change every photo is still on the logo version.
   const off = await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '0' } });
   assert(off.status === 200, `switch ${off.status}`);
   const s = await gm.watermarkSettings(db);
-  const version = gm.watermarkVersion(s);
+  const version = gm.watermarkVersion(gm.logoOn(s));
   let done = await gm.backfillWatermarks(db);
   // the server runs its own backfill after the switch change; both may touch one row at once,
   // so a row can be left for the other run to finish. Look again a few times.
