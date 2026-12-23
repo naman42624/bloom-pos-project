@@ -10,6 +10,7 @@ const { hasOpenRegister } = require('../utils/register-guard');
 const { payAdvance } = require('../utils/advance-payout');
 const { payVisibleIds, canSeePay } = require('../utils/pay-access');
 const { riderKmBlock } = require('../utils/rider-km-guard');
+const { endPasses } = require('../utils/shift-gate');
 
 // All attendance routes require auth
 router.use(authenticate);
@@ -104,6 +105,20 @@ async function riderKmBlockFor(req, userId, action) {
   return riderKmBlock(await getAsyncDb(), req.user.id, action);
 }
 
+// Writes one clock-in row and returns its id. Shared by POST /clock-in and
+// Start shift (POST /api/shift/start) so both clock in the same way. db is an
+// async-layer db or transaction.
+async function insertClockIn(db, { userId, location, method, latitude, longitude }) {
+  const now = nowLocal();
+  const late = isLateArrival(now, location.operating_hours, userId, location.id) ? 1 : 0;
+  // Always create a new attendance record (each clock-in/out is a separate log)
+  const result = await db.prepare(`
+    INSERT INTO attendance (user_id, location_id, date, clock_in, clock_in_method, clock_in_latitude, clock_in_longitude, late_arrival, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'present')
+  `).run(userId, location.id, todayStr(), now, method, latitude || null, longitude || null, late);
+  return result.lastInsertRowid;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // CLOCK IN
 // ═══════════════════════════════════════════════════════════════
@@ -148,17 +163,11 @@ router.post('/clock-in', authorize('owner', 'manager', 'employee', 'counter_staf
     const kmBlock = await riderKmBlockFor(req, userId, 'clock_in');
     if (kmBlock) return res.status(409).json({ success: false, ...kmBlock });
 
-    const now = nowLocal();
-    const clockMethod = method || 'manual';
-    const late = isLateArrival(now, location.operating_hours, userId, location_id) ? 1 : 0;
+    const attendanceId = await insertClockIn(await getAsyncDb(), {
+      userId, location, method: method || 'manual', latitude, longitude,
+    });
 
-    // Always create a new attendance record (each clock-in/out is a separate log)
-    const result = db.prepare(`
-      INSERT INTO attendance (user_id, location_id, date, clock_in, clock_in_method, clock_in_latitude, clock_in_longitude, late_arrival, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'present')
-    `).run(userId, location_id, today, now, clockMethod, latitude || null, longitude || null, late);
-
-    const record = db.prepare('SELECT * FROM attendance WHERE id = ?').get(result.lastInsertRowid);
+    const record = db.prepare('SELECT * FROM attendance WHERE id = ?').get(attendanceId);
     res.status(201).json({ success: true, data: record });
   } catch (error) {
     console.error('Clock in error:', error);
@@ -220,6 +229,14 @@ router.post('/clock-out', authorize('owner', 'manager', 'employee', 'counter_sta
     `).run(now, clockMethod, latitude || null, longitude || null,
       Math.round(shiftHours * 100) / 100, Math.round(outdoor * 100) / 100,
       Math.round(effective * 100) / 100, early, record.id);
+
+    // A shift pass ends with the clock-out, whoever does it. If this fails the
+    // gate still ends the pass, because its clock-in is now clocked out.
+    try {
+      await endPasses(await getAsyncDb(), { userId, reason: 'clock_out' });
+    } catch (err) {
+      console.error('End shift pass on clock-out failed:', err.message);
+    }
 
     const updated = db.prepare('SELECT * FROM attendance WHERE id = ?').get(record.id);
     res.json({ success: true, data: updated });
@@ -1279,4 +1296,5 @@ router.get('/staff-today', authorize('owner', 'manager', 'counter_staff'), async
 
 module.exports = router;
 module.exports.isLateArrival = isLateArrival;
+module.exports.insertClockIn = insertClockIn;
 module.exports.isEarlyDeparture = isEarlyDeparture;

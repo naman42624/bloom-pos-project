@@ -4,6 +4,8 @@ const { getDb: getAsyncDb } = require('../config/database-async');
 const { refuseIfExpired } = require('../utils/helper-access');
 const { ACTIVE_USER_SQL, refuseInactive } = require('../utils/active-user');
 const { isHelperRouteAllowed, HELPER_DENIED_MESSAGE } = require('../utils/helper-routes');
+const { isOffShiftAllowed } = require('../utils/shift-routes');
+const { isGated, gateCheck } = require('../utils/shift-gate');
 
 // Sets req.shopDevice when the request carries an approved shop device key,
 // and records the shop address it came from. A failure here is only logged:
@@ -20,6 +22,32 @@ async function attachShopDevice(req, rawKey) {
   } catch (err) {
     console.error('Shop device check failed:', err.message);
   }
+}
+
+// The shift pass gate (spec 4.5): runs after the shop device is known.
+// Returns true when the request may go on; otherwise it has answered.
+async function passShiftGate(req, res, fullPath) {
+  if (!isGated(req.user) || isOffShiftAllowed(req.method, fullPath, req)) return true;
+  let result;
+  try {
+    result = await gateCheck(await getAsyncDb(), req.user, req);
+  } catch (err) {
+    console.error('Shift pass check failed:', err.message);
+    res.status(503).json({ success: false, message: "Couldn't check your shift. Try again in a moment." });
+    return false;
+  }
+  if (!result.ok) {
+    res.status(403).json({ success: false, code: result.code, message: result.message });
+    return false;
+  }
+  req.shiftAccess = result;
+  return true;
+}
+
+async function finishAuthentication(req, res, fullPath) {
+  const shopKey = req.headers['x-shop-device'];
+  if (shopKey) await attachShopDevice(req, shopKey);
+  return passShiftGate(req, res, fullPath);
 }
 
 /**
@@ -53,15 +81,15 @@ function authenticate(req, res, next) {
       return res.status(401).json({ success: false, message: expiredMsg });
     }
 
+    const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
     // Helpers are refused everywhere except their own short list of routes.
-    if (user.role === 'helper' && !isHelperRouteAllowed(req.method, `${req.baseUrl || ''}${req.path || ''}`)) {
+    if (user.role === 'helper' && !isHelperRouteAllowed(req.method, fullPath)) {
       return res.status(403).json({ success: false, message: HELPER_DENIED_MESSAGE });
     }
 
     req.user = user;
-    const shopKey = req.headers['x-shop-device'];
-    if (!shopKey) return next();
-    attachShopDevice(req, shopKey).then(() => next());
+    if (!req.headers['x-shop-device'] && !isGated(user)) return next();
+    finishAuthentication(req, res, fullPath).then((goOn) => { if (goOn) next(); }, next);
   } catch (error) {
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({

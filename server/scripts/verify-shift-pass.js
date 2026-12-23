@@ -9,10 +9,11 @@
 require('./lib/alert-cleanup');
 const h = require('./lib/verify-harness');
 const crypto = require('crypto');
-const { codeSecret, checkShiftCode } = require('../utils/shift-rules');
+const { codeSecret, checkShiftCode, shiftCode, codeWindow } = require('../utils/shift-rules');
 
 const { check, api, loginOwner, assert, getDb, TEST_LOCATION_ID } = h;
 
+const API_BASE = process.env.API_BASE_URL || 'http://localhost:3001/api';
 const createdUserIds = [];
 const createdDeviceIds = [];
 const PASSWORD = 'shift123';
@@ -25,35 +26,46 @@ const IP_B = `49.37.${run}.1`;
 const IP_C = `49.38.${run}.9`;
 const IP_V6 = `2401:4900:${run.toString(16)}:1:aaaa::1`;
 const IP_V6_SAME_64 = `2401:4900:${run.toString(16)}:1:bbbb::2`;
-const ALL_KEYS = [IP_A, IP_B, IP_C, `2401:4900:${run.toString(16)}:1::/64`];
+const IP_SHOP = `49.40.${run}.7`;
+const IP_HOME = `49.41.${run}.3`;
+const IP_PRIVATE = `10.${run}.0.7`;
+const ALL_KEYS = [IP_A, IP_B, IP_C, `2401:4900:${run.toString(16)}:1::/64`, IP_SHOP, IP_HOME, IP_PRIVATE];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const from = (key, ip) => ({ 'X-Shop-Device': key, 'X-Forwarded-For': ip });
 
 let phoneSeq = 0;
 const people = {};
-async function person(role) {
-  if (people[role]) return people[role];
+// key lets a test have a second person of the same role; noShop makes one
+// linked to no shop (the legacy "any shop" rule).
+async function person(role, { key = role, noShop = false } = {}) {
+  if (people[key]) return people[key];
   if (role === 'owner') { people.owner = await loginOwner(); return people.owner; }
   const owner = await person('owner');
   phoneSeq += 1;
   const phone = '7' + String((Date.now() + phoneSeq) % 1000000000).padStart(9, '0');
   const made = await api('POST', '/users', owner.token, {
-    name: `Verify Shift ${role}`, phone, password: PASSWORD, role, location_ids: [TEST_LOCATION_ID],
+    name: `Verify Shift ${key}`, phone, password: PASSWORD, role, location_ids: noShop ? [] : [TEST_LOCATION_ID],
   });
   assert(made.status === 201, `create ${role}: ${made.status} ${made.body?.message}`);
   createdUserIds.push(made.body.data.user.id);
   const login = await api('POST', '/auth/login', null, { phone, password: PASSWORD });
   assert(login.status === 200, `login ${role}: ${login.status} ${login.body?.message}`);
-  people[role] = { id: login.body.data.user.id, token: login.body.data.token };
-  return people[role];
+  people[key] = { id: login.body.data.user.id, token: login.body.data.token };
+  return people[key];
 }
 
 async function makeDevice(token, name) {
-  const res = await api('POST', '/shift/shop-devices', token, { location_id: TEST_LOCATION_ID, name });
-  assert(res.status === 201, `Expected 201, got ${res.status}: ${res.body?.message}`);
-  createdDeviceIds.push(res.body.data.id);
-  return res.body.data;
+  const res = await fetch(`${API_BASE}/shift/shop-devices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ location_id: TEST_LOCATION_ID, name }),
+  });
+  const body = await res.json();
+  assert(res.status === 201, `Expected 201, got ${res.status}: ${body?.message}`);
+  createdDeviceIds.push(body.data.id);
+  assert(res.headers.get('cache-control') === 'no-store', `create response must not be cached: ${res.headers.get('cache-control')}`);
+  return body.data;
 }
 
 async function ownerAlerts() {
@@ -70,9 +82,11 @@ const addressRow = async (address) => (await getDb()).prepare(
 ).get(TEST_LOCATION_ID, address);
 
 let alertsBefore = null; // newest notification id before the run
+let auditBefore = 0; // newest audit row before the run
 check('(setup) remember the newest notification', async () => {
   const db = await getDb();
   alertsBefore = (await db.prepare('SELECT COALESCE(MAX(id), 0)::int AS id FROM notifications').get()).id;
+  auditBefore = (await db.prepare('SELECT COALESCE(MAX(id), 0)::int AS id FROM audit_logs').get()).id;
 });
 
 let first; // the device most checks use
@@ -131,7 +145,11 @@ check('a new address alerts the owner once; a known one does not', async () => {
   await api('GET', '/shift/ping', staff.token, undefined, from(first.key, IP_B));
   assert(await addressRow(IP_B), 'second address recorded');
   assert(await settledAlerts() === before + 1, `one alert for the new address, got ${(await ownerAlerts()) - before}`);
-  await api('GET', '/shift/ping', staff.token, undefined, from(first.key, IP_A));
+  // A second device, so the per-device write throttle cannot hide the check.
+  const spare = await makeDevice((await person('manager')).token, 'Spare tablet');
+  await api('GET', '/shift/ping', staff.token, undefined, from(spare.key, IP_A));
+  const seen = await addressRow(IP_A);
+  assert(seen.seen_from_device_id === spare.id, 'the known address really was written again');
   assert(await settledAlerts() === before + 1, 'no alert for the first address again');
   const owner = await person('owner');
   const db = await getDb();
@@ -228,6 +246,13 @@ check('a removed device stops working at once, and so does its address', async (
   assert(ping.body.shop_device === false, 'removed key no longer identifies');
   clearShopCaches();
   assert(!(await isShopAddress(db, TEST_LOCATION_ID, IP_C)), 'removed device address does not count');
+  assert(await isShopAddress(db, TEST_LOCATION_ID, IP_A), 'its older shop address moved to another device and still counts');
+  const moved = await addressRow(IP_A);
+  assert(moved.seen_from_device_id !== second.id, 'address re-attributed');
+  const audits = await db.prepare(
+    "SELECT action FROM audit_logs WHERE entity_type = 'shop_device' AND entity_id = ? ORDER BY id"
+  ).all(second.id);
+  assert(audits.map((a) => a.action).join(',') === 'shop_device_approved,shop_device_removed', JSON.stringify(audits));
   const list = await api('GET', '/shift/shop-devices', manager.token);
   assert(!list.body.data.some((d) => d.id === second.id), 'not listed');
   const again = await api('DELETE', `/shift/shop-devices/${second.id}`, manager.token);
@@ -240,8 +265,346 @@ check('the shop device header is hidden by redaction', async () => {
   assert(out['x-shop-device'] === '[redacted]' && out.authorization === '[redacted]' && out.accept === 'a', JSON.stringify(out));
 });
 
+// ─── Task 3: the shift pass and the off-shift gate ─────────────────
+
+const OFF_SHIFT_MSG = "You're not on shift. Sales, orders and photos open at the shop. Tap Start shift and scan the code on the counter screen.";
+const OFF_WIFI_MSG = 'Connect to the shop Wi-Fi to keep working.';
+const PHONE_1 = `verifyphone1${run}`;
+const PHONE_2 = `verifyphone2${run}`;
+const phone = (deviceId, ip) => ({ 'X-Device-Id': deviceId, 'X-Forwarded-For': ip });
+const codeFor = (locationId) => shiftCode(codeSecret(), locationId, codeWindow(Date.now()));
+
+let settingsBefore = null; // the three settings as found, put back by cleanup
+let tempLocationId = null;
+let shopDevice = null; // the device the gate checks use
+
+async function setShift(values) {
+  const owner = await person('owner');
+  const res = await api('PUT', '/settings', owner.token, { settings: values });
+  assert(res.status === 200, `owner sets ${JSON.stringify(values)}: ${res.status} ${res.body?.message}`);
+}
+const openPass = async (userId) => (await getDb()).prepare(
+  'SELECT * FROM shift_passes WHERE user_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1'
+).get(userId);
+const lastPass = async (userId) => (await getDb()).prepare(
+  'SELECT * FROM shift_passes WHERE user_id = ? ORDER BY id DESC LIMIT 1'
+).get(userId);
+function refused(res, code, label) {
+  assert(res.status === 403, `${label}: expected 403, got ${res.status} ${JSON.stringify(res.body).slice(0, 160)}`);
+  assert(res.body.code === code && res.body.success === false, `${label}: code ${res.body.code}`);
+  assert(res.body.message === (code === 'OFF_WIFI' ? OFF_WIFI_MSG : OFF_SHIFT_MSG), `${label}: message ${res.body.message}`);
+}
+async function startShift(token, headers, body) {
+  return api('POST', '/shift/start', token, body || { location_id: TEST_LOCATION_ID, code: codeFor(TEST_LOCATION_ID) }, headers);
+}
+
+check('(setup) note the shift settings and approve the shop device the gate checks use', async () => {
+  const db = await getDb();
+  const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('shift_pass_required', 'shift_wifi_check', 'gallery_roles')").all();
+  settingsBefore = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  const owner = await person('owner');
+  shopDevice = await makeDevice((await person('manager')).token, 'Gate counter');
+  const ping = await api('GET', '/shift/ping', owner.token, undefined, from(shopDevice.key, IP_SHOP));
+  assert(ping.body.shop_device === true, 'shop device recognised');
+  assert(await addressRow(IP_SHOP), 'shop address learned');
+});
+
+check('only the owner may change the three shift settings; bad values refused; changes audited', async () => {
+  const manager = await person('manager');
+  for (const settings of [{ shift_pass_required: '1' }, { shift_wifi_check: '0' }, { gallery_roles: 'manager' }]) {
+    const r = await api('PUT', '/settings', manager.token, { settings });
+    assert(r.status === 403 && r.body.message === 'Only the owner can change the shift pass and gallery settings.', `manager ${JSON.stringify(settings)}: ${r.status} ${r.body?.message}`);
+  }
+  const owner = await person('owner');
+  for (const settings of [{ shift_pass_required: 'yes' }, { shift_wifi_check: '2' }, { gallery_roles: 'manager,customer' }]) {
+    const r = await api('PUT', '/settings', owner.token, { settings });
+    assert(r.status === 400, `owner ${JSON.stringify(settings)}: expected 400, got ${r.status}`);
+  }
+  await setShift({ gallery_roles: 'florist_staff, manager,manager' });
+  const db = await getDb();
+  const roles = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
+  assert(roles.value === 'manager,florist_staff', `cleaned roles: ${roles.value}`);
+  await setShift({ gallery_roles: settingsBefore.gallery_roles });
+  const audits = await db.prepare(
+    "SELECT previous_state, new_state FROM audit_logs WHERE entity_type = 'setting' AND action = 'setting_changed' AND id > ? ORDER BY id"
+  ).all(auditBefore);
+  assert(audits.length === (settingsBefore.gallery_roles === 'manager,florist_staff' ? 0 : 2), `audit rows: ${audits.length}`);
+  if (audits.length) {
+    assert(audits[0].new_state.key === 'gallery_roles' && audits[0].new_state.value === 'manager,florist_staff', JSON.stringify(audits[0]));
+  }
+});
+
+check('shift pass off: counter staff with no headers works as today', async () => {
+  const staff = await person('counter_staff');
+  await setShift({ shift_pass_required: '0', shift_wifi_check: '1' });
+  const sales = await api('GET', '/sales', staff.token);
+  assert(sales.status === 200, `sales: ${sales.status}`);
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_HOME));
+  assert(status.status === 200 && status.body.required === false && status.body.state === 'not_gated', JSON.stringify(status.body));
+});
+
+check('shift pass on: an old login with no headers gets OFF_SHIFT; session, clock-out and own reads still answer', async () => {
+  const staff = await person('counter_staff');
+  await setShift({ shift_pass_required: '1' });
+  refused(await api('GET', '/sales', staff.token), 'OFF_SHIFT', 'sales');
+  refused(await api('GET', '/customers', staff.token), 'OFF_SHIFT', 'customers');
+  refused(await api('GET', '/gallery/designs', staff.token), 'OFF_SHIFT', 'gallery');
+  refused(await api('POST', '/attendance/clock-in', staff.token, { location_id: TEST_LOCATION_ID }), 'OFF_SHIFT', 'clock-in');
+  for (const path of ['/auth/me', '/attendance/today', '/attendance', '/attendance/outdoor-duty', '/pay/mine', '/staff-money/mine', '/settings/shop-info', '/shift/status']) {
+    const r = await api('GET', path, staff.token);
+    assert(r.status !== 403 && r.status !== 503, `${path}: ${r.status} ${r.body?.message}`);
+  }
+  const out = await api('POST', '/attendance/clock-out', staff.token, {});
+  assert(out.status === 400 && /No active clock-in/.test(out.body.message), `clock-out reaches the route: ${out.status} ${out.body?.message}`);
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_HOME));
+  assert(status.body.required === true && status.body.wifi_check === true && status.body.state === 'off' && status.body.pass === null, JSON.stringify(status.body));
+});
+
+check('owner, manager and rider are never gated', async () => {
+  for (const role of ['owner', 'manager', 'delivery_partner']) {
+    const p = await person(role);
+    const r = await api('GET', '/sales', p.token, undefined, { 'X-Forwarded-For': IP_HOME });
+    assert(r.status === 200, `${role}: ${r.status} ${r.body?.message}`);
+  }
+  const manager = await person('manager');
+  const start = await startShift(manager.token, phone(PHONE_1, IP_SHOP));
+  assert(start.status === 400 && start.body.message === "Managers and the owner don't need a shift pass.", `${start.status} ${start.body?.message}`);
+});
+
+check('a shop device works without a pass', async () => {
+  const staff = await person('counter_staff');
+  const r = await api('GET', '/sales', staff.token, undefined, from(shopDevice.key, IP_SHOP));
+  assert(r.status === 200, `sales on shop device: ${r.status} ${r.body?.message}`);
+  const status = await api('GET', '/shift/status', staff.token, undefined, from(shopDevice.key, IP_SHOP));
+  assert(status.body.state === 'shop_device', JSON.stringify(status.body));
+  refused(await api('GET', '/sales', staff.token, undefined, { 'X-Shop-Device': 'nonsense', 'X-Forwarded-For': IP_SHOP }), 'OFF_SHIFT', 'wrong key');
+});
+
+check('Start shift refuses: old app, wrong code, another shop, phone off the shop Wi-Fi', async () => {
+  const staff = await person('counter_staff');
+  const noId = await startShift(staff.token, { 'X-Forwarded-For': IP_SHOP });
+  assert(noId.status === 400 && noId.body.message === 'Update the app, then try again.', `no device id: ${noId.status} ${noId.body?.message}`);
+  const shortId = await startShift(staff.token, phone('abc', IP_SHOP));
+  assert(shortId.status === 400 && shortId.body.message === 'Update the app, then try again.', `bad device id: ${shortId.status}`);
+  const wrong = String((Number(codeFor(TEST_LOCATION_ID)) + 1) % 1000000).padStart(6, '0');
+  for (const body of [{ location_id: TEST_LOCATION_ID, code: wrong }, { location_id: TEST_LOCATION_ID, code: '' }, { location_id: 99999999, code: codeFor(99999999) }]) {
+    const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP), body);
+    assert(r.status === 400 && r.body.message === 'That code has changed. Scan the code on the counter screen again.', `${JSON.stringify(body)}: ${r.status} ${r.body?.message}`);
+  }
+  const db = await getDb();
+  const owner = await person('owner');
+  tempLocationId = (await db.prepare(
+    "INSERT INTO locations (name, type, created_by, is_active) VALUES ('Verify Shift Temp', 'shop', ?, 1) RETURNING id"
+  ).get(owner.id)).id;
+  const other = await startShift(staff.token, phone(PHONE_1, IP_SHOP), { location_id: tempLocationId, code: codeFor(tempLocationId) });
+  assert(other.status === 403 && other.body.message === 'You are not assigned to this location.', `not assigned: ${other.status} ${other.body?.message}`);
+  const offWifi = await startShift(staff.token, phone(PHONE_1, IP_HOME));
+  assert(offWifi.status === 403 && offWifi.body.code === 'OFF_WIFI'
+    && offWifi.body.message === "Your phone isn't on the shop Wi-Fi. Join the shop Wi-Fi and scan again.", `off wifi: ${offWifi.status} ${JSON.stringify(offWifi.body)}`);
+  assert(!(await openPass(staff.id)), 'no pass made');
+});
+
+check('Start shift at a shop whose counter screen has not been on today: 409', async () => {
+  const anywhere = await person('employee', { key: 'employee_no_shop', noShop: true });
+  const r = await startShift(anywhere.token, phone(PHONE_2, IP_SHOP), { location_id: tempLocationId, code: codeFor(tempLocationId) });
+  assert(r.status === 409 && r.body.message === "The counter screen hasn't been on today. Open the app on the counter computer first.", `${r.status} ${r.body?.message}`);
+});
+
+let firstPass = null;
+check('Start shift from the shop Wi-Fi: clocked in, pass made, the app opens on that phone only', async () => {
+  const staff = await person('counter_staff');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status} ${r.body?.message}`);
+  const { pass, attendance_id, clocked_in } = r.body.data;
+  assert(clocked_in === true && pass.location_id === TEST_LOCATION_ID && new Date(pass.ends_at) > new Date(), JSON.stringify(r.body.data));
+  const db = await getDb();
+  const att = await db.prepare('SELECT * FROM attendance WHERE id = ?').get(attendance_id);
+  assert(att && att.user_id === staff.id && att.clock_out === null && att.clock_in_method === 'shift_scan' && att.location_id === TEST_LOCATION_ID, JSON.stringify(att));
+  firstPass = await openPass(staff.id);
+  assert(firstPass && firstPass.device_id === PHONE_1 && firstPass.attendance_id === attendance_id && firstPass.last_onsite_at, 'pass row');
+  const sales = await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(sales.status === 200, `sales with the pass: ${sales.status}`);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_2, IP_SHOP)), 'OFF_SHIFT', 'another phone');
+  refused(await api('GET', '/sales', staff.token, undefined, { 'X-Forwarded-For': IP_SHOP }), 'OFF_SHIFT', 'no device id');
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(status.body.state === 'on' && status.body.pass && status.body.pass.location_id === TEST_LOCATION_ID, JSON.stringify(status.body));
+});
+
+check('Start shift again keeps the same clock-in and replaces the old pass', async () => {
+  const staff = await person('counter_staff');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200 && r.body.data.clocked_in === false && r.body.data.attendance_id === firstPass.attendance_id, JSON.stringify(r.body));
+  const db = await getDb();
+  const old = await db.prepare('SELECT ended_reason FROM shift_passes WHERE id = ?').get(firstPass.id);
+  assert(old.ended_reason === 'replaced', `old pass: ${old.ended_reason}`);
+  const open = await db.prepare('SELECT COUNT(*)::int AS n FROM attendance WHERE user_id = ? AND clock_out IS NULL').get(staff.id);
+  assert(open.n === 1, `open clock-ins: ${open.n}`);
+});
+
+check('off the shop Wi-Fi: 3-minute grace, then OFF_WIFI; Wi-Fi check off lets it through', async () => {
+  const staff = await person('counter_staff');
+  const pass = await openPass(staff.id);
+  const db = await getDb();
+  await db.prepare("UPDATE shift_passes SET last_onsite_at = CURRENT_TIMESTAMP - INTERVAL '60 seconds' WHERE id = ?").run(pass.id);
+  const inGrace = await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_HOME));
+  assert(inGrace.status === 200, `within grace: ${inGrace.status} ${inGrace.body?.message}`);
+  await db.prepare("UPDATE shift_passes SET last_onsite_at = CURRENT_TIMESTAMP - INTERVAL '200 seconds' WHERE id = ?").run(pass.id);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_HOME)), 'OFF_WIFI', 'grace over');
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_HOME));
+  assert(status.body.state === 'off_wifi' && status.body.pass, JSON.stringify(status.body));
+  await setShift({ shift_wifi_check: '0' });
+  const anyIp = await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_HOME));
+  assert(anyIp.status === 200, `wifi check off: ${anyIp.status}`);
+  await setShift({ shift_wifi_check: '1' });
+  const back = await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(back.status === 200, `back on the shop wifi: ${back.status}`);
+  const touched = await openPass(staff.id);
+  assert(Date.now() - new Date(touched.last_onsite_at).getTime() < 30000, 'last on-site time refreshed');
+});
+
+check('the geofence event route works off shift; clocking out someone else does not', async () => {
+  const staff = await person('counter_staff');
+  const exit = await api('POST', '/staff/geofence-event', staff.token, { location_id: TEST_LOCATION_ID, event_type: 'exit' }, { 'X-Forwarded-For': IP_HOME });
+  assert(exit.status === 200 && exit.body.action === 'exit_recorded', `geofence exit: ${exit.status} ${exit.body?.message}`);
+  const other = await person('employee', { key: 'employee_no_shop', noShop: true });
+  refused(await api('POST', '/attendance/clock-out', staff.token, { user_id: other.id }, { 'X-Forwarded-For': IP_HOME }), 'OFF_SHIFT', 'clock out someone else');
+});
+
+check('clock-out from home with no pass on that phone ends the pass', async () => {
+  const staff = await person('counter_staff');
+  const pass = await openPass(staff.id);
+  const out = await api('POST', '/attendance/clock-out', staff.token, {}, phone(PHONE_2, IP_HOME));
+  assert(out.status === 200 && out.body.data.clock_out, `clock-out: ${out.status} ${out.body?.message}`);
+  const db = await getDb();
+  const ended = await db.prepare('SELECT ended_at, ended_reason FROM shift_passes WHERE id = ?').get(pass.id);
+  assert(ended.ended_at && ended.ended_reason === 'clock_out', JSON.stringify(ended));
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'after clock-out');
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(status.body.state === 'off' && status.body.ended_reason === 'clock_out', JSON.stringify(status.body));
+});
+
+check('a pass past closing time ends: OFF_SHIFT and status says closing', async () => {
+  const staff = await person('counter_staff');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200 && r.body.data.clocked_in === true, `start again: ${r.status} ${r.body?.message}`);
+  const pass = await openPass(staff.id);
+  const db = await getDb();
+  await db.prepare("UPDATE shift_passes SET ends_at = CURRENT_TIMESTAMP - INTERVAL '1 minute' WHERE id = ?").run(pass.id);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'past closing');
+  const status = await api('GET', '/shift/status', staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(status.body.state === 'off' && status.body.ended_reason === 'closing' && status.body.ended_at, JSON.stringify(status.body));
+});
+
+check('an automatic clock-out (any path) also ends the pass', async () => {
+  const staff = await person('counter_staff');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status}`);
+  const db = await getDb();
+  // What the geofence timeout sweep writes.
+  await db.prepare("UPDATE attendance SET clock_out = CURRENT_TIMESTAMP, clock_out_method = 'auto_timeout' WHERE id = ?").run(r.body.data.attendance_id);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'after auto clock-out');
+  const pass = await lastPass(staff.id);
+  assert(pass.ended_reason === 'clock_out', `ended_reason ${pass.ended_reason}`);
+});
+
+check('log out on the phone ends its pass; the manager can end one; both audited or immediate', async () => {
+  const staff = await person('counter_staff');
+  let r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status}`);
+  const otherPhone = await api('POST', '/shift/leave', staff.token, {}, phone(PHONE_2, IP_HOME));
+  assert(otherPhone.status === 200 && otherPhone.body.ended === 0, 'leave on another phone ends nothing');
+  const leave = await api('POST', '/shift/leave', staff.token, {}, phone(PHONE_1, IP_HOME));
+  assert(leave.status === 200 && leave.body.ended === 1, `leave: ${JSON.stringify(leave.body)}`);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'after leave');
+  assert((await lastPass(staff.id)).ended_reason === 'logout', 'logout reason');
+
+  r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  const manager = await person('manager');
+  refused(await api('GET', `/shift/passes?location_id=${TEST_LOCATION_ID}`, staff.token, undefined, phone(PHONE_2, IP_HOME)), 'OFF_SHIFT', 'staff list');
+  const onShiftList = await api('GET', `/shift/passes?location_id=${TEST_LOCATION_ID}`, staff.token, undefined, phone(PHONE_1, IP_SHOP));
+  assert(onShiftList.status === 403 && !onShiftList.body.code, `staff cannot list passes: ${onShiftList.status}`);
+  const list = await api('GET', `/shift/passes?location_id=${TEST_LOCATION_ID}`, manager.token);
+  const mine = list.body.data.find((p) => p.user_id === staff.id);
+  assert(list.status === 200 && mine && mine.user_name && !('device_id' in mine), JSON.stringify(list.body).slice(0, 300));
+  const end = await api('POST', `/shift/passes/${mine.id}/end`, manager.token);
+  assert(end.status === 200, `end: ${end.status}`);
+  const again = await api('POST', `/shift/passes/${mine.id}/end`, manager.token);
+  assert(again.status === 404, `end twice: ${again.status}`);
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'after manager ended it');
+  const db = await getDb();
+  const audit = await db.prepare("SELECT user_id FROM audit_logs WHERE entity_type = 'shift_pass' AND entity_id = ? AND action = 'shift_pass_ended'").get(mine.id);
+  assert(audit && audit.user_id === manager.id, 'audited');
+});
+
+check('hasLiveSession: pass or recent shop device for gated roles, always for others', async () => {
+  const { hasLiveSession, clearShiftSettingsCache } = require('../utils/shift-gate');
+  clearShiftSettingsCache();
+  const staff = await person('counter_staff');
+  const manager = await person('manager');
+  const db = await getDb();
+  await db.prepare('UPDATE shop_devices SET last_user_id = NULL WHERE last_user_id = ?').run(staff.id);
+  assert(await hasLiveSession(db, manager.id), 'manager');
+  assert(!(await hasLiveSession(db, staff.id)), 'staff with no pass');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status}`);
+  assert(await hasLiveSession(db, staff.id), 'staff with a pass');
+  await api('POST', '/shift/leave', staff.token, {}, phone(PHONE_1, IP_SHOP));
+  assert(!(await hasLiveSession(db, staff.id)), 'after leave');
+  await db.prepare('UPDATE shop_devices SET last_user_id = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ?').run(staff.id, shopDevice.id);
+  assert(await hasLiveSession(db, staff.id), 'on the shop device');
+  await db.prepare("UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP - INTERVAL '20 minutes' WHERE id = ?").run(shopDevice.id);
+  assert(!(await hasLiveSession(db, staff.id)), 'shop device 20 minutes ago');
+});
+
+check('the Start shift code shows on a signed-out shop device', async () => {
+  const signedOut = await fetch(`${API_BASE}/shift/code`, { headers: { 'X-Shop-Device': shopDevice.key, 'X-Forwarded-For': IP_SHOP } });
+  const body = await signedOut.json();
+  assert(signedOut.status === 200 && body.location_id === TEST_LOCATION_ID, `${signedOut.status} ${JSON.stringify(body).slice(0, 120)}`);
+  assert(signedOut.headers.get('cache-control') === 'no-store', 'no-store');
+  assert(checkShiftCode(codeSecret(), TEST_LOCATION_ID, body.code, Date.now()), 'valid code');
+  for (const headers of [{}, { 'X-Shop-Device': 'nonsense' }]) {
+    const r = await api('GET', '/shift/code', null, undefined, headers);
+    assert(r.status === 401, `no key or wrong key: ${r.status}`);
+  }
+});
+
+check('in production a private address is never learned as the shop address', async () => {
+  const { learnAddress } = require('../utils/shop-device');
+  const db = await getDb();
+  const saved = { env: process.env.NODE_ENV, warn: console.warn };
+  let warnings = 0;
+  try {
+    process.env.NODE_ENV = 'production';
+    console.warn = () => { warnings += 1; };
+    await learnAddress(db, { id: shopDevice.id, location_id: TEST_LOCATION_ID, name: 'Gate counter' }, IP_PRIVATE);
+    await learnAddress(db, { id: shopDevice.id, location_id: TEST_LOCATION_ID, name: 'Gate counter' }, `::ffff:${IP_PRIVATE}`);
+  } finally {
+    process.env.NODE_ENV = saved.env;
+    console.warn = saved.warn;
+  }
+  assert(!(await addressRow(IP_PRIVATE)), 'not learned');
+  assert(warnings === 1, `one warning, got ${warnings}`);
+});
+
 async function cleanup() {
   const db = await getDb();
+  // Put the shift settings back through the owner, so the server forgets
+  // its cached values at once; the database write is the fallback.
+  if (settingsBefore) {
+    try { await setShift(settingsBefore); } catch (err) { console.error(`   (cleanup warning: settings: ${err.message})`); }
+    for (const [k, v] of Object.entries(settingsBefore)) {
+      await db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(v, k);
+    }
+  }
+  for (const id of createdUserIds) {
+    await db.prepare('DELETE FROM shift_passes WHERE user_id = ?').run(id);
+    await db.prepare('DELETE FROM geofence_events WHERE user_id = ?').run(id);
+    await db.prepare('DELETE FROM attendance WHERE user_id = ?').run(id);
+  }
+  if (tempLocationId) await db.prepare('DELETE FROM locations WHERE id = ?').run(tempLocationId);
+  if (auditBefore) {
+    await db.prepare("DELETE FROM audit_logs WHERE id > ? AND entity_type IN ('setting', 'shop_device', 'shift_pass')").run(auditBefore);
+  }
   for (const id of createdDeviceIds) await db.prepare('DELETE FROM shop_devices WHERE id = ?').run(id);
   for (const key of ALL_KEYS) {
     await db.prepare('DELETE FROM shop_network_addresses WHERE location_id = ? AND address = ?').run(TEST_LOCATION_ID, key);

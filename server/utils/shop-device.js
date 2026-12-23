@@ -1,7 +1,7 @@
 // Approved shop devices and the shop's internet address, which the server
 // learns from the requests those devices make.
 const crypto = require('crypto');
-const { networkKey } = require('./shift-rules');
+const { networkKey, isPrivateAddress } = require('./shift-rules');
 const { notifyByRole } = require('../routes/notifications');
 
 const DEVICE_CACHE_MS = 60 * 1000;
@@ -11,6 +11,7 @@ const LEARN_EVERY_MS = 60 * 1000;
 const deviceCache = new Map(); // key hash -> { device, at }
 const addressCache = new Map(); // location id -> { addresses: Set, at }
 const learnedAt = new Map(); // "device:address" -> ms of the last write
+let warnedPrivate = false;
 let cacheGeneration = 0; // stops a lookup in flight from re-caching a removed device
 
 const hashKey = (rawKey) => crypto.createHash('sha256').update(rawKey).digest('hex');
@@ -39,6 +40,15 @@ async function identifyShopDevice(db, rawKey) {
 async function learnAddress(db, device, ip, userId = null) {
   const net = networkKey(ip);
   if (!net) return;
+  // In production a private address means the proxy did not pass the real
+  // client address; learning it would make every request "shop Wi-Fi".
+  if (process.env.NODE_ENV === 'production' && isPrivateAddress(ip)) {
+    if (!warnedPrivate) {
+      warnedPrivate = true;
+      console.warn('Shift pass: a shop device request came from a private address; not learned. Check that the proxy sends X-Forwarded-For.');
+    }
+    return;
+  }
   const throttleKey = `${device.id}:${net.address}`;
   if (Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
   learnedAt.set(throttleKey, Date.now());
@@ -85,11 +95,9 @@ async function learnAddress(db, device, ip, userId = null) {
   }
 }
 
-// Seen from a shop device of this location in the last 24 hours. Addresses
-// last seen from a removed device (one taken home) do not count.
-async function isShopAddress(db, locationId, ip) {
-  const net = networkKey(ip);
-  if (!net) return false;
+// Addresses seen from a shop device of this location in the last 24 hours.
+// Addresses last seen from a removed device (one taken home) do not count.
+async function freshAddresses(db, locationId) {
   const id = Number(locationId);
   let hit = addressCache.get(id);
   if (!hit || Date.now() - hit.at >= ADDRESS_CACHE_MS) {
@@ -97,13 +105,24 @@ async function isShopAddress(db, locationId, ip) {
     const rows = await db.prepare(`
       SELECT a.address FROM shop_network_addresses a
       LEFT JOIN shop_devices d ON d.id = a.seen_from_device_id
-      WHERE a.location_id = ? AND d.removed_at IS NULL
+      WHERE a.location_id = ? AND d.id IS NOT NULL AND d.removed_at IS NULL
         AND a.last_seen_at > CURRENT_TIMESTAMP - INTERVAL '24 hours'
     `).all(id);
     hit = { addresses: new Set(rows.map((r) => r.address)), at: Date.now() };
     if (generation === cacheGeneration) addressCache.set(id, hit);
   }
-  return hit.addresses.has(net.address);
+  return hit.addresses;
 }
 
-module.exports = { hashKey, identifyShopDevice, learnAddress, isShopAddress, clearShopCaches };
+async function isShopAddress(db, locationId, ip) {
+  const net = networkKey(ip);
+  if (!net) return false;
+  return (await freshAddresses(db, locationId)).has(net.address);
+}
+
+// Has any shop device of this location been on in the last 24 hours?
+async function hasShopAddress(db, locationId) {
+  return (await freshAddresses(db, locationId)).size > 0;
+}
+
+module.exports = { hashKey, identifyShopDevice, learnAddress, isShopAddress, hasShopAddress, clearShopCaches };

@@ -146,10 +146,44 @@ router.get('/', authorize('owner', 'manager'), async (req, res, next) => {
   }
 });
 
+// Shift pass and gallery access: owner only, every change audited.
+const SHIFT_SETTING_KEYS = ['shift_pass_required', 'shift_wifi_check', 'gallery_roles'];
+const GALLERY_ROLE_CHOICES = ['manager', 'counter_staff', 'employee', 'florist_staff'];
+
+function ownerOnlyShiftSettings(req, res, next) {
+  const settings = req.body && req.body.settings;
+  const touches = settings && typeof settings === 'object'
+    && SHIFT_SETTING_KEYS.some((k) => Object.prototype.hasOwnProperty.call(settings, k));
+  if (touches && req.user.role !== 'owner') {
+    return res.status(403).json({ success: false, message: 'Only the owner can change the shift pass and gallery settings.' });
+  }
+  return next();
+}
+
+// Cleans the three values in place; returns a message when one is wrong.
+function normalizeShiftSettings(st) {
+  for (const k of ['shift_pass_required', 'shift_wifi_check']) {
+    if (!Object.prototype.hasOwnProperty.call(st, k)) continue;
+    const v = String(st[k] == null ? '' : st[k]).trim();
+    if (v !== '0' && v !== '1') return 'Pick on or off.';
+    st[k] = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(st, 'gallery_roles')) {
+    const picked = String(st.gallery_roles == null ? '' : st.gallery_roles)
+      .split(',').map((r) => r.trim()).filter(Boolean);
+    if (picked.some((r) => !GALLERY_ROLE_CHOICES.includes(r))) {
+      return 'Pick who can see the gallery: manager, counter staff, employee or florist.';
+    }
+    st.gallery_roles = GALLERY_ROLE_CHOICES.filter((r) => picked.includes(r)).join(',');
+  }
+  return null;
+}
+
 // ─── PUT /api/settings ──────────────────────────────────────
 // Only Owner can update settings
 router.put(
   '/',
+  ownerOnlyShiftSettings,
   authorize('owner'),
   [
     body('settings')
@@ -285,6 +319,13 @@ router.put(
       }
       const limitErr = normalizeStaffMoneyLimits(settings);
       if (limitErr) return res.status(400).json({ success: false, message: limitErr });
+      const shiftErr = normalizeShiftSettings(settings);
+      if (shiftErr) return res.status(400).json({ success: false, message: shiftErr });
+      const shiftKeys = SHIFT_SETTING_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(settings, k));
+      const adbShift = shiftKeys.length ? await getAsyncDb() : null;
+      const shiftBefore = adbShift
+        ? await adbShift.prepare(`SELECT id, key, value FROM settings WHERE key IN (${shiftKeys.map(() => '?').join(',')})`).all(...shiftKeys)
+        : [];
 
       // Spare bills (bills PR 2): a whole number from 0 to 10. The first
       // spare day is set once by the server, never from here (no backfill).
@@ -310,6 +351,18 @@ router.put(
         }
       });
       tx();
+
+      // Shift pass and gallery access: audit each real change, and let the
+      // gate see the new values at once.
+      for (const row of shiftBefore) {
+        const newValue = String(settings[row.key]);
+        if (String(row.value) === newValue) continue;
+        await adbShift.prepare(`
+          INSERT INTO audit_logs (entity_type, entity_id, user_id, action, previous_state, new_state, created_at)
+          VALUES ('setting', ?, ?, 'setting_changed', ?, ?, CURRENT_TIMESTAMP)
+        `).run(row.id, req.user.id, JSON.stringify({ key: row.key, value: row.value }), JSON.stringify({ key: row.key, value: newValue }));
+      }
+      if (shiftKeys.length) require('../utils/shift-gate').clearShiftSettingsCache();
 
       // The watermark text or switch changed: rebuild the customer copies in the background
       if ('gallery_watermark_on' in settings || 'shop_name' in settings) {

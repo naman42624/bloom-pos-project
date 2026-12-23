@@ -276,6 +276,11 @@ httpServer.listen(PORT, () => {
   // ─── Geofence timeout auto clock-out (check every 60 seconds) ──
   const CLOCKOUT_SWEEP_GRACE_HOURS = 4; // hours past the last matched shift-segment end before auto-closing
   const CLOCKOUT_SWEEP_FALLBACK_HOURS = 16; // no shift configured at all — flat safety net
+  // A shift pass ends with any clock-out; the gate would also end it on the
+  // next request, this ends it (and its live messages) at once.
+  const endShiftPasses = (userId, attendanceId) => getAsyncDb()
+    .then((adb) => require('./utils/shift-gate').endPasses(adb, { userId, attendanceId, reason: 'clock_out' }))
+    .catch((err) => console.error('End shift pass on auto clock-out failed:', err.message));
   setInterval(() => {
     try {
       const db = getDb();
@@ -326,6 +331,7 @@ httpServer.listen(PORT, () => {
         `).run(now, Math.round(totalHours * 100) / 100, Math.round(totalHours * 100) / 100, event.attendance_id);
 
         db.prepare('UPDATE geofence_events SET processed = 1, auto_action = ? WHERE id = ?').run('auto_clock_out', event.id);
+        endShiftPasses(event.user_id, event.attendance_id);
 
         console.log(`⏰ Auto clock-out: user ${event.user_id} after ${event.geofence_timeout_minutes}min geofence timeout`);
       }
@@ -410,6 +416,7 @@ httpServer.listen(PORT, () => {
           total_hours = ?, effective_hours = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
         `).run(clockOutIso, Math.round(totalHours * 100) / 100, Math.round(totalHours * 100) / 100, session.id);
+        endShiftPasses(session.user_id, session.id);
 
         console.log(`⏰ Clock-out sweep: closed session ${session.id} for user ${session.user_id}, open since ${session.clock_in}`);
       }
