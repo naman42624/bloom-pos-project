@@ -19,6 +19,8 @@ const OFF_SHIFT_ROUTES = [
   ['GET', /^\/api\/attendance\/today\/?$/, 'own attendance today (always own)'],
   ['GET', /^\/api\/attendance\/?$/, 'own attendance history (gated roles see only their own)'],
   ['GET', /^\/api\/attendance\/outdoor-duty\/?$/, 'own outdoor duty (gated roles see only their own)'],
+  ['GET', /^\/api\/locations\/?$/, 'My attendance shop list (only their own linked shops, no sales)'],
+  ['GET', /^\/api\/staff\/shifts\/?$/, 'own shift start on My attendance (gated roles see only their own)'],
   ['POST', /^\/api\/staff\/geofence-event\/?$/, 'leaving the shop, auto clock-out'],
   ['GET', /^\/api\/pay\/mine\/?$/, 'My pay'],
   ['GET', /^\/api\/staff-money\/mine\/?$/, 'own advances and shopping money'],

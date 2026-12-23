@@ -360,6 +360,24 @@ check('shift pass on: an old login with no headers gets OFF_SHIFT; session, cloc
   assert(status.body.required === true && status.body.wifi_check === true && status.body.state === 'off' && status.body.pass === null, JSON.stringify(status.body));
 });
 
+check('off shift, every call My attendance and My pay make on load still answers', async () => {
+  const staff = await person('counter_staff');
+  // AttendanceScreen fetchData (Promise.all + getShifts) and MyPayScreen.
+  const calls = [
+    ['/attendance/today', (b) => b.data && 'attendance' in b.data],
+    ['/locations', (b) => Array.isArray(b.data.locations) && b.data.locations.every((l) => l.id === TEST_LOCATION_ID)],
+    ['/attendance?limit=7', (b) => Array.isArray(b.data.attendance) && b.data.attendance.every((a) => a.user_id === staff.id)],
+    ['/staff/shifts', (b) => Array.isArray(b.data) && b.data.every((x) => x.user_id === staff.id)],
+    ['/pay/mine', null],
+  ];
+  for (const [path, shape] of calls) {
+    const r = await api('GET', path, staff.token, undefined, phone(PHONE_1, IP_HOME));
+    assert(r.status === 200, `${path}: ${r.status} ${r.body?.message}`);
+    if (shape) assert(shape(r.body), `${path}: ${JSON.stringify(r.body).slice(0, 160)}`);
+  }
+  refused(await api('GET', `/locations/${TEST_LOCATION_ID}`, staff.token, undefined, phone(PHONE_1, IP_HOME)), 'OFF_SHIFT', 'one location stays gated');
+});
+
 check('owner, manager and rider are never gated', async () => {
   for (const role of ['owner', 'manager', 'delivery_partner']) {
     const p = await person(role);
