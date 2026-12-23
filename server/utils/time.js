@@ -1,5 +1,3 @@
-const { getDb } = require('../config/database');
-
 let cachedTimezone = null;
 let cacheExpiry = 0;
 
@@ -11,6 +9,8 @@ function getTimezone() {
   const now = Date.now();
   if (cachedTimezone && now < cacheExpiry) return cachedTimezone;
   try {
+    // Required here so the pure helpers below load without a database.
+    const { getDb } = require('../config/database');
     const db = getDb();
     const row = db.prepare("SELECT value FROM settings WHERE key = 'timezone'").get();
     cachedTimezone = (row && row.value) || 'Asia/Kolkata';
