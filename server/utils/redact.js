@@ -3,7 +3,11 @@
 // anyone who reads a log line could otherwise use an unspent link.
 function redactSecrets(url) {
   if (typeof url !== 'string') return url;
-  return url.replace(/\/join\/[^/?#]+/g, '/join/[redacted]');
+  return url
+    .replace(/\/join\/[^/?#]+/g, '/join/[redacted]')
+    // Signed gallery file links work for 10 minutes for anyone holding them.
+    .replace(/(\/api\/gallery\/file\/[^?#]*\?(?:[^#]*&)?s=)[^&#]+/g, '$1[redacted]')
+    .replace(/(\/api\/gallery\/owner-file\/\d+\/\d+\/)[^/?#]+/g, '$1[redacted]');
 }
 
 // Headers that sign someone or a device in. Use this before logging headers.

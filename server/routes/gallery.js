@@ -8,7 +8,8 @@ const fs = require('fs');
 const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT } = require('../utils/gallery-access');
-const { listDesigns, resolveDesign, designDetail, filterDesignIds, url } = require('../utils/gallery-query');
+const { listDesigns, resolveDesign, designDetail, filterDesignIds } = require('../utils/gallery-query');
+const { fileUrlFor, ownerFileUrl } = require('../utils/gallery-signed');
 const { PUBLIC_APP_URL, publicUrlMissingInProduction } = require('../utils/public-url');
 const { allocateCode } = require('../utils/gallery-codes');
 const gm = require('../utils/gallery-media');
@@ -245,7 +246,7 @@ router.get('/designs', authorize(...GALLERY_BROWSE), async (req, res, next) => {
       return fail(res, 403, 'Only the owner or a manager can see archived designs.');
     }
     const db = await getDb();
-    const out = await listDesigns(db, req.query, { archived });
+    const out = await listDesigns(db, req.query, { archived, viewer: req.user });
     return res.json({ success: true, data: out.data, total: out.total, to_tag_count: out.to_tag_count });
   } catch (err) {
     return next(err);
@@ -259,7 +260,7 @@ router.get('/designs/:idOrCode', authorize(...GALLERY_BROWSE), async (req, res, 
     // Editors can open an archived design, so they can bring it back.
     const found = await resolveDesign(db, req.params.idOrCode, { allowArchived: GALLERY_EDIT.includes(req.user.role) });
     if (!found) return fail(res, 404, "We couldn't find that design.");
-    const data = await designDetail(db, found.design, found.resolvedFrom, req.user.role);
+    const data = await designDetail(db, found.design, found.resolvedFrom, req.user);
     return res.json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -478,7 +479,7 @@ router.put('/designs/:id', authorize(...GALLERY_EDIT), async (req, res, next) =>
     const db = await getDb();
     const found = await resolveDesign(db, id);
     if (!found) return fail(res, 404, NOT_FOUND);
-    const data = await designDetail(db, found.design, null, req.user.role);
+    const data = await designDetail(db, found.design, null, req.user);
     return res.json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -541,7 +542,7 @@ router.post('/designs/:id/unarchive', authorize(...GALLERY_EDIT), async (req, re
     if (out) return fail(res, out.status, out.message);
     const db = await getDb();
     const found = await resolveDesign(db, id);
-    const data = await designDetail(db, found.design, null, req.user.role);
+    const data = await designDetail(db, found.design, null, req.user);
     return res.json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -854,7 +855,7 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       if (!cover) continue;
       seen.add(d.id);
       if (cover.kind === 'video') {
-        out.push({ design_id: d.id, code: d.code, kind: 'video', url: url(cover.video_path), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
+        out.push({ design_id: d.id, code: d.code, kind: 'video', url: fileUrlFor(req.user, cover, 'video'), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
         continue;
       }
       // display -> watermark -> code stamp. Rebuilt when the watermark settings changed.
@@ -878,7 +879,8 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
           rel = cur.share_path;
         }
       }
-      out.push({ design_id: d.id, code: d.code, kind: 'photo', url: url(rel), filename: `${d.code}.jpg`, mime: 'image/jpeg', text: d.code });
+      // The link serves the cover's share copy (rel above), read again when it is opened.
+      out.push({ design_id: d.id, code: d.code, kind: 'photo', url: fileUrlFor(req.user, cover, 'share'), filename: `${d.code}.jpg`, mime: 'image/jpeg', text: d.code });
     }
     if (out.length) {
       await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
@@ -918,10 +920,10 @@ router.post('/customer-view', authorize(...GALLERY_SELL), async (req, res, next)
         if (!wm) continue;
         outs.push({
           kind: m.kind,
-          thumb_url: url(wm.wm_thumb_path),
-          display_url: url(wm.wm_display_path),
-          poster_url: m.kind === 'video' ? url(wm.wm_display_path) : null,
-          video_url: url(m.video_path),
+          thumb_url: fileUrlFor(req.user, m, 'customer_thumb'),
+          display_url: fileUrlFor(req.user, m, 'customer_display'),
+          poster_url: m.kind === 'video' ? fileUrlFor(req.user, m, 'customer_display') : null,
+          video_url: m.video_path ? fileUrlFor(req.user, m, 'video') : null,
         });
       }
       return outs.length ? { id: d.id, code: d.code, media: outs } : null;
@@ -1099,7 +1101,7 @@ router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, asy
     await db.prepare("UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(rel, req.user.id);
     if (old && old.value && old.value !== rel) gm.removeFiles([old.value]);
     gm.startWatermarkBackfill(getDb);
-    return res.json({ success: true, data: { logo_url: url(rel) } });
+    return res.json({ success: true, data: { logo_url: ownerFileUrl(req.user, rel) } });
   } catch (err) {
     return next(err);
   } finally {
@@ -1123,7 +1125,7 @@ router.delete('/watermark-logo', authorize('owner'), async (req, res, next) => {
 
 // GET /api/gallery/watermark-preview: the newest photo (or a grey sample)
 // with today's watermark settings. Never cached.
-router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => {
+router.get('/watermark-preview', authorize('owner'), async (req, res, next) => {
   let sample = null;
   try {
     const db = await getDb();
@@ -1146,7 +1148,7 @@ router.get('/watermark-preview', authorize('owner'), async (_req, res, next) => 
     }
     gm.cleanPreviewFiles(rel); // older previews, including ones left by an earlier server run
     res.set('Cache-Control', 'no-store');
-    return res.json({ success: true, url: url(rel) });
+    return res.json({ success: true, url: ownerFileUrl(req.user, rel) });
   } catch (err) {
     return next(err);
   } finally {

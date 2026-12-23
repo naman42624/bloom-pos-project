@@ -7,6 +7,7 @@ const { createNotification, notifyByRole } = require('./notifications');
 const { settleAlerts } = require('../utils/alert-events');
 const { todayStr: localToday, nowLocal } = require('../utils/time');
 const { safeParseJSON } = require('../utils/json');
+const { signLineImages } = require('../utils/gallery-signed');
 
 const router = express.Router();
 
@@ -457,6 +458,8 @@ router.get('/tasks', authenticate, authorize('owner', 'manager', 'employee', 'co
 
     await attachMaterialsToTasks(db, tasks);
     await attachVoiceNotesToTasks(db, tasks);
+    // A gallery picture on a line goes out as a signed link to its watermarked copy.
+    await signLineImages(db, req.user, tasks, ['item_image_url', 'product_image']);
 
     res.json({ success: true, data: tasks });
   } catch (err) { next(err); }
@@ -501,6 +504,8 @@ router.get('/my-tasks', authenticate, async (req, res, next) => {
     // inline (2026-08-31 follow-up) — same batch helpers GET /tasks uses.
     await attachMaterialsToTasks(db, tasks);
     await attachVoiceNotesToTasks(db, tasks);
+    // A gallery picture on a line goes out as a signed link to its watermarked copy.
+    await signLineImages(db, req.user, tasks, ['item_image_url', 'product_image']);
 
     res.json({ success: true, data: tasks });
   } catch (err) { next(err); }

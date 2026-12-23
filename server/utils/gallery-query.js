@@ -2,12 +2,16 @@
 // Every value is a bound parameter. The only text put into SQL is made of
 // fixed fragments and "?" placeholders.
 const { canSeePrice } = require('./gallery-access');
+const { fileUrlFor } = require('./gallery-signed');
 
 const DEFAULT_LIMIT = 60;
 const MAX_LIMIT = 120;
 const SORTS = ['best', 'newest', 'shared', 'ordered'];
 
-const url = (rel) => (rel ? `/uploads/${rel}` : null);
+// Gallery files are refused at /uploads/gallery; pictures go out as signed links.
+// Signed link to one size of a media row for this viewer, or null when the
+// row has no such file.
+const fileUrl = (viewer, id, has, size) => (has ? fileUrlFor(viewer, { id }, size) : null);
 const num = (v) => (v === null || v === undefined ? null : Number(v));
 
 function positiveInt(v, fallback) {
@@ -107,13 +111,14 @@ async function filterDesignIds(db, query, cap) {
   return rows.map((r) => r.id);
 }
 
+// opts.viewer: the signed-in user; picture links are signed for them.
 async function listDesigns(db, query, opts = {}) {
   const sort = SORTS.includes(query.sort) ? query.sort : 'best';
   const { limit, offset } = parsePaging(query);
   const { where, params } = buildFilters(query, opts);
   const rows = await db.prepare(
     `SELECT d.id, d.code, d.title, d.type_id, d.is_best,
-            c.kind AS cover_kind, c.thumb_path AS cover_thumb, c.display_path AS cover_display,
+            c.id AS cover_id, c.kind AS cover_kind, c.thumb_path AS cover_thumb, c.display_path AS cover_display,
             (SELECT COUNT(*) FROM gallery_media m WHERE m.design_id = d.id) AS media_count,
             EXISTS (SELECT 1 FROM gallery_media v WHERE v.design_id = d.id AND v.kind = 'video') AS has_video
        FROM gallery_designs d
@@ -136,7 +141,11 @@ async function listDesigns(db, query, opts = {}) {
       title: r.title || null,
       type_id: r.type_id,
       is_best: Number(r.is_best) === 1,
-      cover: r.cover_kind ? { kind: r.cover_kind, thumb_url: url(r.cover_thumb), display_url: url(r.cover_display) } : null,
+      cover: r.cover_kind ? {
+        kind: r.cover_kind,
+        thumb_url: fileUrl(opts.viewer, r.cover_id, r.cover_thumb, 'thumb'),
+        display_url: fileUrl(opts.viewer, r.cover_id, r.cover_display, 'display'),
+      } : null,
       media_count: Number(r.media_count),
       has_video: r.has_video === true || r.has_video === 't',
     })),
@@ -173,7 +182,10 @@ function shelfPrice(r) {
   return round2(Number(r.unit_price) + Number(r.tax_amount || 0) / qty);
 }
 
-async function designDetail(db, design, resolvedFrom, role) {
+// viewer: the signed-in user. Picture links are signed for them; the
+// full-quality original is only linked for the owner.
+async function designDetail(db, design, resolvedFrom, viewer) {
+  const role = viewer.role;
   const type = await db.prepare('SELECT id, name FROM gallery_types WHERE id = ?').get(design.type_id);
   const tags = await db.prepare(
     `SELECT g.id, g.tag_group, g.name FROM gallery_design_tags dt JOIN gallery_tags g ON g.id = dt.tag_id
@@ -200,11 +212,11 @@ async function designDetail(db, design, resolvedFrom, role) {
     media: media.map((m) => ({
       id: m.id,
       kind: m.kind,
-      display_url: url(m.display_path),
-      thumb_url: url(m.thumb_path),
-      hq_url: url(m.hq_path),
-      video_url: url(m.video_path),
-      poster_url: url(m.poster_path),
+      display_url: fileUrl(viewer, m.id, m.display_path, 'display'),
+      thumb_url: fileUrl(viewer, m.id, m.thumb_path, 'thumb'),
+      hq_url: role === 'owner' ? fileUrl(viewer, m.id, m.hq_path, 'original') : null,
+      video_url: fileUrl(viewer, m.id, m.video_path, 'video'),
+      poster_url: fileUrl(viewer, m.id, m.poster_path, 'display'),
       near_duplicate: m.near_media_id ? { media_id: m.near_media_id, design_id: m.near_design_id, code: m.near_code } : null,
     })),
     share_count: Number(design.share_count || 0),
@@ -231,4 +243,4 @@ async function designDetail(db, design, resolvedFrom, role) {
   return out;
 }
 
-module.exports = { url, filterDesignIds, listDesigns, resolveDesign, designDetail, parseIds, escapeLike };
+module.exports = { filterDesignIds, listDesigns, resolveDesign, designDetail, parseIds, escapeLike };

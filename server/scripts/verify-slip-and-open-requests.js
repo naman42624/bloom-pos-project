@@ -323,8 +323,15 @@ check('public slip shows only the watermarked copy of a gallery picture; other i
     const raw = JSON.stringify(res.body);
     assert(!raw.includes(rel), 'clean gallery path appears on the public slip');
     const url = res.body.data.items[0].photos[0] && res.body.data.items[0].photos[0].url;
-    assert(/^\/uploads\/gallery\/wm\/[0-9a-f]+\.jpg$/.test(url || ''), `expected a wm copy, got ${url}`);
-    assert(fs.existsSync(gm.absOf(url.replace('/uploads/', ''))), 'wm copy file missing');
+    // Gallery files are never served from /uploads: the slip has its own token file route.
+    assert(url === `/api/slip/${s.token}/file/${media.lastInsertRowid}`, `expected the slip file route, got ${url}`);
+    const wmRow = await db.prepare('SELECT wm_display_path FROM gallery_media WHERE id = ?').get(media.lastInsertRowid);
+    assert(wmRow.wm_display_path && fs.existsSync(gm.absOf(wmRow.wm_display_path)), 'wm copy file missing');
+    const served = await fetch(`${API_BASE.replace(/\/api\/?$/, '')}${url}`);
+    const servedBuf = Buffer.from(await served.arrayBuffer());
+    assert(served.status === 200 && servedBuf.equals(fs.readFileSync(gm.absOf(wmRow.wm_display_path))), `slip file route did not serve the wm copy (${served.status})`);
+    const clean = await fetch(`${API_BASE.replace(/\/api\/?$/, '')}/uploads/${rel}`);
+    assert(clean.status === 404, `clean gallery file served from /uploads (${clean.status})`);
     assert(res.body.data.items[1].photos[0].url === '/uploads/general/some-staff-photo.jpg', 'other image changed');
     // if the copy cannot be made the picture is left out, never the clean path
     const row = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media WHERE id = ?').get(media.lastInsertRowid);

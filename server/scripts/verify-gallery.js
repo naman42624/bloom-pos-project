@@ -72,6 +72,14 @@ check('schema: sha256 and code are unique', async () => {
 // ---- Task 3: upload ----
 const U = { owner: null, staff: null, tmp: fs.mkdtempSync(path.join(os.tmpdir(), 'verify-gallery-')), userIds: [], designIds: new Set(), first: null };
 const UPLOADS = path.join(__dirname, '..', 'uploads');
+// Gallery files come only through signed or token links now (no /uploads/gallery).
+const ORIGIN = String(process.env.API_BASE_URL || '').replace(/\/api\/?$/, '');
+async function fetchFile(u) {
+  const res = await fetch(`${ORIGIN}${u}`);
+  return { status: res.status, buf: Buffer.from(await res.arrayBuffer()) };
+}
+const sameFile = (buf, rel) => !!rel && fs.existsSync(path.join(UPLOADS, rel)) && buf.equals(fs.readFileSync(path.join(UPLOADS, rel)));
+const linkPath = (u) => String(u || '').replace(/\?.*$/, '');
 const runTag = Date.now() % 100000;
 
 function rng(seed) { let x = seed; return () => { x = (x * 1664525 + 1013904223) % 4294967296; return x / 4294967296; }; }
@@ -311,7 +319,7 @@ check('browse: sort=newest uses taken_at', async () => {
   assert(r.status === 200 && r.body.success === true, `status ${r.status} ${JSON.stringify(r.body)}`);
   assert(JSON.stringify(codesOf(r.body)) === JSON.stringify([B.ids.b.code, B.ids.a.code]), `order ${codesOf(r.body)}`);
   const x = r.body.data[0];
-  assert(x.cover && /^\/uploads\/gallery\//.test(x.cover.thumb_url) && x.cover.kind === 'photo' && x.media_count === 1 && x.has_video === false, `shape ${JSON.stringify(x)}`);
+  assert(x.cover && /^\/api\/gallery\/file\/\d+\/thumb\?/.test(x.cover.thumb_url) && x.cover.kind === 'photo' && x.media_count === 1 && x.has_video === false, `shape ${JSON.stringify(x)}`);
 });
 
 check('browse: tag filter is AND; to_tag lists untagged only; to_tag_count matches', async () => {
@@ -380,7 +388,7 @@ check('detail: TR-140 resolves to the kept design with resolved_from', async () 
   assert(d.id === B.ids.a.id && d.code === B.ids.a.code && d.resolved_from === B.ids.d.code, `resolved ${JSON.stringify(d)}`);
   assert(d.tags.length === 2 && d.tags[0].tag_group === 'other', 'tags');
   assert(d.merged_codes.includes(B.ids.d.code), `merged_codes ${d.merged_codes}`);
-  assert(d.type.id === B.type && d.media.length === 1 && /^\/uploads\//.test(d.media[0].hq_url) && 'near_duplicate' in d.media[0], `media ${JSON.stringify(d.media)}`);
+  assert(d.type.id === B.type && d.media.length === 1 && d.media[0].hq_url === null && /^\/api\/gallery\/file\//.test(d.media[0].display_url) && 'near_duplicate' in d.media[0], `media ${JSON.stringify(d.media)}`);
   assert(d.media[0].video_url === null && d.media[0].poster_url === null, 'photo has no video urls');
   const byId = await get(U.staff, `/designs/${B.ids.d.id}`);
   assert(byId.data.id === B.ids.a.id && byId.data.resolved_from === B.ids.d.code, 'numeric merged id resolves');
@@ -718,15 +726,17 @@ check('share: photo gets a stamped copy, cached on second call (same url); share
   assert(r1.data.length === 2 && r1.data[0].design_id === E.a.id && r1.data[1].design_id === E.b.id, 'order kept');
   const x = r1.data[0];
   assert(x.code === E.a.code && x.text === E.a.code && x.kind === 'photo' && x.filename === `${E.a.code}.jpg` && x.mime === 'image/jpeg', `entry ${JSON.stringify(x)}`);
-  assert(/^\/uploads\//.test(x.url), 'url form');
-  const file = path.join(UPLOADS, x.url.replace(/^\/uploads\//, ''));
+  assert(/^\/api\/gallery\/file\/\d+\/share\?/.test(x.url), `url form ${x.url}`);
+  const stored0 = await db.prepare('SELECT m.share_path FROM gallery_media m JOIN gallery_designs d ON d.cover_media_id = m.id WHERE d.id = ?').get(E.a.id);
+  const file = path.join(UPLOADS, stored0.share_path);
   assert(fs.existsSync(file), 'share file on disk');
+  const served = await fetchFile(x.url);
+  assert(served.status === 200 && sameFile(served.buf, stored0.share_path), `share link serves the copy (${served.status})`);
   const meta = await sharp(file).metadata();
   assert(!meta.exif, 'stamped copy has EXIF');
   const r2 = await send(U.staff, 'POST', '/share', { design_ids: [E.a.id] });
-  assert(r2.data[0].url === x.url, 'second call reuses the copy');
   const stored = await db.prepare('SELECT m.share_path FROM gallery_media m JOIN gallery_designs d ON d.cover_media_id = m.id WHERE d.id = ?').get(E.a.id);
-  assert(`/uploads/${stored.share_path}` === x.url, 'cached in share_path');
+  assert(linkPath(r2.data[0].url) === linkPath(x.url) && stored.share_path === stored0.share_path, 'second call reuses the copy (cached in share_path)');
   const after = Number((await db.prepare('SELECT share_count FROM gallery_designs WHERE id = ?').get(E.a.id)).share_count);
   assert(after === before + 2, `share_count ${before} -> ${after}`);
 });
@@ -737,7 +747,7 @@ check('share: concurrent calls leave one copy; merged ids resolve once; archived
   const dir = path.join(UPLOADS, 'gallery');
   const nBefore = listDir(dir).length;
   const rs = await Promise.all([1, 2, 3].map(() => send(U.staff, 'POST', '/share', { design_ids: [E.c.id] })));
-  const urls = new Set(rs.map((r) => r.data[0].url));
+  const urls = new Set(rs.map((r) => linkPath(r.data[0].url)));
   assert(urls.size === 1, `urls ${[...urls]}`);
   assert(listDir(dir).length === nBefore + 1, 'exactly one new file');
   const empty = await send(U.staff, 'POST', '/share', { design_ids: [] });
@@ -765,7 +775,8 @@ check('share: deleting the cover media removes its share file', async () => {
   assert(up.status === 201, `up ${up.status} ${JSON.stringify(up.body)}`);
   const d = up.data.design;
   const r = await send(U.staff, 'POST', '/share', { design_ids: [d.id] });
-  const rel = r.data[0].url.replace(/^\/uploads\//, '');
+  assert(r.status === 200 && r.data.length === 1, `share ${r.status}`);
+  const rel = (await db.prepare('SELECT share_path FROM gallery_media WHERE design_id = ?').get(d.id)).share_path;
   assert(fs.existsSync(path.join(UPLOADS, rel)), 'share file exists');
   const m = await db.prepare('SELECT id FROM gallery_media WHERE design_id = ?').get(d.id);
   const del = await send(E.manager, 'DELETE', `/media/${m.id}`);
@@ -916,8 +927,10 @@ check('public: answer keys are exactly the allowlist; no price, note, tag or id'
   const bad = walk(p.body).filter((k) => /price|note|tag|sold|cost|share_count|created_by|id$/.test(k));
   assert(!bad.length, `leaked keys ${bad}`);
   const text = JSON.stringify(p.body);
-  assert(!/secretnote|sekrit|111|222/.test(text.replace(/\/uploads\/[^"]*/g, '')), 'leaked value');
-  assert(!text.includes('hq'), 'hq path leaked');
+  // Picture links carry the link token and media ids; look past them.
+  const bare = text.replace(/\/(?:uploads|api\/gallery-public)\/[^"]*/g, '');
+  assert(!/secretnote|sekrit|111|222/.test(bare), 'leaked value');
+  assert(!bare.includes('hq') && !text.includes('/uploads/'), 'hq or clean path leaked');
   const v = await db.prepare('SELECT view_count FROM gallery_links WHERE id = ?').get(r.data.id);
   assert(Number(v.view_count) === 1, `views ${v.view_count}`);
   await db.prepare('UPDATE gallery_designs SET price_min = NULL, price_max = NULL, price_note = NULL, share_count = 0, title = NULL WHERE id = ?').run(E.a.id);
@@ -1520,6 +1533,8 @@ async function postLogo(token, buffer, filename, mime) {
   return { status: res.status, body };
 }
 const WM_MSG = 'Upload a PNG or JPG logo, 5 MB or smaller.';
+// The owner's preview link ends with the file name under gallery/wm/.
+const previewRel = (u) => `gallery/wm/${String(u).split('/').pop()}`;
 
 check('watermark: owner uploads, previews and removes a logo', async () => {
   await wmBackup();
@@ -1537,8 +1552,8 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   const good = track(await upload(U.staff, await jpeg(800, 600, runTag + 555, 'asc'), 'pv.jpg', 'image/jpeg', { type_id: String(tr.id) }));
   assert(good.status === 201, `preview photo ${good.status}`);
   const pv = await send(owner, 'GET', '/watermark-preview');
-  assert(pv.status === 200 && pv.body.success === true && /^\/uploads\/gallery\/wm\/preview-[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
-  assert(fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'preview file missing');
+  assert(pv.status === 200 && pv.body.success === true && /^\/api\/gallery\/owner-file\/\d+\/\d+\/[0-9a-f]{32}\/preview\/preview-[0-9a-f]+\.jpg$/.test(pv.body.url), `preview ${pv.status} ${JSON.stringify(pv.body)}`);
+  assert(fs.existsSync(path.join(UPLOADS, previewRel(pv.body.url))), 'preview file missing');
   // replacing removes the old logo file
   const up2 = await postLogo(owner, png, 'logo2.png', 'image/png');
   assert(up2.status === 200, `replace ${up2.status}`);
@@ -1554,8 +1569,8 @@ check('watermark: owner uploads, previews and removes a logo', async () => {
   const pv2 = await send(owner, 'GET', '/watermark-preview');
   assert(pv2.status === 200 && pv2.body.url, `preview 2 ${pv2.status}`);
   assert(!fs.existsSync(path.join(UPLOADS, stray)), 'stray preview file not cleaned');
-  assert(!fs.existsSync(path.join(UPLOADS, pv.body.url.replace('/uploads/', ''))), 'old preview file not cleaned');
-  assert(fs.existsSync(path.join(UPLOADS, pv2.body.url.replace('/uploads/', ''))), 'new preview file missing');
+  assert(!fs.existsSync(path.join(UPLOADS, previewRel(pv.body.url))), 'old preview file not cleaned');
+  assert(fs.existsSync(path.join(UPLOADS, previewRel(pv2.body.url))), 'new preview file missing');
   // a newest photo that cannot be read gives a plain error, not a grey sample
   const dm = (await mediaOf(good.data.design.id))[0];
   fs.writeFileSync(path.join(UPLOADS, dm.display_path), 'not an image');
@@ -1695,7 +1710,11 @@ check('watermark: a PDF or a 6 MB file is refused with plain copy', async () => 
 
 // ---- Task 6: customers only get watermarked copies ----
 const CV = { ready: false, a: null, b: null, link: null };
-const asUrlPath = (u) => (u ? String(u).replace(/^\/uploads\//, '') : null);
+// A public link picture: /api/gallery-public/<token>/file/<mediaId>/<size>.
+const pubFile = (u) => {
+  const m = /^\/api\/gallery-public\/[A-Za-z0-9_-]{32}\/file\/(\d+)\/(thumb|display|video)$/.exec(String(u || ''));
+  return m ? { mediaId: Number(m[1]), size: m[2] } : null;
+};
 async function cvFixtures() {
   if (CV.ready) return;
   await wmBackup();
@@ -1716,26 +1735,44 @@ async function cvFixtures() {
   CV.ready = true;
 }
 const cvRows = async () => (await getDb()).prepare('SELECT * FROM gallery_media WHERE design_id IN (?, ?) ORDER BY id').all(CV.a.id, CV.b.id);
-const cleanUrls = (rows) => new Set(rows.flatMap((m) => [m.thumb_path, m.display_path, m.poster_path, m.hq_path]).filter(Boolean).map((p) => `/uploads/${p}`));
+const cleanRels = (rows) => rows.flatMap((m) => [m.thumb_path, m.display_path, m.poster_path, m.hq_path]).filter(Boolean);
+// Every picture link is this link's own file route, and what it serves is the
+// watermarked copy of that media row, never a clean file.
+async function assertServesWatermarked(urls) {
+  const rows = await (await getDb()).prepare('SELECT * FROM gallery_media WHERE id = ANY(?::int[])')
+    .all(`{${urls.map((u) => (pubFile(u) || { mediaId: 0 }).mediaId).join(',')}}`);
+  for (const u of urls) {
+    const f = pubFile(u);
+    assert(f && f.size !== 'video', `not a token file link ${u}`);
+    const row = rows.find((m) => m.id === f.mediaId);
+    assert(row, `no media row for ${u}`);
+    const got = await fetchFile(u);
+    assert(got.status === 200, `${u} ${got.status}`);
+    assert(sameFile(got.buf, f.size === 'thumb' ? row.wm_thumb_path : row.wm_display_path), `not the watermarked copy ${u}`);
+    for (const c of cleanRels([row])) assert(!sameFile(got.buf, c), `clean file served ${u}`);
+  }
+}
 const allUrls = (data) => data.designs.flatMap((d) => [d, ...d.media]).flatMap((x) => [x.thumb_url, x.display_url, x.poster_url]).filter(Boolean);
 
 check('wm public: link returns no clean path and every picture is under /wm/', async () => {
   await cvFixtures();
   const r = await pubGet(CV.link);
   assert(r.status === 200 && r.data.designs.length === 2, `status ${r.status}`);
-  const clean = cleanUrls(await cvRows());
   const urls = allUrls(r.data);
   assert(urls.length >= 4, `urls ${urls.length}`);
-  for (const u of urls) assert(!clean.has(u) && u.includes('/wm/'), `leak ${u}`);
+  assert(!JSON.stringify(r.data).includes('/uploads/'), 'an /uploads/ path leaked');
+  await assertServesWatermarked(urls);
 });
 
 check('wm public: watermarked file matches the size and differs from the clean one', async () => {
   await cvFixtures();
   const r = await pubGet(CV.link);
   const d = r.data.designs[0];
-  const row = (await cvRows()).find((m) => `/uploads/${m.wm_display_path}` === d.display_url);
+  const row = (await cvRows()).find((m) => pubFile(d.display_url) && m.id === pubFile(d.display_url).mediaId);
   assert(row, 'row not found');
-  const wmBuf = fs.readFileSync(path.join(UPLOADS, asUrlPath(d.display_url)));
+  const got = await fetchFile(d.display_url);
+  assert(got.status === 200 && sameFile(got.buf, row.wm_display_path), `served ${got.status}`);
+  const wmBuf = got.buf;
   const clean = fs.readFileSync(path.join(UPLOADS, row.display_path));
   const a = await sharp(wmBuf).metadata();
   const b = await sharp(clean).metadata();
@@ -1766,8 +1803,7 @@ check('wm public: with the switch off, /wm/ copies are still served', async () =
   assert((await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '0' } })).status === 200, 'switch off');
   const r = await pubGet(CV.link);
   assert(r.status === 200 && r.data.designs.length === 2, `public ${r.status}`);
-  const clean = cleanUrls(await cvRows());
-  for (const u of allUrls(r.data)) assert(u.includes('/wm/') && !clean.has(u), `url ${u}`);
+  await assertServesWatermarked(allUrls(r.data));
   await h.api('PUT', '/settings', owner, { settings: { gallery_watermark_on: '1' } });
 });
 
@@ -1786,8 +1822,9 @@ check('wm public: a broken source drops the design and never gives a clean URL',
     assert(r.status === 200, `public ${r.status}`);
     const codes = r.data.designs.map((d) => d.code);
     assert(!codes.includes(CV.b.code) && codes.includes(CV.a.code), `codes ${codes}`);
-    const clean = cleanUrls(rows);
-    for (const u of allUrls(r.data)) assert(!clean.has(u), `clean url ${u}`);
+    for (const u of allUrls(r.data)) assert(pubFile(u) && pubFile(u).mediaId !== m.id, `url ${u}`);
+    const gone = await fetchFile(`/api/gallery-public/${CV.link}/file/${m.id}/display`);
+    assert(gone.status === 404, `broken design picture served ${gone.status}`);
   } finally {
     fs.renameSync(hold, real);
   }
@@ -1800,15 +1837,17 @@ check('wm share: the share copy is watermarked and restamped after a change', as
   assert(s1.status === 200 && s1.data.length === 1, `share ${s1.status}`);
   const row1 = (await cvRows()).find((m) => m.design_id === CV.a.id);
   assert(row1.share_wm_version, 'share version not stored');
-  const p1 = s1.data[0].url;
+  const p1 = row1.share_path;
   const again = await send(U.staff, 'POST', '/share', { design_ids: [CV.a.id] });
-  assert(again.data[0].url === p1, 'same settings should reuse the share copy');
+  assert(again.status === 200 && (await cvRows()).find((m) => m.design_id === CV.a.id).share_path === p1, 'same settings should reuse the share copy');
   const png = await sharp({ create: { width: 200, height: 80, channels: 4, background: { r: 90, g: 20, b: 160, alpha: 1 } } }).png().toBuffer();
   assert((await postLogo(owner, png, 'logo.png', 'image/png')).status === 200, 'logo');
   const s2 = await send(U.staff, 'POST', '/share', { design_ids: [CV.a.id] });
-  assert(s2.status === 200 && s2.data[0].url !== p1, 'share path should change');
-  assert(!fs.existsSync(path.join(UPLOADS, asUrlPath(p1))), 'old share file left');
   const row2 = (await cvRows()).find((m) => m.design_id === CV.a.id);
+  assert(s2.status === 200 && row2.share_path !== p1, 'share path should change');
+  assert(!fs.existsSync(path.join(UPLOADS, p1)), 'old share file left');
+  const sf = await fetchFile(s2.data[0].url);
+  assert(sf.status === 200 && sameFile(sf.buf, row2.share_path), 'share link does not serve the new copy');
   assert(row2.share_wm_version === gm.watermarkVersion(await gm.watermarkSettings(await getDb())), 'share version stale');
   await send(owner, 'DELETE', '/watermark-logo');
 });
@@ -1817,10 +1856,18 @@ check('wm customer-view: counter staff get watermarked urls; bad input and roles
   await cvFixtures();
   const r = await send(U.staff, 'POST', '/customer-view', { design_ids: [CV.a.id, CV.b.id, CV.a.id] });
   assert(r.status === 200 && r.body.success && r.body.designs.length === 2, `view ${r.status} ${JSON.stringify(r.body)}`);
-  const clean = cleanUrls(await cvRows());
+  const rows = await cvRows();
   for (const d of r.body.designs) {
     assert(d.id && d.code && d.media.length >= 1, 'shape');
-    for (const m of d.media) for (const u of [m.thumb_url, m.display_url]) assert(u.includes('/wm/') && !clean.has(u), `url ${u}`);
+    for (const m of d.media) {
+      for (const [u, size] of [[m.thumb_url, 'thumb'], [m.display_url, 'display']]) {
+        const mm = /^\/api\/gallery\/file\/(\d+)\/customer_(thumb|display)\?/.exec(u || '');
+        assert(mm && mm[2] === size, `url ${u}`);
+        const row = rows.find((x) => x.id === Number(mm[1]));
+        const got = await fetchFile(u);
+        assert(got.status === 200 && sameFile(got.buf, size === 'thumb' ? row.wm_thumb_path : row.wm_display_path), `not watermarked ${u} ${got.status}`);
+      }
+    }
   }
   for (const bad of [undefined, [], 'x', [0], [1.5], Array.from({ length: 61 }, (_v, i) => i + 1)]) {
     const x = await send(U.staff, 'POST', '/customer-view', { design_ids: bad });

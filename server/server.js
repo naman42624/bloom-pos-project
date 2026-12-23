@@ -27,6 +27,8 @@ const expensesRoutes = require('./routes/expenses');
 const customersRoutes = require('./routes/customers');
 const customerHistoryRoutes = require('./routes/customer-history');
 const galleryRoutes = require('./routes/gallery');
+const galleryFilesRoutes = require('./routes/gallery-files');
+const { blockGalleryUploads } = require('./utils/gallery-block');
 const orderRequestsRoutes = require('./routes/order-requests');
 const productionRoutes = require('./routes/production');
 const deliveriesRoutes = require('./routes/deliveries');
@@ -81,6 +83,11 @@ app.use(performanceMonitor); // ⚡ Performance tracking middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// Gallery files are never served from /uploads (spec 2026-12-23 §4.7): staff
+// get signed links (/api/gallery/file/...), customers get token routes. The
+// check decodes and normalises the path first, so /uploads/./gallery,
+// /uploads/%67allery and a different letter case are refused too.
+app.use('/uploads', blockGalleryUploads);
 // Serve uploaded files
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
@@ -124,6 +131,8 @@ app.use('/api/pay', payRoutes); // staff pay account; router applies authenticat
 app.use('/api/customers', liveChanges(LIVE_ROUTE_KINDS['/api/customers']));
 app.use('/api/customers', customersRoutes);
 app.use('/api/customer-history', customerHistoryRoutes);
+// Signed gallery file links: before the gallery router, which needs a sign-in header.
+app.use('/api/gallery', galleryFilesRoutes);
 app.use('/api/gallery', galleryRoutes);
 app.use('/api/order-requests', liveChanges(LIVE_ROUTE_KINDS['/api/order-requests']));
 app.use('/api/order-requests', orderRequestsRoutes);

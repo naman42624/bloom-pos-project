@@ -37,6 +37,7 @@ const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view
 const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
 const { assertMonthOpen } = require('../utils/bill-locks');
 const { resolveGalleryDesignId } = require('../utils/gallery-sale');
+const { signLineImages } = require('../utils/gallery-signed');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -309,6 +310,8 @@ router.get('/', authenticate, async (req, res, next) => {
          FROM sale_items
          WHERE sale_id IN (${placeholders})`
       ).all(...saleIds);
+      // A gallery picture on a line goes out as a signed link to its watermarked copy.
+      await signLineImages(db, req.user, saleItems, 'item_image_url');
 
       const itemsBySaleId = new Map();
       for (const row of saleItems) {
@@ -1166,6 +1169,7 @@ router.get(
            FROM sale_items
            WHERE sale_id IN (${placeholders})`
         ).all(...orderIds);
+        await signLineImages(db, req.user, itemRows, 'item_image_url');
 
         const taskRows = await db.prepare(
           `SELECT
@@ -1850,6 +1854,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
       WHERE si.sale_id = ?
       ORDER BY si.id ASC
     `).all(req.params.id);
+    await signLineImages(db, req.user, sale.items, ['image_url', 'product_image']);
 
     // ─── BATCH QUERY OPTIMIZATION: Fetch all BOMs and tasks at once (eliminates N+1) ─────
     if (sale.items.length > 0) {
