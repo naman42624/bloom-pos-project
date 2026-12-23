@@ -1967,7 +1967,7 @@ h.run({
     }
     // earlier tasks' cleanup follows
     for (const id of U.designIds) {
-      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path, wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').all(id);
+      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path, wm_thumb_path, wm_display_path, wm_video_path FROM gallery_media WHERE design_id = ?').all(id);
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }

@@ -11,7 +11,7 @@ const LINK_MS = 10 * 60 * 1000;
 const ROUND_MS = 60 * 1000;
 
 // thumb / display: the gallery screens (owner clean, everyone else watermarked).
-// video: the clean video until watermarked videos exist (Task 7).
+// video: the clean video for the owner, the watermarked copy for everyone else.
 // original: the full-quality file, owner only.
 // share: the stamped copy made for sending to a customer.
 // customer_thumb / customer_display: the customer copy, watermarked for everyone,

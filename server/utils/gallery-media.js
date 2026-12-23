@@ -252,10 +252,10 @@ async function processPhoto(tmpPath) {
   }
 }
 
-function runFfmpeg(args) {
+function runFfmpeg(args, timeout = 180000) {
   return new Promise((resolve) => {
     if (!ffmpegPath) return resolve({ ok: false, stderr: 'ffmpeg not found' });
-    execFile(ffmpegPath, args, { timeout: 180000, maxBuffer: 16 * 1024 * 1024 }, (err, _out, stderr) => {
+    execFile(ffmpegPath, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (err, _out, stderr) => {
       resolve({ ok: !err, stderr: String(stderr || '') });
     });
   });
@@ -528,6 +528,115 @@ async function ensureShareCopy(db, media, code, settings, plain = false) {
   }
 }
 
+// ---- Watermarked videos (spec 2026-12-23 §4.7) ----
+// Everyone but the owner gets a video with the same faint tile burnt into the
+// picture. There is no per-person stamp on videos (too heavy to encode); the
+// view log records who opened them. Without a copy the video is "not
+// available": the clean file is never the fallback.
+const VIDEO_MAX_EDGE = 1280;
+const VIDEO_ENCODE_TIMEOUT = 20 * 60 * 1000;
+const VIDEO_RETRY_MS = 10 * 60 * 1000;
+
+// A new mp4 under gallery/wm/ with the logo (or shop name) laid over every
+// frame, at most VIDEO_MAX_EDGE long, sound kept, all metadata dropped.
+// Throws when it cannot be made, including when there is nothing to mark
+// with. GALLERY_NO_FFMPEG=1 is a test hook.
+async function makeWatermarkedVideo(srcRel, settings) {
+  if (!ffmpegPath || process.env.GALLERY_NO_FFMPEG === '1') throw new Error('ffmpeg not available');
+  const src = absOf(srcRel);
+  const probe = parseProbe((await runFfmpeg(['-hide_banner', '-i', src])).stderr);
+  if (!probe) throw new Error('unreadable video');
+  const k = Math.min(1, VIDEO_MAX_EDGE / Math.max(probe.width, probe.height));
+  const even = (n) => Math.max(2, 2 * Math.round((n * k) / 2));
+  const w = even(probe.width);
+  const h = even(probe.height);
+  const layer = await watermarkLayer(w, h, logoOn(settings));
+  if (!layer) throw new Error('no logo or shop name to mark with');
+  // Encoded in tmp/ and moved when whole; a crash leaves only a tmp file,
+  // which cleanStaleTmp removes.
+  const tile = newTarget('.png', 'tmp');
+  const part = newTarget('.mp4', 'tmp');
+  try {
+    await sharp(layer).png().toFile(tile.abs);
+    const run = await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-i', tile.abs,
+      '-filter_complex', `[0:v:0]scale=${w}:${h}[b];[b][1:v]overlay=0:0,format=yuv420p[v]`,
+      '-map', '[v]', '-map', '0:a:0?', '-map_metadata', '-1', '-map_chapters', '-1',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-threads', '2',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', part.abs], VIDEO_ENCODE_TIMEOUT);
+    if (!run.ok || !fs.existsSync(part.abs) || fs.statSync(part.abs).size === 0) throw new Error('could not encode video');
+    const out = newTarget('.mp4', 'wm');
+    fs.renameSync(part.abs, out.abs);
+    return out.rel;
+  } finally {
+    removeFiles([tile.rel, part.rel]);
+  }
+}
+
+// One encode at a time in this process: every encode runs through this chain.
+let encodeTail = Promise.resolve();
+const encodeWaiting = new Map(); // mediaId -> promise of a job not started yet
+const encodeFailed = new Map(); // "id:version:source" -> when it failed
+
+async function encodeOne(db, mediaId) {
+  let made = null;
+  let failKey = null;
+  try {
+    // Read now, not when queued: the row and the settings may have changed.
+    const media = await db.prepare('SELECT * FROM gallery_media WHERE id = ?').get(mediaId);
+    if (!media || media.kind !== 'video' || !media.video_path) return { rel: null, built: false };
+    const s = logoOn(await watermarkSettings(db));
+    const version = watermarkVersion(s);
+    if (media.wm_video_version === version && media.wm_video_path && fs.existsSync(absOf(media.wm_video_path))) {
+      return { rel: media.wm_video_path, built: false };
+    }
+    failKey = `${mediaId}:${version}:${media.video_path}`;
+    if (Date.now() - (encodeFailed.get(failKey) || 0) < VIDEO_RETRY_MS) return { rel: null, built: false };
+    made = await makeWatermarkedVideo(media.video_path, s);
+    const res = await db.prepare(
+      `UPDATE gallery_media SET wm_video_path = ?, wm_video_version = ?
+        WHERE id = ? AND wm_video_path IS NOT DISTINCT FROM ? AND wm_video_version IS NOT DISTINCT FROM ?`
+    ).run(made, version, media.id, media.wm_video_path || null, media.wm_video_version || null);
+    if (!res || !res.changes) {
+      // Deleted meanwhile, or another process got there first.
+      removeFiles([made]);
+      return { rel: null, built: false };
+    }
+    removeFiles([media.wm_video_path]);
+    encodeFailed.delete(failKey);
+    return { rel: made, built: true };
+  } catch (e) {
+    removeFiles([made]);
+    if (failKey) encodeFailed.set(failKey, Date.now());
+    console.error(`watermarked video for media ${mediaId} failed:`, String(e.message || e).slice(0, 200));
+    return { rel: null, built: false };
+  }
+}
+
+// Queues the watermarked copy of one video. Resolves { rel, built } when its
+// turn has run; never rejects. Callers serving a request do not await it.
+function ensureWatermarkedVideo(db, mediaId) {
+  const id = Number(mediaId);
+  let job = encodeWaiting.get(id);
+  if (job) return job;
+  job = encodeTail.then(() => {
+    encodeWaiting.delete(id);
+    return encodeOne(db, id);
+  });
+  encodeWaiting.set(id, job);
+  encodeTail = job;
+  return job;
+}
+
+// The copy to hand to anyone but the owner right now, or null (then one is
+// queued). An older copy (logo or name changed since) still carries a mark, so
+// it is served until the backfill or a view replaces it.
+function readyVideoCopy(db, media, settings) {
+  if (!media || media.kind !== 'video') return null;
+  const rel = media.wm_video_path && fs.existsSync(absOf(media.wm_video_path)) ? media.wm_video_path : null;
+  if (!rel || (settings && media.wm_video_version !== watermarkVersion(logoOn(settings)))) ensureWatermarkedVideo(db, media.id);
+  return rel;
+}
+
 // ---- Viewer stamp (spec 2026-12-23 §4.7, §9 item 1, §10 item 1) ----
 // Pictures served to anyone but the owner carry the logo watermark (always,
 // whatever the on/off switch says: that switch is for customers only) and
@@ -616,8 +725,8 @@ function cleanOldStamps(today) {
   return removed;
 }
 
-// Rebuilds watermarked copies for every photo that is out of date, oldest
-// first, one at a time, in small pages. Never throws. A newer run (started
+// Rebuilds watermarked copies for every photo that is out of date, then for
+// every video that needs one, oldest first, one at a time, in small pages. Never throws. A newer run (started
 // after a setting change) makes an older one stop early.
 let backfillRun = 0;
 async function backfillWatermarks(db) {
@@ -642,6 +751,25 @@ async function backfillWatermarks(db) {
         if (await ensureMediaWatermarks(db, m, s)) done += 1;
         // a short rest so the image workers stay free for live requests
         await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    // Videos: every one is looked at, so copies missing from disk (they are
+    // not backed up) come back too. An up-to-date one costs one row read.
+    let lastVideo = 0;
+    while (mine === backfillRun) {
+      const rows = await db.prepare(
+        `SELECT m.id FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
+          WHERE d.deleted_at IS NULL AND m.kind = 'video' AND m.id > ?
+          ORDER BY m.id LIMIT 20`
+      ).all(lastVideo);
+      if (!rows.length) break;
+      for (const m of rows) {
+        if (mine !== backfillRun) return done;
+        lastVideo = m.id;
+        if ((await ensureWatermarkedVideo(db, m.id)).built) {
+          done += 1;
+          await new Promise((r) => setTimeout(r, 200));
+        }
       }
     }
   } catch (_e) { /* a later run or the next view will retry */ }
@@ -723,6 +851,9 @@ module.exports = {
   saveWatermarkLogo,
   makeWatermarked,
   ensureMediaWatermarks,
+  makeWatermarkedVideo,
+  ensureWatermarkedVideo,
+  readyVideoCopy,
   ensureShareCopy,
   logoOn,
   WM_OPACITY,

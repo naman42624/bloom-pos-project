@@ -544,6 +544,162 @@ check('file route: path size wins over a size in the query; owner-file kind=cons
   assert(c.status === 403, `constructor ${c.status}`);
 });
 
+// ---- Task 7: watermarked videos ----
+const ffmpegPath = require('ffmpeg-static');
+const { execFileSync } = require('child_process');
+const os = require('os');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const V = { ready: false, tmp: null };
+
+function testVideo(seed) {
+  if (!V.tmp) V.tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-video-'));
+  const out = path.join(V.tmp, `v${seed}.mp4`);
+  execFileSync(ffmpegPath, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=2:size=640x360:rate=25',
+    '-pix_fmt', 'yuv420p', '-metadata', `title=lock${tag}-${seed}`, out]);
+  return fs.readFileSync(out);
+}
+
+async function uploadVideo(token, seed) {
+  const fd = new FormData();
+  fd.append('file', new Blob([testVideo(seed)], { type: 'video/mp4' }), 'v.mp4');
+  const res = await fetch(`${API_BASE}/gallery/upload`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: fd });
+  const body = await res.json();
+  assert(res.status === 201, `video upload ${res.status} ${JSON.stringify(body)}`);
+  S.designs.push(body.data.design.id);
+  return body.data.design;
+}
+
+async function waitForCopy(designId) {
+  for (let i = 0; i < 150; i += 1) {
+    const m = await mediaRow(designId);
+    if (m.wm_video_path && fs.existsSync(path.join(UPLOADS, m.wm_video_path))) return m;
+    await sleep(200);
+  }
+  throw new Error('no watermarked video copy after 30 s');
+}
+
+// Pixels of one frame that differ clearly between two videos.
+async function frameDiff(relA, relB) {
+  const frame = async (rel, name) => {
+    const out = path.join(V.tmp, name);
+    execFileSync(ffmpegPath, ['-y', '-loglevel', 'error', '-ss', '1', '-i', path.join(UPLOADS, rel), '-frames:v', '1', out]);
+    return sharp(out).removeAlpha().raw().toBuffer();
+  };
+  const a = await frame(relA, 'fa.png');
+  const b = await frame(relB, 'fb.png');
+  assert(a.length === b.length, `frame sizes differ ${a.length}/${b.length}`);
+  let n = 0;
+  for (let i = 0; i < a.length; i += 3) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 45) n += 1;
+  return n;
+}
+
+async function videoSetup() {
+  await setup();
+  if (V.ready) return;
+  V.d = await uploadVideo(S.staff.token, 1);
+  V.m = await waitForCopy(V.d.id);
+  const db = await getDb();
+  V.token = crypto.randomBytes(24).toString('base64url');
+  const link = await db.prepare('INSERT INTO gallery_links (token, title, created_by) VALUES (?, ?, ?) RETURNING id').get(V.token, 'Lock video', S.staff.id);
+  S.links.push(link.id);
+  await db.prepare('INSERT INTO gallery_link_designs (link_id, design_id, sort_order) VALUES (?, ?, 0) RETURNING link_id').run(link.id, V.d.id);
+  V.ready = true;
+}
+
+const detailMedia = async (user) => (await api('GET', `/gallery/designs/${V.d.id}`, user.token)).body.data.media[0];
+const publicMedia = async () => (await (await fetch(`${API_BASE}/gallery-public/${V.token}`)).json()).data.designs[0].media[0];
+const shareVideo = async (user) => (await api('POST', '/gallery/share', user.token, { design_ids: [V.d.id] })).body;
+const customerMedia = async (user) => (await api('POST', '/gallery/customer-view', user.token, { design_ids: [V.d.id] })).body.designs[0].media[0];
+async function servesFile(u, rel, who) {
+  const f = await getFile(u);
+  assert(f.status === 200 && sha(f.buf) === fileSha(rel), `${who}: ${f.status} is not ${rel === V.m.video_path ? 'the clean video' : 'the watermarked video'}`);
+}
+
+check('video: after upload a watermarked copy exists and its picture differs from the clean one', async () => {
+  await videoSetup();
+  assert(V.m.wm_video_version === gm.watermarkVersion(gm.logoOn(await gm.watermarkSettings(await getDb()))), `version ${V.m.wm_video_version}`);
+  assert(fileSha(V.m.wm_video_path) !== fileSha(V.m.video_path), 'same bytes as the clean video');
+  const n = await frameDiff(V.m.video_path, V.m.wm_video_path);
+  assert(n > 500, `only ${n} pixels differ`);
+});
+
+check('video: staff, manager and the public link get the watermarked file; the owner gets the clean one; the switch changes nothing for others', async () => {
+  await videoSetup();
+  for (const on of ['1', '0']) {
+    await setSetting('gallery_watermark_on', on);
+    try {
+      for (const who of [S.staff, S.manager]) {
+        await servesFile((await detailMedia(who)).video_url, V.m.wm_video_path, `${who.role} detail ${on}`);
+        await servesFile((await customerMedia(who)).video_url, V.m.wm_video_path, `${who.role} show customer ${on}`);
+        const s = await shareVideo(who);
+        assert(s.data.length === 1 && s.data[0].kind === 'video', `share ${JSON.stringify(s).slice(0, 200)}`);
+        await servesFile(s.data[0].url, V.m.wm_video_path, `${who.role} share ${on}`);
+      }
+      const p = await publicMedia();
+      assert(!p.video_unavailable, 'public says unavailable');
+      await servesFile(p.video_url, V.m.wm_video_path, `public ${on}`);
+    } finally {
+      await setSetting('gallery_watermark_on', S.settings.gallery_watermark_on);
+    }
+  }
+  await servesFile((await detailMedia(S.owner)).video_url, V.m.video_path, 'owner detail');
+  await servesFile((await customerMedia(S.owner)).video_url, V.m.video_path, 'owner show customer');
+  await servesFile((await shareVideo(S.owner)).data[0].url, V.m.video_path, 'owner share');
+});
+
+check('video: with no watermarked copy it is unavailable (never the clean file), and is rebuilt later', async () => {
+  await videoSetup();
+  const db = await getDb();
+  const staffUrl = (await detailMedia(S.staff)).video_url;
+  const pubUrl = (await publicMedia()).video_url;
+  // No copy, and nothing to make one from, so it cannot be rebuilt yet.
+  gm.removeFiles([(await mediaRow(V.d.id)).wm_video_path]);
+  await db.prepare('UPDATE gallery_media SET wm_video_path = NULL, wm_video_version = NULL, video_path = ? WHERE id = ?').run('gallery/nope.mp4', V.m.id);
+  try {
+    for (const [who, m] of [['detail', await detailMedia(S.staff)], ['customer', await customerMedia(S.staff)], ['public', await publicMedia()]]) {
+      assert(m.kind === 'video' && m.video_url === null && m.video_unavailable === true, `${who} ${JSON.stringify(m)}`);
+      assert(m.thumb_url && m.display_url, `${who} lost the poster`);
+    }
+    const s = await shareVideo(S.staff);
+    assert(s.data.length === 0 && s.video_unavailable === true, `share ${JSON.stringify(s)}`);
+    for (const [who, u] of [['staff', staffUrl], ['public', pubUrl]]) {
+      const f = await getFile(u);
+      assert(f.status === 404, `${who} file ${f.status}`);
+    }
+  } finally {
+    await db.prepare('UPDATE gallery_media SET video_path = ? WHERE id = ?').run(V.m.video_path, V.m.id);
+  }
+  // Asking again queues a rebuild.
+  await detailMedia(S.staff);
+  V.m = await waitForCopy(V.d.id);
+  await servesFile(pubUrl, V.m.wm_video_path, 'public after rebuild');
+});
+
+check('video: the background backfill makes missing copies, and delete for good removes them', async () => {
+  await videoSetup();
+  const db = await getDb();
+  const d = await uploadVideo(S.staff.token, 2);
+  const first = await waitForCopy(d.id);
+  await db.prepare('UPDATE gallery_media SET wm_video_path = NULL, wm_video_version = NULL WHERE id = ?').run(first.id);
+  gm.removeFiles([first.wm_video_path]);
+  await gm.backfillWatermarks(db);
+  const m = await mediaRow(d.id);
+  assert(m.wm_video_path && fs.existsSync(path.join(UPLOADS, m.wm_video_path)), 'backfill made no copy');
+  const usedBefore = (await gm.galleryDiskUsage()).bytes;
+  const size = fs.statSync(path.join(UPLOADS, m.wm_video_path)).size;
+  const allow = path.join(UPLOADS, '.backup-allow-deletes');
+  const allowWas = fs.existsSync(allow) ? fs.readFileSync(allow, 'utf8') : null;
+  try {
+    assert((await api('POST', '/gallery/designs/bulk', S.owner.token, { design_ids: [d.id], archive: true })).status === 200, 'archive');
+    const gone = await api('POST', '/gallery/designs/delete-forever', S.owner.token, { design_ids: [d.id] });
+    assert(gone.status === 200, `delete for good ${gone.status}`);
+    assert(!fs.existsSync(path.join(UPLOADS, m.wm_video_path)), 'watermarked video left on disk');
+    assert((await gm.galleryDiskUsage()).bytes <= usedBefore - size, 'disk figure did not count the copy');
+  } finally {
+    if (allowWas === null) fs.rmSync(allow, { force: true }); else fs.writeFileSync(allow, allowWas);
+  }
+});
+
 h.run({
   cleanup: async () => {
     const db = await getDb();
@@ -556,7 +712,7 @@ h.run({
     }
     for (const id of S.links) await db.prepare('DELETE FROM gallery_links WHERE id = ?').run(id);
     for (const id of S.designs) {
-      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path, wm_thumb_path, wm_display_path FROM gallery_media WHERE design_id = ?').all(id);
+      const media = await db.prepare('SELECT hq_path, display_path, thumb_path, poster_path, video_path, share_path, wm_thumb_path, wm_display_path, wm_video_path FROM gallery_media WHERE design_id = ?').all(id);
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }
@@ -571,6 +727,7 @@ h.run({
     for (const id of S.designs) await db.prepare('DELETE FROM gallery_view_log WHERE design_id = ?').run(id).catch(() => {});
     if (S.owner) fs.rmSync(path.join(UPLOADS, gm.STAMP_DIR, String(S.owner.id)), { recursive: true, force: true });
     for (const id of S.users) await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {});
+    if (V.tmp) fs.rmSync(V.tmp, { recursive: true, force: true });
     for (const rel of S.files) fs.rmSync(path.join(UPLOADS, rel), { force: true });
   },
 });

@@ -9,7 +9,7 @@ const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT, requireGallery, logView } = require('../utils/gallery-access');
 const { deviceIdOf } = require('../utils/shift-gate');
-const { listDesigns, resolveDesign, designDetail, filterDesignIds } = require('../utils/gallery-query');
+const { listDesigns, resolveDesign, designDetail, filterDesignIds, videoFields } = require('../utils/gallery-query');
 const { fileUrlFor, ownerFileUrl } = require('../utils/gallery-signed');
 const { PUBLIC_APP_URL, publicUrlMissingInProduction } = require('../utils/public-url');
 const { allocateCode } = require('../utils/gallery-codes');
@@ -229,6 +229,8 @@ router.post('/upload', authorize(...GALLERY_SELL), diskGuard, runMulter, async (
       const m = await db.prepare('SELECT * FROM gallery_media WHERE id = ?').get(result.mediaId);
       if (m) await gm.ensureMediaWatermarks(db, m, await gm.watermarkSettings(db));
     } catch (_e) { /* healed later */ }
+    // Not awaited: a video encode takes long and must not hold the upload.
+    if (kind === 'video') gm.ensureWatermarkedVideo(db, result.mediaId);
     return res.status(201).json({
       success: true,
       data: { status: 'added', design: { id: result.id, code: result.code }, near_duplicate: result.near },
@@ -309,7 +311,7 @@ function parsePrice(v) {
 const pgArr = (a) => `{${a.join(',')}}`;
 const mediaFiles = (row) => MEDIA_PATHS.map((k) => row[k]).filter(Boolean);
 // Watermarked copies are rebuilt on demand and not backed up, so they are removed uncounted.
-const wmFiles = (row) => [row.wm_thumb_path, row.wm_display_path].filter(Boolean);
+const wmFiles = (row) => [row.wm_thumb_path, row.wm_display_path, row.wm_video_path].filter(Boolean);
 
 // POST /api/gallery/designs/bulk
 router.post('/designs/bulk', authorize(...GALLERY_EDIT), async (req, res, next) => {
@@ -506,14 +508,17 @@ router.post('/designs/delete-forever', authorize('owner'), async (req, res, next
       if (!ok) return { bad: true };
       const media = await tx.prepare('SELECT * FROM gallery_media WHERE design_id = ANY(?::int[])').all(pgArr(ids));
       const mediaIds = media.map((m) => m.id);
+      // The deleted rows themselves name the files: a video copy may have
+      // been finished since they were first read.
+      let dropped = [];
       if (mediaIds.length) {
         await tx.prepare('UPDATE gallery_media SET near_duplicate_of = NULL WHERE near_duplicate_of = ANY(?::int[])').run(pgArr(mediaIds));
-        await tx.prepare('DELETE FROM gallery_media WHERE id = ANY(?::int[])').run(pgArr(mediaIds));
+        dropped = await tx.prepare('DELETE FROM gallery_media WHERE id = ANY(?::int[]) RETURNING *').all(pgArr(mediaIds));
       }
       await tx.prepare('DELETE FROM gallery_link_designs WHERE design_id = ANY(?::int[])').run(pgArr(ids));
       await tx.prepare('DELETE FROM gallery_design_tags WHERE design_id = ANY(?::int[])').run(pgArr(ids));
       await tx.prepare('UPDATE gallery_designs SET deleted_at = NOW(), cover_media_id = NULL, updated_at = NOW() WHERE id = ANY(?::int[])').run(pgArr(ids));
-      return { files: media.flatMap(mediaFiles), wm: media.flatMap(wmFiles), n: ids.length };
+      return { files: dropped.flatMap(mediaFiles), wm: dropped.flatMap(wmFiles), n: ids.length };
     });
     if (out.bad) return fail(res, 400, 'Only archived designs can be deleted for good. Archive them first.');
     const removed = gm.removeFilesCounted(out.files);
@@ -604,7 +609,7 @@ router.delete('/media/:id', authorize(...GALLERY_EDIT), async (req, res, next) =
         return { forbidden: true };
       }
       await tx.prepare('UPDATE gallery_media SET near_duplicate_of = NULL WHERE near_duplicate_of = ?').run(id);
-      const gone = await tx.prepare('DELETE FROM gallery_media WHERE id = ? RETURNING id').get(id);
+      const gone = await tx.prepare('DELETE FROM gallery_media WHERE id = ? RETURNING *').get(id);
       if (!gone) return null;
       const next = await tx.prepare('SELECT id FROM gallery_media WHERE design_id = ? ORDER BY sort_order, id LIMIT 1').get(m.design_id);
       let archived = false;
@@ -618,7 +623,7 @@ router.delete('/media/:id', authorize(...GALLERY_EDIT), async (req, res, next) =
       } else if (d && d.cover_media_id === id) {
         await tx.prepare('UPDATE gallery_designs SET cover_media_id = ?, updated_at = NOW() WHERE id = ?').run(next.id, m.design_id);
       }
-      return { files: mediaFiles(m), wm: wmFiles(m), archived, designDeleted };
+      return { files: mediaFiles(gone), wm: wmFiles(gone), archived, designDeleted };
     });
     if (!out) return fail(res, 404, "We couldn't find that photo.");
     if (out.forbidden) return fail(res, 403, 'Only the owner can delete photos for good.');
@@ -846,6 +851,7 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
     const db = await getDb();
     const wmSettings = await gm.watermarkSettings(db);
     const out = [];
+    let unavailable = false;
     const seen = new Set();
     for (const id of raw) {
       const hit = await resolveDesign(db, String(id));
@@ -858,6 +864,12 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       if (!cover) continue;
       seen.add(d.id);
       if (cover.kind === 'video') {
+        // The owner sends the clean video; anyone else only the watermarked
+        // copy. Without one the video is left out and the reply says so.
+        if (req.user.role !== 'owner' && !gm.readyVideoCopy(db, cover, wmSettings)) {
+          unavailable = true;
+          continue;
+        }
         out.push({ design_id: d.id, code: d.code, kind: 'video', url: fileUrlFor(req.user, cover, 'video'), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
         continue;
       }
@@ -873,7 +885,7 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
       for (const o of out) await logView(db, { userId: req.user.id, designId: o.design_id, action: 'share', deviceId: deviceIdOf(req) });
     }
-    return res.json({ success: true, data: out });
+    return res.json({ success: true, data: out, ...(unavailable ? { video_unavailable: true } : {}) });
   } catch (err) {
     return next(err);
   }
@@ -911,7 +923,7 @@ router.post('/customer-view', authorize(...GALLERY_SELL), async (req, res, next)
           thumb_url: fileUrlFor(req.user, m, 'customer_thumb'),
           display_url: fileUrlFor(req.user, m, 'customer_display'),
           poster_url: m.kind === 'video' ? fileUrlFor(req.user, m, 'customer_display') : null,
-          video_url: m.video_path ? fileUrlFor(req.user, m, 'video') : null,
+          ...videoFields(db, req.user, m),
         });
       }
       return outs.length ? { id: d.id, code: d.code, media: outs } : null;

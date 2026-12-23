@@ -34,14 +34,21 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 // Only ever the watermarked copies, through this link's own file route:
 // there is no fallback to a clean path.
 const fileUrl = (token, m, size) => `/api/gallery-public/${token}/file/${m.id}/${size}`;
-const mediaOut = (token, m) => ({
+const mediaOut = (db, token, m, settings) => ({
   kind: m.kind,
   thumb_url: fileUrl(token, m, 'thumb'),
   display_url: fileUrl(token, m, 'display'),
   poster_url: m.kind === 'video' ? fileUrl(token, m, 'display') : null,
-  // Today's behaviour for video until watermarked videos exist (Task 7).
-  video_url: m.video_path ? fileUrl(token, m, 'video') : null,
+  // Only the watermarked video. Without it the page shows the poster.
+  ...videoOut(db, token, m, settings),
 });
+
+function videoOut(db, token, m, settings) {
+  if (m.kind !== 'video') return { video_url: null };
+  return gm.readyVideoCopy(db, m, settings)
+    ? { video_url: fileUrl(token, m, 'video') }
+    : { video_url: null, video_unavailable: true };
+}
 
 // The live link for a token, or null.
 async function liveLink(db, token) {
@@ -89,7 +96,7 @@ router.get('/:token', async (req, res) => {
     if (uniq.length) {
       const all = await db.prepare(
         `SELECT m.id, m.design_id, m.kind, m.thumb_path, m.display_path, m.poster_path, m.video_path,
-               m.wm_thumb_path, m.wm_display_path, m.wm_version
+               m.wm_thumb_path, m.wm_display_path, m.wm_version, m.wm_video_path, m.wm_video_version
            FROM gallery_media m
            JOIN gallery_designs k ON k.id = m.design_id
           WHERE m.design_id = ANY(?::int[])
@@ -109,7 +116,7 @@ router.get('/:token', async (req, res) => {
     for (const r of uniq) {
       const media = (byDesign.get(r.design_id) || []);
       if (!media.length || !wmOf.get(media[0].id)) continue; // cover copy failed: leave the design out
-      const outs = media.filter((m) => wmOf.get(m.id)).map((m) => mediaOut(token, m));
+      const outs = media.filter((m) => wmOf.get(m.id)).map((m) => mediaOut(db, token, m, wmSettings));
       designs.push({ code: r.code, ...outs[0], media: outs });
     }
     if (!designs.length) return ended();
@@ -124,7 +131,7 @@ router.get('/:token', async (req, res) => {
 });
 
 // GET /api/gallery-public/:token/file/:mediaId/:size  (thumb | display | video)
-// One picture of a design on this live link: always the watermarked copy.
+// One picture or video of a design on this live link: always the watermarked copy.
 const PUBLIC_SIZES = ['thumb', 'display', 'video'];
 router.get('/:token/file/:mediaId/:size', async (req, res) => {
   const notFound = () => res.status(404).json({ success: false, message: 'Not found' });
@@ -147,8 +154,8 @@ router.get('/:token/file/:mediaId/:size', async (req, res) => {
     ).get(Number(req.params.mediaId), link.id);
     if (!m) return notFound();
     if (size === 'video') {
-      if (m.kind !== 'video') return notFound();
-      return sendGalleryFile(res, m.video_path);
+      const copy = gm.readyVideoCopy(db, m, await gm.watermarkSettings(db));
+      return copy ? sendGalleryFile(res, copy) : notFound();
     }
     const wm = await gm.ensureMediaWatermarks(db, m, await gm.watermarkSettings(db));
     if (!wm) return notFound();

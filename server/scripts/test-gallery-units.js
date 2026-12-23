@@ -141,6 +141,63 @@ test('processVideo: duration, poster, thumb, location stripped', async () => {
   assert.ok(fs.existsSync(src), 'caller tmp file is left alone');
 });
 
+// ---- Task 7: watermarked videos ----
+const WM_S = { on: true, logoRel: '', shopName: 'Unit Shop' };
+const probeText = (rel) => spawnSync(ffmpegPath, ['-i', abs(rel)], { encoding: 'utf8' }).stderr;
+function videoFixture(name, size, extra = []) {
+  const src = path.join(tmp, name);
+  execFileSync(ffmpegPath, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc=duration=2:size=${size}:rate=25`,
+    '-f', 'lavfi', '-i', 'sine=duration=2', '-pix_fmt', 'yuv420p', '-shortest', ...extra, src]);
+  return src;
+}
+
+test('makeWatermarkedVideo: mp4 with sound, at most 1280 long and even, no location, source untouched', async () => {
+  const r = track(await gm.processVideo(videoFixture('big.mp4', '1922x1082', ['-metadata', 'location=+12.3456+076.5432/']), '.mp4'));
+  const before = fs.readFileSync(abs(r.video_path));
+  const rel = await gm.makeWatermarkedVideo(r.video_path, WM_S);
+  created.push(rel);
+  assert.ok(/^gallery\/wm\/[0-9a-f]{32}\.mp4$/.test(rel), rel);
+  const info = probeText(rel);
+  assert.ok(/Video: h264.*1280x720/.test(info), info);
+  assert.ok(/Audio:/.test(info), 'sound lost');
+  assert.ok(!/location/.test(info));
+  assert.ok(before.equals(fs.readFileSync(abs(r.video_path))));
+});
+
+test('makeWatermarkedVideo: forced-off ffmpeg and nothing to mark with never give a copy', async () => {
+  const r = track(await gm.processVideo(videoFixture('s.mp4', '320x240'), '.mp4'));
+  await assert.rejects(async () => gm.makeWatermarkedVideo(r.video_path, { on: true, logoRel: '', shopName: '' }));
+  process.env.GALLERY_NO_FFMPEG = '1';
+  try {
+    await assert.rejects(async () => gm.makeWatermarkedVideo(r.video_path, WM_S));
+  } finally {
+    delete process.env.GALLERY_NO_FFMPEG;
+  }
+});
+
+test('ensureWatermarkedVideo: one encode at a time, and an up-to-date copy is kept', async () => {
+  const r = track(await gm.processVideo(videoFixture('q.mp4', '320x240'), '.mp4'));
+  const rows = new Map([1, 2].map((id) => [id, { id, kind: 'video', video_path: r.video_path, wm_video_path: null, wm_video_version: null }]));
+  const events = [];
+  const db = {
+    prepare: () => ({
+      all: async () => [{ key: 'shop_name', value: 'Unit Shop' }],
+      get: async (id) => { events.push(`read ${id}`); return { ...rows.get(id) }; },
+      run: async (rel, version, id) => {
+        events.push(`write ${id}`);
+        Object.assign(rows.get(id), { wm_video_path: rel, wm_video_version: version });
+        return { changes: 1 };
+      },
+    }),
+  };
+  const [a, b] = await Promise.all([gm.ensureWatermarkedVideo(db, 1), gm.ensureWatermarkedVideo(db, 2)]);
+  created.push(a.rel, b.rel);
+  assert.deepStrictEqual(events, ['read 1', 'write 1', 'read 2', 'write 2']);
+  assert.ok(a.built && b.built);
+  const again = await gm.ensureWatermarkedVideo(db, 1);
+  assert.deepStrictEqual([again.rel, again.built], [a.rel, false]);
+});
+
 test('processVideo: garbage is BAD_VIDEO and leaves nothing behind', async () => {
   const f = path.join(tmp, 'bad.mp4');
   fs.writeFileSync(f, 'not a video at all');

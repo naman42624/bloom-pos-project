@@ -3,6 +3,7 @@
 // fixed fragments and "?" placeholders.
 const { canSeePrice } = require('./gallery-access');
 const { fileUrlFor } = require('./gallery-signed');
+const { readyVideoCopy } = require('./gallery-media');
 
 const DEFAULT_LIMIT = 60;
 const MAX_LIMIT = 120;
@@ -12,6 +13,15 @@ const SORTS = ['best', 'newest', 'shared', 'ordered'];
 // Signed link to one size of a media row for this viewer, or null when the
 // row has no such file.
 const fileUrl = (viewer, id, has, size) => (has ? fileUrlFor(viewer, { id }, size) : null);
+// The video link for one media row. The owner gets the clean video; anyone
+// else only the watermarked copy, and until there is one video_unavailable
+// (the app shows the poster).
+function videoFields(db, viewer, m) {
+  if (m.kind !== 'video') return { video_url: null };
+  if (viewer.role === 'owner' || readyVideoCopy(db, m)) return { video_url: fileUrl(viewer, m.id, m.video_path, 'video') };
+  return { video_url: null, video_unavailable: true };
+}
+
 const num = (v) => (v === null || v === undefined ? null : Number(v));
 
 function positiveInt(v, fallback) {
@@ -193,6 +203,7 @@ async function designDetail(db, design, resolvedFrom, viewer) {
   ).all(design.id);
   const media = await db.prepare(
     `SELECT m.id, m.kind, m.display_path, m.thumb_path, m.hq_path, m.video_path, m.poster_path,
+            m.wm_video_path, m.wm_video_version,
             nm.id AS near_media_id, nd.id AS near_design_id, nd.code AS near_code
        FROM gallery_media m
        LEFT JOIN gallery_media nm ON nm.id = m.near_duplicate_of
@@ -215,7 +226,7 @@ async function designDetail(db, design, resolvedFrom, viewer) {
       display_url: fileUrl(viewer, m.id, m.display_path, 'display'),
       thumb_url: fileUrl(viewer, m.id, m.thumb_path, 'thumb'),
       hq_url: role === 'owner' ? fileUrl(viewer, m.id, m.hq_path, 'original') : null,
-      video_url: fileUrl(viewer, m.id, m.video_path, 'video'),
+      ...videoFields(db, viewer, m),
       poster_url: fileUrl(viewer, m.id, m.poster_path, 'display'),
       near_duplicate: m.near_media_id ? { media_id: m.near_media_id, design_id: m.near_design_id, code: m.near_code } : null,
     })),
@@ -243,4 +254,4 @@ async function designDetail(db, design, resolvedFrom, viewer) {
   return out;
 }
 
-module.exports = { filterDesignIds, listDesigns, resolveDesign, designDetail, parseIds, escapeLike };
+module.exports = { filterDesignIds, listDesigns, resolveDesign, designDetail, parseIds, escapeLike, videoFields };

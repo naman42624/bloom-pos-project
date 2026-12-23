@@ -7,8 +7,9 @@
 // here — still there, still active, still allowed to see this.
 // The owner gets the clean files. Staff get a copy with the logo watermark
 // (whatever the customer on/off switch says) and their own name and the day
-// stamped on it; customer copies follow the switch. When the copy cannot be
-// made the answer is 404, never the clean file.
+// stamped on it; customer copies follow the switch. Videos carry the logo
+// only (no name stamp). When the copy cannot be made the answer is 404,
+// never the clean file.
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
@@ -77,9 +78,13 @@ async function fileFor(db, media, size, user) {
   const video = media.kind === 'video';
   const cleanDisplay = video ? (media.poster_path || media.display_path) : media.display_path;
   if (size === 'original') return video ? media.video_path : media.hq_path;
-  if (size === 'video') return video ? media.video_path : null; // Task 7: watermarked copy for non-owners
   if (owner && STAMPED_SIZES.includes(size)) {
     return size === 'thumb' ? (media.thumb_path || media.display_path) : media.display_path;
+  }
+  if (size === 'video') {
+    if (!video) return null;
+    // Only the owner gets the clean video. No copy yet means not found.
+    return owner ? media.video_path : gm.readyVideoCopy(db, media, await gm.watermarkSettings(db));
   }
   const s = await gm.watermarkSettings(db);
   if (size === 'share') {
