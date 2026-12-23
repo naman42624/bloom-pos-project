@@ -1169,9 +1169,11 @@ router.post('/views', authorize(...GALLERY_BROWSE), async (req, res, next) => {
     const designId = Number(b.design_id);
     if (b.action !== 'screenshot' || !isId(designId)) return fail(res, 400, 'Pick a design.');
     const db = await getDb();
-    const design = await db.prepare('SELECT id FROM gallery_designs WHERE id = ? AND deleted_at IS NULL').get(designId);
-    if (!design) return fail(res, 404, "We couldn't find that design.");
-    await logView(db, { userId: req.user.id, designId: design.id, action: 'screenshot', deviceId: deviceIdOf(req) });
+    // Same rule as opening the design (GET /designs/:idOrCode): only owner and
+    // manager may see archived designs; a merged design logs against the kept one.
+    const found = await resolveDesign(db, String(designId), { allowArchived: GALLERY_EDIT.includes(req.user.role) });
+    if (!found) return fail(res, 404, "We couldn't find that design.");
+    await logView(db, { userId: req.user.id, designId: found.design.id, action: 'screenshot', deviceId: deviceIdOf(req) });
     return res.json({ success: true });
   } catch (err) {
     return next(err);

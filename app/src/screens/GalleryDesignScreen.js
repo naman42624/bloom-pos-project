@@ -111,8 +111,10 @@ export default function GalleryDesignScreen({ navigation, route }) {
   };
 
   const refresherRef = useRef(null);
-  const load = useCallback(async () => {
-    setError('');
+  // quiet: fresh picture links only (a link ran out while the screen was
+  // open). A failed quiet reload keeps the working screen, never the error view.
+  const load = useCallback(async (quiet) => {
+    if (!quiet) setError('');
     try {
       const res = await api.galleryDesign(idOrCode);
       if (refresherRef.current) refresherRef.current.markLoaded();
@@ -120,9 +122,10 @@ export default function GalleryDesignScreen({ navigation, route }) {
       setIndex((i) => Math.min(i, Math.max(0, (res.data.media || []).length - 1)));
       navigation.setOptions({ title: res.data.code });
     } catch (e) {
+      if (quiet) return;
       setError((e && e.message) || "We couldn't open this design. Check the connection and tap Try again.");
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }, [idOrCode, navigation]);
 
@@ -131,7 +134,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
   // A picture link ran out while the screen was open: fetch fresh links.
   const loadRef = useRef(load);
   loadRef.current = load;
-  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => loadRef.current() });
+  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => loadRef.current(true) });
   const onImageError = useCallback(() => { refresherRef.current.onImageError(); }, []);
 
   // Android: no screenshots here. iPhone: a screenshot goes in the owner's view log.

@@ -537,6 +537,15 @@ check('view log: the app reports a screenshot (any gallery role, own device id);
   }
   assert((await post(v.token, { design_id: 0, action: 'screenshot' })).status === 400, 'no design');
   assert((await post(v.token, { design_id: 2147483000, action: 'screenshot' })).status === 404, 'missing design');
+  // An archived design is hidden from counter staff, so they cannot log
+  // against it; the manager (who may open archived designs) still can.
+  await db.prepare('UPDATE gallery_designs SET archived_at = NOW() WHERE id = ?').run(S.b.id);
+  try {
+    assert((await post(v.token, { design_id: S.b.id, action: 'screenshot' })).status === 404, 'counter staff logged on an archived design');
+    assert((await post(S.manager.token, { design_id: S.b.id, action: 'screenshot' })).status === 200, 'manager screenshot on archived design');
+  } finally {
+    await db.prepare('UPDATE gallery_designs SET archived_at = NULL WHERE id = ?').run(S.b.id);
+  }
   assert((await post(S.rider.token, { design_id: S.b.id, action: 'screenshot' })).status === 403, 'rider logged a screenshot');
   await clockOut(v);
   assert((await post(v.token, { design_id: S.b.id, action: 'screenshot' })).status === 403, 'clocked out staff logged a screenshot');
