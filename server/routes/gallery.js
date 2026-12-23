@@ -852,6 +852,8 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
     const wmSettings = await gm.watermarkSettings(db);
     const out = [];
     let unavailable = false;
+    // Only the owner's own share follows the on/off switch.
+    const plain = req.user.role === 'owner' && !wmSettings.on;
     const seen = new Set();
     for (const id of raw) {
       const hit = await resolveDesign(db, String(id));
@@ -864,19 +866,19 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
       if (!cover) continue;
       seen.add(d.id);
       if (cover.kind === 'video') {
-        // The owner sends the clean video; anyone else only the watermarked
-        // copy. Without one the video is left out and the reply says so.
-        if (req.user.role !== 'owner' && !gm.readyVideoCopy(db, cover, wmSettings)) {
+        // The watermarked copy (clean only for the owner with the switch
+        // off). Without one the video is left out and the reply says so.
+        const { video_url: url } = videoFields(db, req.user, cover, { size: 'share_video', clean: plain, settings: wmSettings });
+        if (!url) {
           unavailable = true;
           continue;
         }
-        out.push({ design_id: d.id, code: d.code, kind: 'video', url: fileUrlFor(req.user, cover, 'video'), filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
+        out.push({ design_id: d.id, code: d.code, kind: 'video', url, filename: `${d.code}.mp4`, mime: 'video/mp4', text: d.code });
         continue;
       }
       // display -> watermark -> code stamp, rebuilt when the settings changed.
-      // Only the owner's own share follows the on/off switch; anyone else's
-      // always carries the logo.
-      const rel = await gm.ensureShareCopy(db, cover, d.code, wmSettings, req.user.role === 'owner' && !wmSettings.on);
+      // Anyone but the owner with the switch off gets the logo.
+      const rel = await gm.ensureShareCopy(db, cover, d.code, wmSettings, plain);
       if (!rel) { seen.delete(d.id); continue; }
       // The link serves the cover's share copy (rel above), read again when it is opened.
       out.push({ design_id: d.id, code: d.code, kind: 'photo', url: fileUrlFor(req.user, cover, 'share'), filename: `${d.code}.jpg`, mime: 'image/jpeg', text: d.code });
@@ -923,7 +925,7 @@ router.post('/customer-view', authorize(...GALLERY_SELL), async (req, res, next)
           thumb_url: fileUrlFor(req.user, m, 'customer_thumb'),
           display_url: fileUrlFor(req.user, m, 'customer_display'),
           poster_url: m.kind === 'video' ? fileUrlFor(req.user, m, 'customer_display') : null,
-          ...videoFields(db, req.user, m),
+          ...videoFields(db, req.user, m, { size: 'customer_video', clean: req.user.role === 'owner' && !wmSettings.on, settings: wmSettings }),
         });
       }
       return outs.length ? { id: d.id, code: d.code, media: outs } : null;

@@ -35,6 +35,8 @@ const SIZE_ROLES = {
   share: GALLERY_SELL,
   customer_thumb: GALLERY_SELL,
   customer_display: GALLERY_SELL,
+  customer_video: GALLERY_SELL,
+  share_video: GALLERY_SELL,
   // An order line picture: anyone who can see the order (riders too, and a
   // customer looking at their own order). Non-owners get the watermarked copy.
   line: [...STAFF_ROLES, 'customer'],
@@ -71,7 +73,7 @@ function sendGalleryFile(res, rel) {
 
 // The stored file this person gets for this size, or null.
 // The watermark on/off switch only changes what the owner gets for a
-// customer (customer_* and share). Anything signed for anyone else always
+// customer (customer_* and share_video, share). Anything signed for anyone else always
 // carries the logo.
 async function fileFor(db, media, size, user) {
   const owner = user.role === 'owner';
@@ -81,12 +83,14 @@ async function fileFor(db, media, size, user) {
   if (owner && STAMPED_SIZES.includes(size)) {
     return size === 'thumb' ? (media.thumb_path || media.display_path) : media.display_path;
   }
-  if (size === 'video') {
-    if (!video) return null;
-    // Only the owner gets the clean video. No copy yet means not found.
-    return owner ? media.video_path : gm.readyVideoCopy(db, media, await gm.watermarkSettings(db));
-  }
   const s = await gm.watermarkSettings(db);
+  if (size === 'video' || size === 'customer_video' || size === 'share_video') {
+    if (!video) return null;
+    // Clean only for the owner: in the app always, for a customer when the
+    // switch is off. No copy yet means not found.
+    const clean = owner && (size === 'video' || !s.on);
+    return clean ? media.video_path : gm.readyVideoCopy(db, media, s);
+  }
   if (size === 'share') {
     if (video) return null;
     if (owner) return media.share_path;

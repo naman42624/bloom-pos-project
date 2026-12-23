@@ -13,12 +13,13 @@ const SORTS = ['best', 'newest', 'shared', 'ordered'];
 // Signed link to one size of a media row for this viewer, or null when the
 // row has no such file.
 const fileUrl = (viewer, id, has, size) => (has ? fileUrlFor(viewer, { id }, size) : null);
-// The video link for one media row. The owner gets the clean video; anyone
-// else only the watermarked copy, and until there is one video_unavailable
-// (the app shows the poster).
-function videoFields(db, viewer, m) {
+// The video link for one media row. clean (by default: the owner looking in
+// the app) links the clean video; otherwise only the watermarked copy, and
+// until there is one video_unavailable (the app shows the poster). size is the
+// link to sign; settings lets an out-of-date copy be queued for rebuilding.
+function videoFields(db, viewer, m, { size = 'video', clean = viewer.role === 'owner', settings } = {}) {
   if (m.kind !== 'video') return { video_url: null };
-  if (viewer.role === 'owner' || readyVideoCopy(db, m)) return { video_url: fileUrl(viewer, m.id, m.video_path, 'video') };
+  if (clean || readyVideoCopy(db, m, settings)) return { video_url: fileUrl(viewer, m.id, m.video_path, size) };
   return { video_url: null, video_unavailable: true };
 }
 

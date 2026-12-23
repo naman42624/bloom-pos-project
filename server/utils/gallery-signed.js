@@ -11,13 +11,16 @@ const LINK_MS = 10 * 60 * 1000;
 const ROUND_MS = 60 * 1000;
 
 // thumb / display: the gallery screens (owner clean, everyone else watermarked).
-// video: the clean video for the owner, the watermarked copy for everyone else.
+// video: in-app viewing; the clean video for the owner, the watermarked copy for
+//   everyone else.
+// customer_video / share_video: a video shown or sent to a customer; the
+//   watermarked copy, except the owner's own with the watermark switch off.
 // original: the full-quality file, owner only.
 // share: the stamped copy made for sending to a customer.
 // customer_thumb / customer_display: the customer copy, watermarked for everyone,
 //   used when staff show pictures to a customer on their screen.
 // line: an order line picture; any staff who can see the order may open it.
-const SIZES = ['thumb', 'display', 'video', 'original', 'share', 'customer_thumb', 'customer_display', 'line'];
+const SIZES = ['thumb', 'display', 'video', 'original', 'share', 'customer_thumb', 'customer_display', 'customer_video', 'share_video', 'line'];
 
 function secret() {
   if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET is required');

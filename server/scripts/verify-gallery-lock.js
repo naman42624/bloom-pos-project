@@ -623,7 +623,7 @@ check('video: after upload a watermarked copy exists and its picture differs fro
   assert(n > 500, `only ${n} pixels differ`);
 });
 
-check('video: staff, manager and the public link get the watermarked file; the owner gets the clean one; the switch changes nothing for others', async () => {
+check('video: staff, manager and the public link get the watermarked file; the switch only changes what the owner shows or sends a customer', async () => {
   await videoSetup();
   for (const on of ['1', '0']) {
     await setSetting('gallery_watermark_on', on);
@@ -638,13 +638,16 @@ check('video: staff, manager and the public link get the watermarked file; the o
       const p = await publicMedia();
       assert(!p.video_unavailable, 'public says unavailable');
       await servesFile(p.video_url, V.m.wm_video_path, `public ${on}`);
+      // In the app the owner always sees the clean video; what the owner
+      // shows or sends to a customer follows the switch.
+      await servesFile((await detailMedia(S.owner)).video_url, V.m.video_path, `owner detail ${on}`);
+      const forCustomer = on === '1' ? V.m.wm_video_path : V.m.video_path;
+      await servesFile((await customerMedia(S.owner)).video_url, forCustomer, `owner show customer ${on}`);
+      await servesFile((await shareVideo(S.owner)).data[0].url, forCustomer, `owner share ${on}`);
     } finally {
       await setSetting('gallery_watermark_on', S.settings.gallery_watermark_on);
     }
   }
-  await servesFile((await detailMedia(S.owner)).video_url, V.m.video_path, 'owner detail');
-  await servesFile((await customerMedia(S.owner)).video_url, V.m.video_path, 'owner show customer');
-  await servesFile((await shareVideo(S.owner)).data[0].url, V.m.video_path, 'owner share');
 });
 
 check('video: with no watermarked copy it is unavailable (never the clean file), and is rebuilt later', async () => {
@@ -662,6 +665,12 @@ check('video: with no watermarked copy it is unavailable (never the clean file),
     }
     const s = await shareVideo(S.staff);
     assert(s.data.length === 0 && s.video_unavailable === true, `share ${JSON.stringify(s)}`);
+    await setSetting('gallery_watermark_on', '1');
+    const oc = await customerMedia(S.owner);
+    assert(oc.video_url === null && oc.video_unavailable === true, `owner show customer ${JSON.stringify(oc)}`);
+    const os2 = await shareVideo(S.owner);
+    assert(os2.data.length === 0 && os2.video_unavailable === true, `owner share ${JSON.stringify(os2)}`);
+    await setSetting('gallery_watermark_on', S.settings.gallery_watermark_on);
     for (const [who, u] of [['staff', staffUrl], ['public', pubUrl]]) {
       const f = await getFile(u);
       assert(f.status === 404, `${who} file ${f.status}`);
