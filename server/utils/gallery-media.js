@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
+const { cachedSetting } = require('./settings-cache');
 
 const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
 const GALLERY_DIR = path.join(__dirname, '..', 'uploads', 'gallery');
@@ -360,14 +361,18 @@ async function makeShareCopy(displayPath, code) {
 const WM_OPACITY = 0.22;
 const LOGO_MAX_EDGE = 600;
 
+// Cached for up to 30 s (utils/settings-cache.js, cleared on any change).
 async function watermarkSettings(db) {
-  const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('gallery_watermark_on', 'gallery_watermark_logo', 'shop_name')").all();
-  const m = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  return {
-    on: String(m.gallery_watermark_on == null ? '1' : m.gallery_watermark_on).trim() !== '0',
-    logoRel: String(m.gallery_watermark_logo || '').trim(),
-    shopName: String(m.shop_name || '').trim(),
-  };
+  const s = await cachedSetting('watermark', async () => {
+    const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('gallery_watermark_on', 'gallery_watermark_logo', 'shop_name')").all();
+    const m = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    return {
+      on: String(m.gallery_watermark_on == null ? '1' : m.gallery_watermark_on).trim() !== '0',
+      logoRel: String(m.gallery_watermark_logo || '').trim(),
+      shopName: String(m.shop_name || '').trim(),
+    };
+  });
+  return { ...s };
 }
 
 // The opacity is part of the version, so changing it makes the background
@@ -664,12 +669,56 @@ function stampLayer(w, h, label) {
   return Buffer.from(svg);
 }
 
+// Stamp renders: one per output file at a time (a second request for the
+// same picture waits for the first), and at most STAMP_RENDERS at once.
+const STAMP_RENDERS = 4;
+const stampInFlight = new Map(); // output path -> promise of the relative path or null
+let stampActive = 0;
+const stampWaiting = [];
+
+async function withStampSlot(fn) {
+  if (stampActive >= STAMP_RENDERS) {
+    // The slot is handed over by the render that finishes (see finally).
+    await new Promise((resolve) => stampWaiting.push(resolve));
+  } else {
+    stampActive += 1;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = stampWaiting.shift();
+    if (next) next(); else stampActive -= 1;
+  }
+}
+
+async function renderStamp(src, out, rel, logo, label) {
+  let tmp = null;
+  try {
+    if (fs.existsSync(out)) return rel;
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const meta = await sharp(absOf(src)).metadata();
+    const layers = [];
+    const logoLayer = await watermarkLayer(meta.width, meta.height, logo);
+    if (logoLayer) layers.push({ input: logoLayer, left: 0, top: 0 });
+    layers.push({ input: stampLayer(meta.width, meta.height, label), left: 0, top: 0 });
+    // Written aside and renamed, so a reader never gets half a file.
+    tmp = `${out.slice(0, -4)}.${crypto.randomBytes(6).toString('hex')}.tmp.jpg`;
+    await sharp(absOf(src)).composite(layers).jpeg({ quality: 85 }).toFile(tmp);
+    fs.renameSync(tmp, out);
+    tmp = null;
+    return rel;
+  } catch (_e) {
+    return null;
+  } finally {
+    if (tmp) try { fs.unlinkSync(tmp); } catch (_e) { /* gone */ }
+  }
+}
+
 // The stamped copy of a media row for one person and one shop day.
 // size 'thumb' uses the thumbnail; every other size uses the display picture
 // (the poster for a video). s: watermarkSettings(). Returns the relative
 // path, or null when the source is missing or anything fails. Never throws.
 async function stampedCopy(media, size, user, dateStr, s) {
-  let tmp = null;
   try {
     if (!media || !media.id || !user || !user.id || !DATE_RE.test(String(dateStr))) return null;
     const kind = size === 'thumb' ? 'thumb' : 'display';
@@ -682,22 +731,15 @@ async function stampedCopy(media, size, user, dateStr, s) {
     const rel = `${STAMP_DIR}/${Number(user.id)}/${dateStr}/${Number(media.id)}-${kind}-${ver}.jpg`;
     const out = absOf(rel);
     if (fs.existsSync(out)) return rel;
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    const meta = await sharp(absOf(src)).metadata();
-    const layers = [];
-    const logoLayer = await watermarkLayer(meta.width, meta.height, logo);
-    if (logoLayer) layers.push({ input: logoLayer, left: 0, top: 0 });
-    layers.push({ input: stampLayer(meta.width, meta.height, label), left: 0, top: 0 });
-    // Written aside and renamed, so two requests at once never serve half a file.
-    tmp = `${out.slice(0, -4)}.${crypto.randomBytes(6).toString('hex')}.tmp.jpg`;
-    await sharp(absOf(src)).composite(layers).jpeg({ quality: 85 }).toFile(tmp);
-    fs.renameSync(tmp, out);
-    tmp = null;
-    return rel;
+    let job = stampInFlight.get(rel);
+    if (!job) {
+      job = withStampSlot(() => renderStamp(src, out, rel, logo, label))
+        .finally(() => stampInFlight.delete(rel));
+      stampInFlight.set(rel, job);
+    }
+    return await job;
   } catch (_e) {
     return null;
-  } finally {
-    if (tmp) try { fs.unlinkSync(tmp); } catch (_e) { /* gone */ }
   }
 }
 

@@ -89,6 +89,25 @@ check('(setup) remember the newest notification', async () => {
   auditBefore = (await db.prepare('SELECT COALESCE(MAX(id), 0)::int AS id FROM audit_logs').get()).id;
 });
 
+check('the shift pass cannot be turned on while no shop device is approved', async () => {
+  const owner = await person('owner');
+  const db = await getDb();
+  const devices = await db.prepare('SELECT COUNT(*)::int AS n FROM shop_devices WHERE removed_at IS NULL').get();
+  assert(devices.n === 0, `this check needs a bench with no shop devices; found ${devices.n}`);
+  const was = await db.prepare("SELECT value FROM settings WHERE key = 'shift_pass_required'").get();
+  assert(was.value === '0', `needs the pass off to start with: ${was.value}`);
+  const r = await api('PUT', '/settings', owner.token, { settings: { shift_pass_required: '1' } });
+  const now = await db.prepare("SELECT value FROM settings WHERE key = 'shift_pass_required'").get();
+  if (now.value !== '0') {
+    await api('PUT', '/settings', owner.token, { settings: { shift_pass_required: '0' } });
+  }
+  assert(r.status === 409, `expected 409, got ${r.status}`);
+  assert(r.body.message === "Approve the counter computer as a shop device first, or staff can't start a shift.", r.body.message);
+  assert(now.value === '0', `stored ${now.value}`);
+  const off = await api('PUT', '/settings', owner.token, { settings: { shift_pass_required: '0' } });
+  assert(off.status === 200, `turning it off is always fine: ${off.status}`);
+});
+
 let first; // the device most checks use
 let second;
 
@@ -459,6 +478,24 @@ check('Start shift again keeps the same clock-in and replaces the old pass', asy
   assert(open.n === 1, `open clock-ins: ${open.n}`);
 });
 
+check('Start shift after midnight reuses the clock-in from yesterday 22:00 (no second clock-in)', async () => {
+  const { todayStr, getTimezone, localMidnightUtc } = require('../utils/time');
+  const late = await person('counter_staff', { key: 'late_staff' });
+  const db = await getDb();
+  const yday = new Date(localMidnightUtc(todayStr(), getTimezone()).getTime() - 2 * 60 * 60 * 1000); // yesterday 22:00 shop time
+  // Late in the shop evening, yesterday 22:00 is already past 24 hours: use 20 hours ago instead.
+  const at = Date.now() - yday.getTime() < 23 * 60 * 60 * 1000 ? yday : new Date(Date.now() - 20 * 60 * 60 * 1000);
+  // Stored as the app stores it (UTC wall time, attendance.js insertClockIn).
+  const ins = await db.prepare(
+    "INSERT INTO attendance (user_id, location_id, date, clock_in, status) VALUES (?, ?, ?, ?, 'present')"
+  ).run(late.id, TEST_LOCATION_ID, todayStr(at), at.toISOString());
+  const r = await startShift(late.token, phone(`latephone${run}`, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status} ${r.body?.message}`);
+  assert(r.body.data.clocked_in === false && r.body.data.attendance_id === ins.lastInsertRowid, JSON.stringify(r.body.data));
+  const open = await db.prepare('SELECT COUNT(*)::int AS n FROM attendance WHERE user_id = ? AND clock_out IS NULL').get(late.id);
+  assert(open.n === 1, `open clock-ins: ${open.n}`);
+});
+
 check('off the shop Wi-Fi: 3-minute grace, then OFF_WIFI; Wi-Fi check off lets it through', async () => {
   const staff = await person('counter_staff');
   const pass = await openPass(staff.id);
@@ -525,6 +562,25 @@ check('an automatic clock-out (any path) also ends the pass', async () => {
   assert(pass.ended_reason === 'clock_out', `ended_reason ${pass.ended_reason}`);
 });
 
+check('a deleted clock-in (undo of an automatic clock-in) ends the pass and alerts stop', async () => {
+  const { hasLiveSession, clearShiftSettingsCache } = require('../utils/shift-gate');
+  clearShiftSettingsCache();
+  const staff = await person('counter_staff');
+  const r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
+  assert(r.status === 200, `start: ${r.status}`);
+  const db = await getDb();
+  await db.prepare('UPDATE shop_devices SET last_user_id = NULL WHERE last_user_id = ?').run(staff.id);
+  assert(await hasLiveSession(db, staff.id), 'live with the pass');
+  // What POST /attendance/undo-auto-clockin does.
+  await db.prepare('DELETE FROM attendance WHERE id = ?').run(r.body.data.attendance_id);
+  assert(!(await hasLiveSession(db, staff.id)), 'no alerts once the clock-in is gone');
+  const passes = await api('GET', `/shift/passes?location_id=${TEST_LOCATION_ID}`, (await person('manager')).token);
+  assert(!passes.body.data.some((p) => p.user_id === staff.id), 'not listed as on shift');
+  refused(await api('GET', '/sales', staff.token, undefined, phone(PHONE_1, IP_SHOP)), 'OFF_SHIFT', 'after the clock-in was deleted');
+  const pass = await lastPass(staff.id);
+  assert(pass.ended_at && pass.ended_reason === 'clock_out', `ended_reason ${pass.ended_reason}`);
+});
+
 check('log out on the phone ends its pass; the manager can end one; both audited or immediate', async () => {
   const staff = await person('counter_staff');
   let r = await startShift(staff.token, phone(PHONE_1, IP_SHOP));
@@ -572,6 +628,34 @@ check('hasLiveSession: pass or recent shop device for gated roles, always for ot
   assert(await hasLiveSession(db, staff.id), 'on the shop device');
   await db.prepare("UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP - INTERVAL '20 minutes' WHERE id = ?").run(shopDevice.id);
   assert(!(await hasLiveSession(db, staff.id)), 'shop device 20 minutes ago');
+});
+
+check('the code tile (key only) never changes who is on the shop device', async () => {
+  const { hasLiveSession, clearShiftSettingsCache } = require('../utils/shift-gate');
+  await setShift({ shift_pass_required: '1' });
+  clearShiftSettingsCache();
+  const staff = await person('counter_staff');
+  const manager = await person('manager');
+  const db = await getDb();
+  // Someone else first, so the signed-in request below is a change of person
+  // and really is written, whatever the server remembered from earlier.
+  await api('GET', '/shift/ping', manager.token, undefined, from(shopDevice.key, IP_SHOP));
+  await api('GET', '/shift/ping', staff.token, undefined, from(shopDevice.key, IP_SHOP));
+  let row = await db.prepare('SELECT last_user_id FROM shop_devices WHERE id = ?').get(shopDevice.id);
+  assert(row.last_user_id === staff.id, `signed in: ${row.last_user_id}`);
+  for (let i = 0; i < 2; i += 1) {
+    const tile = await fetch(`${API_BASE}/shift/code`, { headers: from(shopDevice.key, IP_SHOP) });
+    assert(tile.status === 200, `tile: ${tile.status}`);
+  }
+  row = await db.prepare('SELECT last_user_id FROM shop_devices WHERE id = ?').get(shopDevice.id);
+  assert(row.last_user_id === staff.id, `after the tile: last_user_id ${row.last_user_id}`);
+  assert(await hasLiveSession(db, staff.id), 'still live on the shop device with the pass on');
+  // Logging out on the shop device is what clears the person.
+  const out = await api('POST', '/shift/leave', staff.token, {}, from(shopDevice.key, IP_SHOP));
+  assert(out.status === 200, `leave: ${out.status}`);
+  row = await db.prepare('SELECT last_user_id FROM shop_devices WHERE id = ?').get(shopDevice.id);
+  assert(row.last_user_id === null, `after log out: ${row.last_user_id}`);
+  assert(!(await hasLiveSession(db, staff.id)), 'not live after log out on the shop device');
 });
 
 check('the Start shift code shows on a signed-out shop device', async () => {
@@ -779,10 +863,16 @@ check('signing in and out of the shop device moves live messages at once', async
   await sleep(400);
   assert(off.staff.socket.rooms().includes(`user:${staff.id}`), `rooms on the shop device: ${off.staff.socket.rooms()}`);
   await hearsAlerts(true, 'on the shop device');
-  await learnAddress(db, device, IP_SHOP, null); // signed out: the code screen
+  // The code tile asks with the key only, signed in or not: nothing moves.
+  await learnAddress(db, device, IP_SHOP, null);
   await sleep(400);
-  assert(off.staff.socket.rooms().length === 0, `rooms after sign-out: ${off.staff.socket.rooms()}`);
-  await hearsAlerts(false, 'signed out of the shop device');
+  assert(off.staff.socket.rooms().includes(`user:${staff.id}`), `rooms after a key-only request: ${off.staff.socket.rooms()}`);
+  // Logging out on the shop device ends it.
+  const out = await hub.post('/shift/leave', staff.token, {}, from(shopDevice.key, IP_SHOP));
+  assert(out.status === 200, `leave: ${out.status} ${out.body?.message}`);
+  await sleep(400);
+  assert(off.staff.socket.rooms().length === 0, `rooms after log out: ${off.staff.socket.rooms()}`);
+  await hearsAlerts(false, 'logged out of the shop device');
 });
 
 check('shift pass off: alerts reach counter staff as before', async () => {
@@ -793,6 +883,30 @@ check('shift pass off: alerts reach counter staff as before', async () => {
   off.staff.socket = await h2.open(off.staff.user);
   assert(off.staff.socket.rooms().includes(`user:${off.staff.user.id}`), 'rooms');
   await hearsAlerts(true, 'pass off');
+});
+
+check('a failed shift check for alerts still tells people who are never gated, and everyone when the pass is off', async () => {
+  const { onShiftOnly } = require('../routes/notifications');
+  const staff = await person('counter_staff');
+  const manager = await person('manager');
+  const ids = [staff.id, manager.id];
+  const broken = async () => { throw new Error('test: shift check down'); };
+  const realError = console.error;
+  console.error = () => {};
+  try {
+    const off = await onShiftOnly(ids, { liveUserIds: broken, cachedShiftSettings: () => ({ required: false }) });
+    assert(off.join(',') === ids.join(','), `pass off: ${off}`);
+    for (const known of [{ required: true }, null]) {
+      const kept = await onShiftOnly(ids, { liveUserIds: broken, cachedShiftSettings: () => known });
+      assert(kept.join(',') === String(manager.id), `settings ${JSON.stringify(known)}: ${kept}`);
+    }
+    const none = await onShiftOnly(ids, {
+      liveUserIds: broken, cachedShiftSettings: () => null, getDb: async () => { throw new Error('test: database down'); },
+    });
+    assert(none.length === 0, `database down: ${none}`);
+  } finally {
+    console.error = realError;
+  }
 });
 
 async function cleanup() {

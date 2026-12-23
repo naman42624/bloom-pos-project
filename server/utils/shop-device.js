@@ -11,7 +11,7 @@ const LEARN_EVERY_MS = 60 * 1000;
 
 const deviceCache = new Map(); // key hash -> { device, at }
 const addressCache = new Map(); // location id -> { addresses: Set, at }
-const learnedAt = new Map(); // "device:address:user" -> ms of the last write
+const learnedAt = new Map(); // "device:address[:user]" -> ms of the last write
 const userOnDevice = new Map(); // device id -> who it was last written for
 let warnedPrivate = false;
 let cacheGeneration = 0; // stops a lookup in flight from re-caching a removed device
@@ -51,11 +51,17 @@ async function learnAddress(db, device, ip, userId = null) {
     }
     return;
   }
+  // A request with the key only (the Start shift code tile, signed in or
+  // not) says nothing about who is on the device: it keeps the address and
+  // the device fresh and leaves the person alone. Logging out clears the
+  // person (leaveShopDevice).
+  const anonymous = userId == null;
   // A change of person is written at once: alerts follow who is on the device.
-  const throttleKey = `${device.id}:${net.address}:${userId}`;
+  const throttleKey = anonymous ? `${device.id}:${net.address}` : `${device.id}:${net.address}:${userId}`;
   const previous = userOnDevice.get(device.id);
-  if (previous === userId && Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
-  userOnDevice.set(device.id, userId);
+  const samePerson = anonymous || previous === userId;
+  if (samePerson && Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
+  if (!anonymous) userOnDevice.set(device.id, userId);
   learnedAt.set(throttleKey, Date.now());
   try {
     const where = [device.location_id, net.address];
@@ -82,11 +88,17 @@ async function learnAddress(db, device, ip, userId = null) {
         WHERE location_id = ? AND address = ?
       `).run(device.id, ...where);
     }
-    await db.prepare(
-      'UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP, last_ip = ?, last_user_id = ? WHERE id = ?'
-    ).run(String(ip).slice(0, 64), userId, device.id);
-    if (previous !== userId) {
-      for (const id of [previous, userId]) if (id) recheckLive(id);
+    if (anonymous) {
+      await db.prepare(
+        'UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP, last_ip = ? WHERE id = ?'
+      ).run(String(ip).slice(0, 64), device.id);
+    } else {
+      await db.prepare(
+        'UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP, last_ip = ?, last_user_id = ? WHERE id = ?'
+      ).run(String(ip).slice(0, 64), userId, device.id);
+      if (previous !== userId) {
+        for (const id of [previous, userId]) if (id) recheckLive(id);
+      }
     }
     addressCache.delete(Number(device.location_id));
     // Not awaited: the request must not wait for it. It never throws.
@@ -99,9 +111,21 @@ async function learnAddress(db, device, ip, userId = null) {
     }
   } catch (err) {
     learnedAt.delete(throttleKey); // try again on the next request
-    userOnDevice.set(device.id, previous);
+    if (!anonymous) userOnDevice.set(device.id, previous);
     throw err;
   }
+}
+
+// This person logged out on this shop device: they stop being the person on
+// it, so alerts stop following them there at once.
+async function leaveShopDevice(db, device, userId) {
+  if (!device || !userId) return false;
+  const left = await db.prepare(
+    'UPDATE shop_devices SET last_user_id = NULL WHERE id = ? AND last_user_id = ?'
+  ).run(device.id, userId);
+  if (userOnDevice.get(device.id) === userId) userOnDevice.delete(device.id);
+  if (left.changes) recheckLive(userId);
+  return left.changes > 0;
 }
 
 // Addresses seen from a shop device of this location in the last 24 hours.
@@ -134,4 +158,6 @@ async function hasShopAddress(db, locationId) {
   return (await freshAddresses(db, locationId)).size > 0;
 }
 
-module.exports = { hashKey, identifyShopDevice, learnAddress, isShopAddress, hasShopAddress, clearShopCaches };
+module.exports = {
+  hashKey, identifyShopDevice, learnAddress, leaveShopDevice, isShopAddress, hasShopAddress, clearShopCaches,
+};

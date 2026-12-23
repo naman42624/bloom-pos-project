@@ -1,4 +1,6 @@
 // Role lists for the photo gallery. Exported once, used by every gallery route.
+const { openClockIn } = require('./open-clock-in');
+const { cachedSetting } = require('./settings-cache');
 const GALLERY_BROWSE = ['owner', 'manager', 'employee', 'counter_staff', 'florist_staff'];
 // Show customer, share, links, upload, price guide, use in an order.
 const GALLERY_SELL = ['owner', 'manager', 'employee', 'counter_staff'];
@@ -20,12 +22,14 @@ const DEFAULT_GALLERY_ROLES = 'manager,counter_staff,employee';
 const MSG_NOT_GALLERY = "You can't open the gallery.";
 const MSG_ROLE_OFF = "The owner hasn't turned on the gallery for your role.";
 const MSG_CLOCK_IN = 'Clock in to see the gallery.';
-const CLOCK_IN_HOURS = 24;
 
 async function galleryRoles(db) {
-  const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
-  const raw = row && row.value != null ? row.value : DEFAULT_GALLERY_ROLES;
-  return String(raw).split(',').map((r) => r.trim()).filter(Boolean);
+  const roles = await cachedSetting('gallery_roles', async () => {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
+    const raw = row && row.value != null ? row.value : DEFAULT_GALLERY_ROLES;
+    return String(raw).split(',').map((r) => r.trim()).filter(Boolean);
+  });
+  return [...roles];
 }
 
 // req is accepted for the shape of the interface; the shift gate in
@@ -37,13 +41,8 @@ async function galleryAllowed(db, user, _req) {
   if (!(await galleryRoles(db)).includes(user.role)) {
     return { ok: false, status: 403, code: 'GALLERY_ROLE_OFF', message: MSG_ROLE_OFF };
   }
-  if (CLOCK_IN_ROLES.includes(user.role)) {
-    // clock_in is stored as UTC wall time (attendance.js insertClockIn, nowLocal()).
-    const since = new Date(Date.now() - CLOCK_IN_HOURS * 60 * 60 * 1000).toISOString();
-    const open = await db.prepare(
-      'SELECT 1 AS ok FROM attendance WHERE user_id = ? AND clock_out IS NULL AND clock_in > CAST(? AS timestamp) LIMIT 1'
-    ).get(user.id, since);
-    if (!open) return { ok: false, status: 403, code: 'GALLERY_CLOCK_IN', message: MSG_CLOCK_IN };
+  if (CLOCK_IN_ROLES.includes(user.role) && !(await openClockIn(db, user.id))) {
+    return { ok: false, status: 403, code: 'GALLERY_CLOCK_IN', message: MSG_CLOCK_IN };
   }
   return { ok: true };
 }
@@ -63,7 +62,8 @@ function requireGallery(getDb) {
 
 // ---- View log (spec §4.7) ----
 // screenshot: the iPhone app saw a screenshot while a design was open.
-const VIEW_ACTIONS = ['open', 'share', 'show_customer', 'original', 'screenshot'];
+// link: the design was put in a customer link.
+const VIEW_ACTIONS = ['open', 'share', 'show_customer', 'original', 'screenshot', 'link'];
 const OPEN_REPEAT_MINUTES = 10;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
@@ -95,6 +95,23 @@ async function logView(db, { userId, designId, mediaId = null, action, deviceId 
   }
 }
 
+// One row per design for the same action (a customer link of up to 200
+// designs), in one statement. Never throws, like logView.
+async function logViews(db, { userId, designIds, action, deviceId = null }) {
+  try {
+    const ids = [...new Set((designIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!userId || !ids.length || action === 'open' || !VIEW_ACTIONS.includes(action)) return false;
+    const dev = deviceId && DEVICE_ID_RE.test(String(deviceId)) ? String(deviceId) : null;
+    await db.prepare(`
+      INSERT INTO gallery_view_log (user_id, design_id, action, device_id)
+      SELECT ?, x.id, ?, ? FROM unnest(CAST(? AS int[])) AS x(id)
+    `).run(userId, action, dev, `{${ids.join(',')}}`);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 module.exports = {
   GALLERY_BROWSE,
   GALLERY_SELL,
@@ -106,4 +123,5 @@ module.exports = {
   galleryAllowed,
   requireGallery,
   logView,
+  logViews,
 };

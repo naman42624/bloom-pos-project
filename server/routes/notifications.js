@@ -4,7 +4,7 @@ const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
 const { sendPush: sendToPhones, isExpoToken } = require('../utils/push');
 const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
-const { liveUserIds } = require('../utils/shift-gate');
+const { liveUserIds, cachedShiftSettings, GATED_ROLES } = require('../utils/shift-gate');
 
 const router = express.Router();
 
@@ -35,16 +35,33 @@ function emitRefresh(userIds) {
 }
 
 /** The people who may be told about orders right now: everyone except counter
- * staff, employees and florists who are off shift. If that cannot be checked,
- * nobody is told (the rows are saved either way). Never throws. Uses the pool,
- * not the caller's handle, so a failed check cannot break a transaction. */
-async function onShiftOnly(ids) {
+ * staff, employees and florists who are off shift. If that cannot be checked:
+ * everyone when the last known settings say the shift pass is off, otherwise
+ * only the people who are never gated (nobody, if even that fails). The rows
+ * are saved either way. Never throws. Uses the pool, not the caller's handle,
+ * so a failed check cannot break a transaction. deps is for tests. */
+async function onShiftOnly(ids, deps = {}) {
+  const live = deps.liveUserIds || liveUserIds;
+  const pool = deps.getDb || getAsyncDb;
+  const lastSettings = deps.cachedShiftSettings || cachedShiftSettings;
   try {
-    const live = await liveUserIds(await getAsyncDb(), ids);
-    return ids.filter((id) => live.has(id));
+    const on = await live(await pool(), ids);
+    return ids.filter((id) => on.has(id));
   } catch (err) {
-    console.error('shift check for alerts failed, not sent:', err.message);
-    return [];
+    const known = lastSettings();
+    if (known && !known.required) return ids;
+    try {
+      if (ids.length === 0) return [];
+      const rows = await (await pool()).prepare(
+        `SELECT id FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND role NOT IN (${GATED_ROLES.map(() => '?').join(',')})`
+      ).all(...ids, ...GATED_ROLES);
+      const keep = new Set(rows.map((r) => Number(r.id)));
+      console.error('shift check for alerts failed, sent to people who are never gated only:', err.message);
+      return ids.filter((id) => keep.has(Number(id)));
+    } catch (_e) {
+      console.error('shift check for alerts failed, not sent:', err.message);
+      return [];
+    }
   }
 }
 
@@ -331,3 +348,4 @@ module.exports.notifyByRole = notifyByRole;
 module.exports.insertNotifications = insertNotifications;
 module.exports.pushToUsers = pushToUsers;
 module.exports.emitRefresh = emitRefresh;
+module.exports.onShiftOnly = onShiftOnly;

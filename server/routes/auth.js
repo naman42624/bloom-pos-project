@@ -643,6 +643,7 @@ router.post(
         db.prepare(
           "UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'shop_name'"
         ).run(shopName, user.id);
+        require('../utils/settings-cache').clearSettingsCache();
       }
 
       const token = generateToken(user);

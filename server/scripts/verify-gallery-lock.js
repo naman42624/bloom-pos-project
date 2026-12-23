@@ -19,6 +19,7 @@ const gm = require('../utils/gallery-media');
 const { signFile } = require('../utils/gallery-signed');
 const { todayStr, getTimezone, localMidnightUtc } = require('../utils/time');
 const { generateSlipToken } = require('../utils/slip-token');
+const { clearSettingsCache } = require('../utils/settings-cache');
 
 const { check, assert, getDb, api, TEST_LOCATION_ID } = h;
 const API_BASE = process.env.API_BASE_URL || 'http://localhost:3001/api';
@@ -47,8 +48,15 @@ async function clockIn(user) {
 async function clockOut(user) {
   await (await getDb()).prepare('UPDATE attendance SET clock_out = CURRENT_TIMESTAMP WHERE user_id = ? AND clock_out IS NULL').run(user.id);
 }
+// The server and this process keep gallery settings for up to 30 s
+// (utils/settings-cache.js). After a write straight to the database, an empty
+// owner settings save makes the server forget them; this process forgets too.
 async function setSetting(key, value) {
   await (await getDb()).prepare('UPDATE settings SET value = ? WHERE key = ?').run(value, key);
+  clearSettingsCache();
+  if (!S.owner) S.owner = await h.loginOwner();
+  const r = await api('PUT', '/settings', S.owner.token, { settings: {} });
+  assert(r.status === 200, `settings refresh: ${r.status}`);
 }
 // The stamped copy this person gets today (made by the server; same path here).
 async function stampRel(media, size, user) {
@@ -91,8 +99,8 @@ async function setup() {
   const db = await getDb();
   const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('gallery_roles', 'gallery_watermark_on')").all();
   S.settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  await setSetting('gallery_roles', 'manager,counter_staff,employee');
   S.owner = await h.loginOwner();
+  await setSetting('gallery_roles', 'manager,counter_staff,employee');
   S.owner.name = (await db.prepare('SELECT name FROM users WHERE id = ?').get(S.owner.id)).name;
   S.staff = await makeUser('counter_staff', 1);
   await clockIn(S.staff);
@@ -510,6 +518,34 @@ check('view log: two opens in 10 minutes give one open row; share, show customer
   assert((await api('GET', '/gallery/views', S.owner.token)).status === 400, 'views with no filter');
   assert((await api('GET', `/gallery/views?design_id=${S.b.id}`, S.manager.token)).status === 403, 'manager read the view log');
   assert((await api('GET', `/gallery/views?design_id=${S.b.id}`, v.token)).status === 403, 'counter staff read the view log');
+});
+
+check('view log: making a customer link logs one link row per design', async () => {
+  await setup();
+  const db = await getDb();
+  const dev = `linkdev${tag}`;
+  const v = await makeUser('counter_staff', 14);
+  await clockIn(v);
+  const wa = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_whatsapp_number'").get();
+  try {
+    if (!wa.value) await setSetting('gallery_whatsapp_number', '919876543210');
+    const res = await fetch(`${API_BASE}/gallery/links`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${v.token}`, 'X-Device-Id': dev },
+      body: JSON.stringify({ title: 'Lock link log', expires_days: 7, design_ids: [S.a.id, S.b.id, S.a.id] }),
+    });
+    const body = await res.json();
+    assert(res.status === 201, `link ${res.status} ${JSON.stringify(body).slice(0, 160)}`);
+    S.links.push(body.data.id);
+    const rows = await db.prepare("SELECT design_id, device_id FROM gallery_view_log WHERE user_id = ? AND action = 'link' ORDER BY design_id").all(v.id);
+    assert(rows.length === 2, `link rows ${JSON.stringify(rows)}`);
+    assert(rows.map((r) => r.design_id).join(',') === [S.a.id, S.b.id].sort((x, y) => x - y).join(','), `designs ${JSON.stringify(rows)}`);
+    assert(rows.every((r) => r.device_id === dev), 'device id kept');
+    const byUser = await api('GET', `/gallery/views?user_id=${v.id}`, S.owner.token);
+    assert(byUser.body.data.filter((r) => r.action === 'link').length === 2, 'owner reads the link rows');
+  } finally {
+    await setSetting('gallery_whatsapp_number', wa.value);
+  }
 });
 
 check('view log: the app reports a screenshot (any gallery role, own device id); only screenshot is accepted; someone off the gallery is refused', async () => {

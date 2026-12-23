@@ -7,7 +7,10 @@ const fs = require('fs');
 
 const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT, requireGallery, logView } = require('../utils/gallery-access');
+const {
+  GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT, requireGallery, logView, logViews,
+} = require('../utils/gallery-access');
+const { clearSettingsCache } = require('../utils/settings-cache');
 const { deviceIdOf } = require('../utils/shift-gate');
 const { listDesigns, resolveDesign, designDetail, filterDesignIds, videoFields } = require('../utils/gallery-query');
 const { fileUrlFor, ownerFileUrl } = require('../utils/gallery-signed');
@@ -1008,6 +1011,7 @@ router.post('/links', authorize(...GALLERY_SELL), async (req, res, next) => {
       ).run(row.id, pgArr(wanted));
       return row;
     });
+    await logViews(db, { userId: req.user.id, designIds: wanted, action: 'link', deviceId: deviceIdOf(req) });
     return res.status(201).json({
       success: true,
       data: { id: link.id, token, url: `${PUBLIC_APP_URL}/g/${token}`, expires_at: link.expires_at || null },
@@ -1103,6 +1107,7 @@ router.post('/watermark-logo', authorize('owner'), diskGuard, runLogoMulter, asy
     const db = await getDb();
     const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
     await db.prepare("UPDATE settings SET value = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(rel, req.user.id);
+    clearSettingsCache();
     if (old && old.value && old.value !== rel) gm.removeFiles([old.value]);
     gm.startWatermarkBackfill(getDb);
     return res.json({ success: true, data: { logo_url: ownerFileUrl(req.user, rel) } });
@@ -1119,6 +1124,7 @@ router.delete('/watermark-logo', authorize('owner'), async (req, res, next) => {
     const db = await getDb();
     const old = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_watermark_logo'").get();
     await db.prepare("UPDATE settings SET value = '', updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'gallery_watermark_logo'").run(req.user.id);
+    clearSettingsCache();
     if (old && old.value) gm.removeFiles([old.value]);
     gm.startWatermarkBackfill(getDb);
     return res.json({ success: true });

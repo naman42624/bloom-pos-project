@@ -149,6 +149,7 @@ router.get('/', authorize('owner', 'manager'), async (req, res, next) => {
 // Shift pass and gallery access: owner only, every change audited.
 const SHIFT_SETTING_KEYS = ['shift_pass_required', 'shift_wifi_check', 'gallery_roles'];
 const GALLERY_ROLE_CHOICES = ['manager', 'counter_staff', 'employee', 'florist_staff'];
+const NEED_SHOP_DEVICE = "Approve the counter computer as a shop device first, or staff can't start a shift.";
 
 function ownerOnlyShiftSettings(req, res, next) {
   const settings = req.body && req.body.settings;
@@ -326,6 +327,13 @@ router.put(
       const shiftBefore = adbShift
         ? await adbShift.prepare(`SELECT id, key, value FROM settings WHERE key IN (${shiftKeys.map(() => '?').join(',')})`).all(...shiftKeys)
         : [];
+      // Turning the shift pass on with no shop device would leave staff with
+      // no Start shift code to scan.
+      const passWas = shiftBefore.find((r) => r.key === 'shift_pass_required');
+      if (settings.shift_pass_required === '1' && !(passWas && String(passWas.value) === '1')) {
+        const device = await adbShift.prepare('SELECT 1 AS ok FROM shop_devices WHERE removed_at IS NULL LIMIT 1').get();
+        if (!device) return res.status(409).json({ success: false, message: NEED_SHOP_DEVICE });
+      }
 
       // Spare bills (bills PR 2): a whole number from 0 to 10. The first
       // spare day is set once by the server, never from here (no backfill).
@@ -351,6 +359,7 @@ router.put(
         }
       });
       tx();
+      require('../utils/settings-cache').clearSettingsCache();
 
       // Shift pass and gallery access: audit each real change, and let the
       // gate see the new values at once.

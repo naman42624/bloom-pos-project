@@ -16,6 +16,19 @@ const ffmpegPath = require('ffmpeg-static');
 const { execFileSync } = require('child_process');
 const gm = require('../utils/gallery-media');
 const { todayStr } = require('../utils/time');
+const { clearSettingsCache } = require('../utils/settings-cache');
+
+// The server and this process keep gallery settings for up to 30 s. Settings
+// written straight to the database here are followed by forgetSettings, and
+// this process always reads them fresh.
+const readWatermarkSettings = gm.watermarkSettings;
+gm.watermarkSettings = async (db) => { clearSettingsCache(); return readWatermarkSettings(db); };
+async function forgetSettings() {
+  clearSettingsCache();
+  // Any owner settings save makes the server forget its cached values.
+  const r = await h.api('PUT', '/settings', await ownerToken(), { settings: {} });
+  if (r.status !== 200) throw new Error(`settings refresh: ${r.status}`);
+}
 
 check('schema: gallery tables and sale_items.gallery_design_id exist', async () => {
   const db = await getDb();
@@ -124,6 +137,7 @@ async function makeUser(role, phone) {
     const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
     GR.backup = row ? row.value : null;
     await db.prepare("UPDATE settings SET value = 'manager,counter_staff,employee,florist_staff' WHERE key = 'gallery_roles'").run();
+    await forgetSettings();
   }
   const r = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES (?, ?, 'x', ?)").run(`G3 ${role}`, phone, role);
   U.userIds.push(r.lastInsertRowid);
@@ -1943,6 +1957,7 @@ h.run({
     if (WM.backup) {
       const db0 = await getDb();
       for (const [k, v] of Object.entries(WM.backup)) await db0.prepare('UPDATE settings SET value = ? WHERE key = ?').run(v, k);
+      await forgetSettings().catch(() => {});
     }
     gm.removeFiles(WM.files);
     if (DF.ready) {
@@ -1982,6 +1997,7 @@ h.run({
     }
     for (const id of U.designIds) await db.prepare('DELETE FROM gallery_view_log WHERE design_id = ?').run(id);
     if (GR.backup !== undefined && GR.backup !== null) await db.prepare("UPDATE settings SET value = ? WHERE key = 'gallery_roles'").run(GR.backup);
+    await forgetSettings().catch(() => {});
     for (const id of U.userIds) await db.prepare('DELETE FROM users WHERE id = ?').run(id);
     fs.rmSync(U.tmp, { recursive: true, force: true });
   },

@@ -5,7 +5,7 @@ const QRCode = require('qrcode');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
 const {
-  hashKey, clearShopCaches, identifyShopDevice, learnAddress, isShopAddress, hasShopAddress,
+  hashKey, clearShopCaches, identifyShopDevice, learnAddress, leaveShopDevice, isShopAddress, hasShopAddress,
 } = require('../utils/shop-device');
 const {
   codeSecret, shiftCode, codeWindow, checkShiftCode, passEndsAt, networkKey,
@@ -13,8 +13,9 @@ const {
 const {
   GATED_ROLES, isGated, deviceIdOf, shiftSettings, activePass, endPasses, gateCheck, recheckLive,
 } = require('../utils/shift-gate');
-const { getTimezone, todayStr, shopDayRangeUtc } = require('../utils/time');
+const { getTimezone, shopDayRangeUtc } = require('../utils/time');
 const { insertClockIn } = require('./attendance');
+const { openClockIn } = require('../utils/open-clock-in');
 
 const router = express.Router();
 
@@ -195,9 +196,8 @@ router.post('/start', authorize('owner', 'manager', ...GATED_ROLES), async (req,
   const started = await withTransaction(async (tx) => {
     // Two scans at once must not clock in twice.
     await tx.prepare('SELECT pg_advisory_xact_lock(?, ?)').get(START_LOCK_KEY, userId);
-    const open = await tx.prepare(
-      'SELECT id FROM attendance WHERE user_id = ? AND date = ? AND clock_out IS NULL ORDER BY id DESC LIMIT 1'
-    ).get(userId, todayStr());
+    // An open clock-in from before midnight is the same shift.
+    const open = await openClockIn(tx, userId);
     const attendanceId = open
       ? open.id
       : await insertClockIn(tx, { userId, location, method: 'shift_scan' });
@@ -255,12 +255,15 @@ router.get('/status', async (req, res) => {
   });
 });
 
-// Log out on this phone ends its pass.
+// Log out on this phone ends its pass. On a shop device it also stops this
+// person being the one on the device (alerts stop following them there).
 router.post('/leave', async (req, res) => {
+  const db = await getAsyncDb();
   const deviceId = deviceIdOf(req);
   const ended = deviceId
-    ? await endPasses(await getAsyncDb(), { userId: req.user.id, deviceId, reason: 'logout' })
+    ? await endPasses(db, { userId: req.user.id, deviceId, reason: 'logout' })
     : 0;
+  if (req.shopDevice) await leaveShopDevice(db, req.shopDevice, req.user.id);
   res.json({ success: true, ended });
 });
 
@@ -275,7 +278,8 @@ router.get('/passes', authorize('owner', 'manager'), async (req, res) => {
     FROM shift_passes p
     JOIN users u ON u.id = p.user_id
     LEFT JOIN attendance a ON a.id = p.attendance_id
-    WHERE p.location_id = ? AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP AND a.clock_out IS NULL
+    WHERE p.location_id = ? AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP
+      AND a.id IS NOT NULL AND a.clock_out IS NULL
     ORDER BY p.started_at
   `).all(locationId);
   res.json({ success: true, data });

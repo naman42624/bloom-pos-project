@@ -372,6 +372,91 @@ test('stampedCopy: cached per person and day, differs per person, logo on even w
   }
 });
 
+test('stampedCopy: the same picture asked for at once is rendered once; at most 4 renders at a time', async () => {
+  const display = await solidJpeg(640, 480);
+  const day = '2000-01-03';
+  const ids = [999999993, 999999994];
+  const realMkdir = fs.mkdirSync;
+  const realRename = fs.renameSync;
+  let active = 0;
+  let most = 0;
+  let renders = 0;
+  // A render starts with the folder made and ends with the rename.
+  fs.mkdirSync = function patched(dir, ...rest) {
+    if (String(dir).includes(`${path.sep}stamp${path.sep}`)) { active += 1; most = Math.max(most, active); }
+    return realMkdir.call(fs, dir, ...rest);
+  };
+  fs.renameSync = function patched(from, to, ...rest) {
+    if (String(to).includes(`${path.sep}stamp${path.sep}`)) { active -= 1; renders += 1; }
+    return realRename.call(fs, from, to, ...rest);
+  };
+  try {
+    const s = { on: true, logoRel: '', shopName: 'Petal Shop' };
+    const media = { id: 987654322, kind: 'photo', display_path: display };
+    const same = await Promise.all([1, 2, 3, 4, 5].map(() => gm.stampedCopy(media, 'display', { id: ids[0], name: 'Asha' }, day, s)));
+    assert(same.every((r) => r && r === same[0]), JSON.stringify(same));
+    assert.strictEqual(renders, 1, `same picture rendered ${renders} times`);
+    renders = 0;
+    most = 0;
+    const many = await Promise.all(Array.from({ length: 10 }, (_, i) => gm.stampedCopy(
+      { id: 987654330 + i, kind: 'photo', display_path: display }, 'display', { id: ids[1], name: 'Ravi' }, day, s
+    )));
+    assert(many.every(Boolean), 'every render made a copy');
+    assert.strictEqual(renders, 10);
+    assert(most <= 4, `${most} renders at once`);
+    assert(most >= 2, `renders ran one by one (${most})`);
+  } finally {
+    fs.mkdirSync = realMkdir;
+    fs.renameSync = realRename;
+    for (const id of ids) fs.rmSync(abs(`${gm.STAMP_DIR}/${id}`), { recursive: true, force: true });
+  }
+});
+
+test('watermarkSettings is cached until settings change; callers get their own copy', async () => {
+  const { clearSettingsCache } = require('../utils/settings-cache');
+  clearSettingsCache();
+  let reads = 0;
+  let shop = 'Unit Shop';
+  const db = { prepare: () => ({ all: async () => { reads += 1; return [{ key: 'shop_name', value: shop }]; } }) };
+  const a = await gm.watermarkSettings(db);
+  a.shopName = 'changed by a caller';
+  const b = await gm.watermarkSettings(db);
+  assert.strictEqual(reads, 1, `reads ${reads}`);
+  assert.strictEqual(b.shopName, 'Unit Shop');
+  shop = 'New Name';
+  clearSettingsCache();
+  assert.strictEqual((await gm.watermarkSettings(db)).shopName, 'New Name');
+  assert.strictEqual(reads, 2);
+  clearSettingsCache();
+});
+
+test('galleryRoles is cached until settings change; a read in flight during a change is not kept', async () => {
+  const { galleryRoles } = require('../utils/gallery-access');
+  const { clearSettingsCache } = require('../utils/settings-cache');
+  clearSettingsCache();
+  let reads = 0;
+  let value = 'manager,counter_staff';
+  let hold = null;
+  const db = { prepare: () => ({ get: async () => { reads += 1; if (hold) await hold; return { value }; } }) };
+  assert.deepStrictEqual(await galleryRoles(db), ['manager', 'counter_staff']);
+  (await galleryRoles(db)).push('florist_staff');
+  assert.deepStrictEqual(await galleryRoles(db), ['manager', 'counter_staff']);
+  assert.strictEqual(reads, 1);
+  // A slow read that started before the owner changed the setting.
+  clearSettingsCache();
+  let release;
+  hold = new Promise((r) => { release = r; });
+  const slow = galleryRoles(db);
+  await new Promise((r) => setImmediate(r));
+  value = 'manager';
+  clearSettingsCache();
+  release();
+  hold = null;
+  await slow;
+  assert.deepStrictEqual(await galleryRoles(db), ['manager'], 'the old value was cached');
+  clearSettingsCache();
+});
+
 test('cleanOldStamps removes day folders before today and empty person folders only', () => {
   const p1 = abs(`${gm.STAMP_DIR}/999999993`);
   const p2 = abs(`${gm.STAMP_DIR}/999999994`);

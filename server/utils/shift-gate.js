@@ -40,6 +40,12 @@ async function shiftSettings(db) {
   return settingsCache;
 }
 
+// The last settings read, however old, or null when none is known. For a
+// fallback when the database cannot be reached.
+function cachedShiftSettings() {
+  return settingsCache;
+}
+
 // Call after the owner changes shift_pass_required or shift_wifi_check.
 function clearShiftSettingsCache() {
   settingsCache = null;
@@ -55,14 +61,15 @@ function recheckLive(userId) {
 }
 
 // The open pass of this person on this phone, or null. A pass whose closing
-// time has gone by, or whose clock-in has been clocked out by any path, is
-// ended here the first time it is looked at.
+// time has gone by, or whose clock-in has been clocked out by any path (or
+// deleted, as undo of an automatic clock-in does), is ended here the first
+// time it is looked at.
 async function activePass(db, userId, deviceId) {
   if (!userId || !deviceId) return null;
   const pass = await db.prepare(`
     SELECT p.id, p.user_id, p.location_id, p.device_id, p.attendance_id, p.started_at, p.ends_at,
            p.last_onsite_at, (p.ends_at <= CURRENT_TIMESTAMP) AS past,
-           (a.clock_out IS NOT NULL) AS clocked_out
+           (a.id IS NULL OR a.clock_out IS NOT NULL) AS clocked_out
     FROM shift_passes p LEFT JOIN attendance a ON a.id = p.attendance_id
     WHERE p.user_id = ? AND p.device_id = ? AND p.ended_at IS NULL
     ORDER BY p.id DESC LIMIT 1
@@ -139,7 +146,8 @@ async function liveUserIds(db, userIds) {
       u.role NOT IN (${GATED_ROLES.map(() => '?').join(',')})
       OR EXISTS (
         SELECT 1 FROM shift_passes p LEFT JOIN attendance a ON a.id = p.attendance_id
-        WHERE p.user_id = u.id AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP AND a.clock_out IS NULL
+        WHERE p.user_id = u.id AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP
+          AND a.id IS NOT NULL AND a.clock_out IS NULL
       )
       OR EXISTS (
         SELECT 1 FROM shop_devices d
@@ -161,6 +169,7 @@ module.exports = {
   isGated,
   deviceIdOf,
   shiftSettings,
+  cachedShiftSettings,
   clearShiftSettingsCache,
   activePass,
   endPasses,

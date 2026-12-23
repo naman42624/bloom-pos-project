@@ -132,6 +132,8 @@ function authorize(...roles) {
 /**
  * Optional authentication — attaches user if token present, but doesn't block if absent.
  * Useful for endpoints accessible by both guests and logged-in users (e.g., scanning QR).
+ * Warning: no shift pass gate runs here; never use it on a route that shows
+ * sales, orders or photos to staff (use authenticate).
  */
 function optionalAuth(req, res, next) {
   try {
