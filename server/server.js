@@ -54,6 +54,7 @@ const riderKmRoutes = require('./routes/rider-km');
 const billSparesRoutes = require('./routes/bill-spares');
 const accountingRoutes = require('./routes/accounting');
 const payRoutes = require('./routes/pay');
+const shiftRoutes = require('./routes/shift');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { performanceMonitor } = require('./middleware/performance-monitor');
 const { getDb, closeDb } = require('./config/database');
@@ -95,6 +96,7 @@ app.get('/api/health', (_req, res) => {
 
 // ─── Routes ──────────────────────────────────────────────────
 app.use('/api/auth', authRoutes);
+app.use('/api/shift', shiftRoutes); // shop devices and Start shift code; router applies authenticate
 app.use('/api/users', usersRoutes);
 app.use('/api/locations', locationsRoutes);
 app.use('/api/settings', settingsRoutes);

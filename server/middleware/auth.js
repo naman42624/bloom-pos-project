@@ -1,8 +1,26 @@
 const jwt = require('jsonwebtoken');
 const { getDb } = require('../config/database');
+const { getDb: getAsyncDb } = require('../config/database-async');
 const { refuseIfExpired } = require('../utils/helper-access');
 const { ACTIVE_USER_SQL, refuseInactive } = require('../utils/active-user');
 const { isHelperRouteAllowed, HELPER_DENIED_MESSAGE } = require('../utils/helper-routes');
+
+// Sets req.shopDevice when the request carries an approved shop device key,
+// and records the shop address it came from. A failure here is only logged:
+// the request goes on as if there were no key.
+async function attachShopDevice(req, rawKey) {
+  try {
+    // Required here: shop-device pulls in routes that require this file.
+    const { identifyShopDevice, learnAddress } = require('../utils/shop-device');
+    const db = await getAsyncDb();
+    const device = await identifyShopDevice(db, rawKey);
+    if (!device) return;
+    req.shopDevice = device;
+    await learnAddress(db, device, req.ip, req.user.id);
+  } catch (err) {
+    console.error('Shop device check failed:', err.message);
+  }
+}
 
 /**
  * Authentication middleware - verifies JWT token and attaches user to request
@@ -41,7 +59,9 @@ function authenticate(req, res, next) {
     }
 
     req.user = user;
-    next();
+    const shopKey = req.headers['x-shop-device'];
+    if (!shopKey) return next();
+    attachShopDevice(req, shopKey).then(() => next());
   } catch (error) {
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({

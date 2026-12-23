@@ -1,0 +1,109 @@
+// Approved shop devices and the shop's internet address, which the server
+// learns from the requests those devices make.
+const crypto = require('crypto');
+const { networkKey } = require('./shift-rules');
+const { notifyByRole } = require('../routes/notifications');
+
+const DEVICE_CACHE_MS = 60 * 1000;
+const ADDRESS_CACHE_MS = 60 * 1000;
+const LEARN_EVERY_MS = 60 * 1000;
+
+const deviceCache = new Map(); // key hash -> { device, at }
+const addressCache = new Map(); // location id -> { addresses: Set, at }
+const learnedAt = new Map(); // "device:address" -> ms of the last write
+let cacheGeneration = 0; // stops a lookup in flight from re-caching a removed device
+
+const hashKey = (rawKey) => crypto.createHash('sha256').update(rawKey).digest('hex');
+
+// Call after removing a device.
+function clearShopCaches() {
+  cacheGeneration += 1;
+  deviceCache.clear();
+  addressCache.clear();
+}
+
+async function identifyShopDevice(db, rawKey) {
+  if (typeof rawKey !== 'string' || !rawKey || rawKey.length > 100) return null;
+  const hash = hashKey(rawKey);
+  const hit = deviceCache.get(hash);
+  if (hit && Date.now() - hit.at < DEVICE_CACHE_MS) return hit.device;
+  const generation = cacheGeneration;
+  const device = await db.prepare(
+    'SELECT id, location_id, name FROM shop_devices WHERE key_hash = ? AND removed_at IS NULL'
+  ).get(hash);
+  // Only real devices are cached, so made-up keys cannot grow the cache.
+  if (device && generation === cacheGeneration) deviceCache.set(hash, { device, at: Date.now() });
+  return device || null;
+}
+
+async function learnAddress(db, device, ip, userId = null) {
+  const net = networkKey(ip);
+  if (!net) return;
+  const throttleKey = `${device.id}:${net.address}`;
+  if (Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
+  learnedAt.set(throttleKey, Date.now());
+  try {
+    const where = [device.location_id, net.address];
+    // Each statement answers "was this address new?" atomically, so two
+    // requests arriving together cannot both alert the owner.
+    const added = await db.prepare(`
+      INSERT INTO shop_network_addresses (location_id, address, family, seen_from_device_id)
+      VALUES (?, ?, ?, ?) ON CONFLICT (location_id, address) DO NOTHING
+    `).run(...where, net.family, device.id);
+    let changed = false;
+    if (added.changes) {
+      // The very first address of a shop is not a change.
+      changed = !!(await db.prepare(
+        'SELECT 1 AS other FROM shop_network_addresses WHERE location_id = ? AND address <> ? LIMIT 1'
+      ).get(...where));
+    } else {
+      const back = await db.prepare(`
+        UPDATE shop_network_addresses SET last_seen_at = CURRENT_TIMESTAMP, seen_from_device_id = ?
+        WHERE location_id = ? AND address = ? AND last_seen_at < CURRENT_TIMESTAMP - INTERVAL '7 days'
+      `).run(device.id, ...where);
+      changed = back.changes > 0;
+      await db.prepare(`
+        UPDATE shop_network_addresses SET last_seen_at = CURRENT_TIMESTAMP, seen_from_device_id = ?
+        WHERE location_id = ? AND address = ?
+      `).run(device.id, ...where);
+    }
+    await db.prepare(
+      'UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP, last_ip = ?, last_user_id = ? WHERE id = ?'
+    ).run(String(ip).slice(0, 64), userId, device.id);
+    addressCache.delete(Number(device.location_id));
+    // Not awaited: the request must not wait for it. It never throws.
+    if (changed) {
+      notifyByRole({
+        roles: ['owner'],
+        title: 'Shop internet address changed',
+        body: `Seen from ${device.name}. If this device is not at the shop, remove it in Settings → Shift pass.`,
+      });
+    }
+  } catch (err) {
+    learnedAt.delete(throttleKey); // try again on the next request
+    throw err;
+  }
+}
+
+// Seen from a shop device of this location in the last 24 hours. Addresses
+// last seen from a removed device (one taken home) do not count.
+async function isShopAddress(db, locationId, ip) {
+  const net = networkKey(ip);
+  if (!net) return false;
+  const id = Number(locationId);
+  let hit = addressCache.get(id);
+  if (!hit || Date.now() - hit.at >= ADDRESS_CACHE_MS) {
+    const generation = cacheGeneration;
+    const rows = await db.prepare(`
+      SELECT a.address FROM shop_network_addresses a
+      LEFT JOIN shop_devices d ON d.id = a.seen_from_device_id
+      WHERE a.location_id = ? AND d.removed_at IS NULL
+        AND a.last_seen_at > CURRENT_TIMESTAMP - INTERVAL '24 hours'
+    `).all(id);
+    hit = { addresses: new Set(rows.map((r) => r.address)), at: Date.now() };
+    if (generation === cacheGeneration) addressCache.set(id, hit);
+  }
+  return hit.addresses.has(net.address);
+}
+
+module.exports = { hashKey, identifyShopDevice, learnAddress, isShopAddress, clearShopCaches };

@@ -39,10 +39,10 @@ function assertLocalTarget() {
   }
 }
 
-async function api(method, path, token, body) {
+async function api(method, path, token, body, headers) {
   const res = await fetch(`${API_BASE}${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(headers || {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   let json = null;

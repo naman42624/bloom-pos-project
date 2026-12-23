@@ -6,4 +6,13 @@ function redactSecrets(url) {
   return url.replace(/\/join\/[^/?#]+/g, '/join/[redacted]');
 }
 
-module.exports = { redactSecrets };
+// Headers that sign someone or a device in. Use this before logging headers.
+const SECRET_HEADERS = ['authorization', 'x-shop-device'];
+
+function redactHeaders(headers) {
+  const out = { ...headers };
+  for (const name of SECRET_HEADERS) if (out[name] !== undefined) out[name] = '[redacted]';
+  return out;
+}
+
+module.exports = { redactSecrets, redactHeaders };
