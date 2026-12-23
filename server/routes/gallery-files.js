@@ -5,17 +5,19 @@
 // §9 items 1, 7, 8). No sign-in header (an <img> tag cannot send one): the
 // signed link says who it was made for, and that person is checked again
 // here — still there, still active, still allowed to see this.
-// The owner gets the clean files. Everyone else only ever gets a
-// watermarked copy; when that copy cannot be made the answer is 404, never
-// the clean file.
+// The owner gets the clean files. Staff get a copy with the logo watermark
+// (whatever the customer on/off switch says) and their own name and the day
+// stamped on it; customer copies follow the switch. When the copy cannot be
+// made the answer is 404, never the clean file.
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const router = express.Router();
 const { getDb } = require('../config/database-async');
-const { GALLERY_BROWSE, GALLERY_SELL } = require('../utils/gallery-access');
+const { GALLERY_BROWSE, GALLERY_SELL, galleryAllowed, logView } = require('../utils/gallery-access');
 const { verifyFileSig, verifyOwnerFile } = require('../utils/gallery-signed');
 const { STAFF_ROLES } = require('../utils/live');
+const { todayStr } = require('../utils/time');
 const gm = require('../utils/gallery-media');
 
 const LINK_ENDED = 'This picture link has ended. Go back and open the picture again.';
@@ -37,14 +39,17 @@ const SIZE_ROLES = {
   line: [...STAFF_ROLES, 'customer'],
 };
 
-// The gallery rule for the person a link was made for, checked when the file
-// is served. Task 6 replaces the body with galleryAllowed(db, user, req)
-// (owner's role ticks and the clock-in rule). Order line pictures are not
-// gallery browsing, so they skip it.
-async function galleryFileAllowed(_db, user, size) {
-  if (size === 'line') return true;
-  return GALLERY_BROWSE.includes(user.role);
+// The gallery rule for the person a link was made for, checked again when
+// the file is served (owner's role ticks and the clock-in rule). Order line
+// pictures are not gallery browsing, so they skip it.
+// Returns { ok:true } or { ok:false, status, message }.
+async function galleryFileAllowed(db, user, size) {
+  if (size === 'line') return { ok: true };
+  return galleryAllowed(db, user, null);
 }
+
+// Sizes that get the viewer stamp for staff. Customer sizes do not.
+const STAMPED_SIZES = ['thumb', 'display', 'line'];
 
 async function signer(db, userId) {
   const user = await db.prepare('SELECT id, name, role, is_active FROM users WHERE id = ?').get(userId);
@@ -70,30 +75,42 @@ async function fileFor(db, media, size, user) {
   if (size === 'original') return video ? media.video_path : media.hq_path;
   if (size === 'video') return video ? media.video_path : null; // Task 7: watermarked copy for non-owners
   if (size === 'share') return video ? null : media.share_path;
-  if (owner && (size === 'thumb' || size === 'display' || size === 'line')) {
+  if (owner && STAMPED_SIZES.includes(size)) {
     return size === 'thumb' ? (media.thumb_path || media.display_path) : media.display_path;
   }
-  // Watermarked copies (Task 6 adds the viewer's name stamp for staff sizes).
-  const wm = await gm.ensureMediaWatermarks(db, media, await gm.watermarkSettings(db));
+  const s = await gm.watermarkSettings(db);
+  // Staff (managers and riders too): logo always on, plus their name and the day.
+  // A customer opening their own order line gets the customer copy.
+  if (STAMPED_SIZES.includes(size) && user.role !== 'customer') {
+    return gm.stampedCopy(media, size, user, todayStr(), s);
+  }
+  // Customer copies: follow the watermark on/off switch.
+  const wm = await gm.ensureMediaWatermarks(db, media, s);
   if (!wm) return null;
   return (size === 'thumb' || size === 'customer_thumb') ? wm.wm_thumb_path : wm.wm_display_path;
 }
 
 router.get('/file/:mediaId/:size', async (req, res, next) => {
   try {
-    const sig = verifyFileSig({ mediaId: req.params.mediaId, size: req.params.size, ...req.query });
+    // Route params win over anything with the same name in the query.
+    const q = req.query || {};
+    const sig = verifyFileSig({ u: q.u, e: q.e, s: q.s, mediaId: req.params.mediaId, size: req.params.size });
     if (!sig) return refuse(res, 403, LINK_ENDED);
     const db = await getDb();
     const user = await signer(db, sig.userId);
-    if (!user || !SIZE_ROLES[sig.size].includes(user.role) || !(await galleryFileAllowed(db, user, sig.size))) {
-      return refuse(res, 403, NOT_ALLOWED);
-    }
+    if (!user || !SIZE_ROLES[sig.size].includes(user.role)) return refuse(res, 403, NOT_ALLOWED);
+    const allowed = await galleryFileAllowed(db, user, sig.size);
+    if (!allowed.ok) return refuse(res, 403, allowed.message || NOT_ALLOWED);
     const media = await db.prepare(
       `SELECT m.* FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
         WHERE m.id = ? AND d.deleted_at IS NULL`
     ).get(sig.mediaId);
     if (!media) return refuse(res, 404, 'Not found');
-    return sendGalleryFile(res, await fileFor(db, media, sig.size, user));
+    const rel = await fileFor(db, media, sig.size, user);
+    if (rel && sig.size === 'original') {
+      await logView(db, { userId: user.id, designId: media.design_id, mediaId: media.id, action: 'original' });
+    }
+    return sendGalleryFile(res, rel);
   } catch (err) {
     return next(err);
   }

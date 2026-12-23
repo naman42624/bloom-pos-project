@@ -17,6 +17,7 @@ const jwt = require('jsonwebtoken');
 const sharp = require('sharp');
 const gm = require('../utils/gallery-media');
 const { signFile } = require('../utils/gallery-signed');
+const { todayStr } = require('../utils/time');
 const { generateSlipToken } = require('../utils/slip-token');
 
 const { check, assert, getDb, api, TEST_LOCATION_ID } = h;
@@ -25,16 +26,34 @@ const ORIGIN = API_BASE.replace(/\/api\/?$/, '');
 const UPLOADS = path.join(__dirname, '..', 'uploads');
 const tag = Date.now() % 100000;
 
-const S = { ready: false, users: [], designs: [], sales: [], links: [], files: [] };
+const S = { ready: false, users: [], designs: [], sales: [], links: [], files: [], settings: null };
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const fileSha = (rel) => sha(fs.readFileSync(path.join(UPLOADS, rel)));
 
 async function makeUser(role, n) {
   const db = await getDb();
   const phone = `97${String(tag).padStart(5, '0')}${String(n).padStart(3, '0')}`;
-  const r = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES (?, ?, 'x', ?)").run(`Lock ${role}`, phone, role);
+  const name = `Lock ${role} ${n}`;
+  const r = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES (?, ?, 'x', ?)").run(name, phone, role);
   S.users.push(r.lastInsertRowid);
-  return { id: r.lastInsertRowid, role, token: jwt.sign({ id: r.lastInsertRowid }, process.env.JWT_SECRET) };
+  return { id: r.lastInsertRowid, role, name, token: jwt.sign({ id: r.lastInsertRowid }, process.env.JWT_SECRET) };
+}
+
+// An open attendance record for today (shop day), as a clock-in makes.
+async function clockIn(user) {
+  const db = await getDb();
+  await db.prepare('INSERT INTO attendance (user_id, location_id, date, clock_in) VALUES (?, ?, ?, CURRENT_TIMESTAMP)').run(user.id, TEST_LOCATION_ID, todayStr());
+}
+async function clockOut(user) {
+  await (await getDb()).prepare('UPDATE attendance SET clock_out = CURRENT_TIMESTAMP WHERE user_id = ? AND clock_out IS NULL').run(user.id);
+}
+async function setSetting(key, value) {
+  await (await getDb()).prepare('UPDATE settings SET value = ? WHERE key = ?').run(value, key);
+}
+// The stamped copy this person gets today (made by the server; same path here).
+async function stampRel(media, size, user) {
+  const db = await getDb();
+  return gm.stampedCopy(media, size, { id: user.id, name: user.name }, todayStr(), await gm.watermarkSettings(db));
 }
 
 async function picture(seed) {
@@ -69,8 +88,14 @@ const wmRow = async (m) => gm.ensureMediaWatermarks(await getDb(), m, await gm.w
 
 async function setup() {
   if (S.ready) return;
+  const db = await getDb();
+  const rows = await db.prepare("SELECT key, value FROM settings WHERE key IN ('gallery_roles', 'gallery_watermark_on')").all();
+  S.settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  await setSetting('gallery_roles', 'manager,counter_staff,employee');
   S.owner = await h.loginOwner();
+  S.owner.name = (await db.prepare('SELECT name FROM users WHERE id = ?').get(S.owner.id)).name;
   S.staff = await makeUser('counter_staff', 1);
+  await clockIn(S.staff);
   S.manager = await makeUser('manager', 2);
   S.rider = await makeUser('delivery_partner', 3);
   S.florist = await makeUser('florist_staff', 4);
@@ -115,9 +140,10 @@ check('staff: design detail has only signed /api/gallery/file/ links; they load 
   assert(!JSON.stringify(r.body).includes('/uploads/'), 'a /uploads/ address leaked');
   const d = await getFile(m.display_url);
   assert(d.status === 200 && d.cache === 'private, max-age=600', `display ${d.status} ${d.cache}`);
-  assert(sha(d.buf) === fileSha(S.wma.wm_display_path) && sha(d.buf) !== fileSha(S.ma.display_path), 'staff display is not the watermarked copy');
+  assert(sha(d.buf) === fileSha(await stampRel(S.ma, 'display', S.staff)), 'staff display is not their stamped copy');
+  assert(sha(d.buf) !== fileSha(S.ma.display_path) && sha(d.buf) !== fileSha(S.wma.wm_display_path), 'staff display is the clean or the customer copy');
   const t = await getFile(m.thumb_url);
-  assert(t.status === 200 && sha(t.buf) === fileSha(S.wma.wm_thumb_path), 'staff thumb is not the watermarked copy');
+  assert(t.status === 200 && sha(t.buf) === fileSha(await stampRel(S.ma, 'thumb', S.staff)), 'staff thumb is not their stamped copy');
   const list = await api('GET', '/gallery/designs?sort=newest&limit=5', S.staff.token);
   const cover = list.body.data.find((x) => x.id === S.a.id || x.id === S.b.id).cover;
   assert(/^\/api\/gallery\/file\//.test(cover.thumb_url) && (await getFile(cover.thumb_url)).status === 200, `list cover ${cover.thumb_url}`);
@@ -158,6 +184,7 @@ check('original: signed for a manager is 403; for the owner it is the clean full
 check('signed links: a deactivated person or a role that cannot browse is refused when the file is served', async () => {
   await setup();
   const temp = await makeUser('counter_staff', 5);
+  await clockIn(temp);
   const r = await api('GET', `/gallery/designs/${S.a.id}`, temp.token);
   const u = r.body.data.media[0].thumb_url;
   assert((await getFile(u)).status === 200, 'link did not work first');
@@ -226,6 +253,8 @@ check('order line: a sale line stored as a clean /uploads/gallery path shows sig
   assert(r.status === 201, `sale ${r.status} ${JSON.stringify(r.body)}`);
   const saleId = r.body.data.id;
   S.sales.push(saleId);
+  assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(r.body.data.items[0].image_url), `create response line ${r.body.data.items[0].image_url}`);
+  S.lineSaleId = saleId;
   const stored = await (await getDb()).prepare('SELECT image_url FROM sale_items WHERE sale_id = ?').get(saleId);
   assert(stored.image_url === `/uploads/${S.ma.display_path}`, `stored ${stored.image_url}`);
 
@@ -233,7 +262,7 @@ check('order line: a sale line stored as a clean /uploads/gallery path shows sig
   const u = asStaff.body.data.items[0].image_url;
   assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(u), `staff line ${u}`);
   const f = await getFile(u);
-  assert(f.status === 200 && sha(f.buf) === fileSha(S.wma.wm_display_path), 'staff line picture is not watermarked');
+  assert(f.status === 200 && sha(f.buf) === fileSha(await stampRel(S.ma, 'line', S.staff)), 'staff line picture is not their stamped copy');
 
   const list = await api('GET', `/sales?search=${encodeURIComponent(r.body.data.sale_number || '')}&limit=50`, S.staff.token);
   const hit = ((list.body.data && list.body.data.sales) || []).find((x) => x.id === saleId);
@@ -243,7 +272,7 @@ check('order line: a sale line stored as a clean /uploads/gallery path shows sig
   const rider = await api('GET', `/sales/${saleId}`, S.rider.token);
   assert(rider.status === 200, `rider sale ${rider.status}`);
   const rf = await getFile(rider.body.data.items[0].image_url);
-  assert(rf.status === 200 && sha(rf.buf) === fileSha(S.wma.wm_display_path), 'rider line picture not served watermarked');
+  assert(rf.status === 200 && sha(rf.buf) === fileSha(await stampRel(S.ma, 'line', S.rider)), 'rider line picture is not their stamped copy');
 
   const asOwner = await api('GET', `/sales/${saleId}`, S.owner.token);
   const of = await getFile(asOwner.body.data.items[0].image_url);
@@ -277,7 +306,7 @@ check('order line: delivery detail, delivery list and production tasks give sign
   const u = one.body.data.items[0].image_url;
   assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(u), `delivery line ${u}`);
   const f = await getFile(u);
-  assert(f.status === 200 && sha(f.buf) === fileSha(S.wma.wm_display_path), 'delivery line picture is not watermarked');
+  assert(f.status === 200 && sha(f.buf) === fileSha(await stampRel(S.ma, 'line', S.staff)), 'delivery line picture is not the stamped copy');
   const list = await api('GET', `/deliveries?location_id=${TEST_LOCATION_ID}`, S.staff.token);
   const rows = Array.isArray(list.body.data) ? list.body.data : (list.body.data && list.body.data.deliveries) || [];
   const hit = rows.find((d) => d.sale_id === saleId);
@@ -289,6 +318,158 @@ check('order line: delivery detail, delivery list and production tasks give sign
   assert(taskRows.length >= 1, 'no production task to check');
   for (const t of taskRows) assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(t.item_image_url), `task line ${t.item_image_url}`);
   assert((await getFile(taskRows[0].item_image_url)).status === 200, 'task line picture did not load');
+});
+
+// ---- Task 6: who may see, viewer stamp, view log ----
+
+check('who may see: counter staff needs a clock-in (links stop at clock-out); manager does not; florist needs the owner tick', async () => {
+  await setup();
+  const cs = await makeUser('counter_staff', 10);
+  const off = await api('GET', '/gallery/designs?limit=5', cs.token);
+  assert(off.status === 403 && off.body.message === 'Clock in to see the gallery.', `not clocked in ${off.status} ${JSON.stringify(off.body)}`);
+  assert((await api('GET', `/gallery/designs/${S.a.id}`, cs.token)).status === 403, 'detail open without clock-in');
+  assert((await api('POST', '/gallery/share', cs.token, { design_ids: [S.a.id] })).status === 403, 'share without clock-in');
+  await clockIn(cs);
+  const on = await api('GET', `/gallery/designs/${S.a.id}`, cs.token);
+  assert(on.status === 200, `clocked in ${on.status}`);
+  const link = on.body.data.media[0].thumb_url;
+  assert((await getFile(link)).status === 200, 'link did not load while clocked in');
+  await clockOut(cs);
+  const after = await getFile(link);
+  assert(after.status === 403 && JSON.parse(after.buf.toString()).message === 'Clock in to see the gallery.', `link after clock-out ${after.status} ${after.buf.toString().slice(0, 120)}`);
+
+  const mgr = await api('GET', `/gallery/designs/${S.a.id}`, S.manager.token);
+  assert(mgr.status === 200, `manager without clock-in ${mgr.status}`);
+  assert((await getFile(mgr.body.data.media[0].display_url)).status === 200, 'manager link did not load');
+
+  await clockIn(S.florist);
+  const fl = await api('GET', '/gallery/designs?limit=5', S.florist.token);
+  assert(fl.status === 403 && fl.body.message === "The owner hasn't turned on the gallery for your role.", `florist default ${fl.status} ${JSON.stringify(fl.body)}`);
+  await setSetting('gallery_roles', 'manager,counter_staff,employee,florist_staff');
+  const fl2 = await api('GET', `/gallery/designs/${S.a.id}`, S.florist.token);
+  assert(fl2.status === 200, `florist ticked ${fl2.status}`);
+  const flLink = fl2.body.data.media[0].thumb_url;
+  assert((await getFile(flLink)).status === 200, 'florist link did not load');
+  await setSetting('gallery_roles', 'manager,counter_staff,employee');
+  assert((await getFile(flLink)).status === 403, 'florist link still served after the tick was taken off');
+  // Ticks only narrow: counter staff off -> refused even when clocked in.
+  await setSetting('gallery_roles', 'manager,employee');
+  const cs2 = await api('GET', '/gallery/designs?limit=5', S.staff.token);
+  assert(cs2.status === 403 && cs2.body.message === "The owner hasn't turned on the gallery for your role.", `counter staff untick ${cs2.status}`);
+  await setSetting('gallery_roles', 'manager,counter_staff,employee');
+});
+
+check('stamp: each person gets their own stamped copy, the same bytes all day; the owner gets the clean file', async () => {
+  await setup();
+  await clockIn(await makeUser('employee', 11).then((u) => { S.emp = u; return u; }));
+  const urls = {};
+  for (const who of ['staff', 'emp', 'manager', 'owner']) {
+    const r = await api('GET', `/gallery/designs/${S.a.id}`, S[who].token);
+    assert(r.status === 200, `${who} detail ${r.status}`);
+    urls[who] = r.body.data.media[0].display_url;
+  }
+  const got = {};
+  for (const who of Object.keys(urls)) {
+    const f = await getFile(urls[who]);
+    assert(f.status === 200, `${who} file ${f.status}`);
+    got[who] = sha(f.buf);
+  }
+  assert(new Set([got.staff, got.emp, got.manager]).size === 3, 'two people got the same stamped bytes');
+  for (const who of ['staff', 'emp', 'manager']) {
+    assert(got[who] !== fileSha(S.ma.display_path) && got[who] !== fileSha(S.wma.wm_display_path), `${who} got an unstamped file`);
+  }
+  assert(got.manager === fileSha(await stampRel(S.ma, 'display', S.manager)), 'manager is not stamped');
+  const again = await getFile((await api('GET', `/gallery/designs/${S.a.id}`, S.staff.token)).body.data.media[0].display_url);
+  assert(sha(again.buf) === got.staff, 'second call the same day gave different bytes');
+  assert(got.owner === fileSha(S.ma.display_path), 'owner display is not the clean file');
+});
+
+check('watermark switch off: staff still get the logo watermark and their stamp; the customer copy follows the switch', async () => {
+  await setup();
+  await setSetting('gallery_watermark_on', '0');
+  try {
+    const r = await api('GET', `/gallery/designs/${S.b.id}`, S.staff.token);
+    const staffFile = await getFile(r.body.data.media[0].display_url);
+    assert(staffFile.status === 200, `staff ${staffFile.status}`);
+    const cv = await api('POST', '/gallery/customer-view', S.staff.token, { design_ids: [S.b.id] });
+    const custFile = await getFile(cv.body.designs[0].media[0].display_url);
+    assert(custFile.status === 200, `customer copy ${custFile.status}`);
+    const db = await getDb();
+    const row = await mediaRow(S.b.id);
+    const offVersion = gm.watermarkVersion(await gm.watermarkSettings(db));
+    assert(row.wm_version === offVersion && sha(custFile.buf) === fileSha(row.wm_display_path), 'customer copy is not the switch-off copy');
+    // Switch off: the customer copy is a plain re-encode, close to the clean picture.
+    const clean = await sharp(path.join(UPLOADS, S.mb.display_path)).raw().toBuffer();
+    const cust = await sharp(custFile.buf).raw().toBuffer();
+    const stf = await sharp(staffFile.buf).raw().toBuffer();
+    let custDiff = 0; let staffDiff = 0;
+    for (let i = 0; i < clean.length; i += 7) {
+      if (Math.abs(clean[i] - cust[i]) > 12) custDiff++;
+      if (Math.abs(clean[i] - stf[i]) > 12) staffDiff++;
+    }
+    assert(custDiff < staffDiff / 4, `customer copy not plain (${custDiff} vs staff ${staffDiff})`);
+    assert(sha(staffFile.buf) !== fileSha(S.mb.display_path) && staffDiff > 500, `staff copy not watermarked (${staffDiff})`);
+  } finally {
+    await setSetting('gallery_watermark_on', S.settings.gallery_watermark_on == null ? '1' : S.settings.gallery_watermark_on);
+  }
+});
+
+check('view log: two opens in 10 minutes give one open row; share, show customer and original are logged; owner reads it by design and by person; manager 403', async () => {
+  await setup();
+  const db = await getDb();
+  const dev = `lockdev${tag}`;
+  // A fresh person, so earlier checks' opens do not count.
+  const v = await makeUser('counter_staff', 12);
+  await clockIn(v);
+  for (let i = 0; i < 2; i++) {
+    const r = await fetch(`${API_BASE}/gallery/designs/${S.b.id}`, { headers: { Authorization: `Bearer ${v.token}`, 'X-Device-Id': dev } });
+    assert(r.status === 200, `open ${r.status}`);
+  }
+  const opens = await db.prepare("SELECT * FROM gallery_view_log WHERE user_id = ? AND design_id = ? AND action = 'open'").all(v.id, S.b.id);
+  assert(opens.length === 1 && opens[0].device_id === dev, `open rows ${JSON.stringify(opens)}`);
+  assert((await api('POST', '/gallery/share', v.token, { design_ids: [S.b.id] })).status === 200, 'share');
+  assert((await api('POST', '/gallery/customer-view', v.token, { design_ids: [S.b.id] })).status === 200, 'customer view');
+  const od = await api('GET', `/gallery/designs/${S.b.id}`, S.owner.token);
+  assert((await getFile(od.body.data.media[0].hq_url)).status === 200, 'owner original');
+  const acts = (await db.prepare('SELECT action, user_id FROM gallery_view_log WHERE design_id = ? ORDER BY id').all(S.b.id)).map((x) => `${x.user_id === S.owner.id ? 'owner' : x.user_id === v.id ? 'v' : x.user_id}:${x.action}`);
+  for (const want of ['v:open', 'v:share', 'v:show_customer', 'owner:open', 'owner:original']) assert(acts.includes(want), `missing ${want} in ${acts.join(',')}`);
+
+  const byDesign = await api('GET', `/gallery/views?design_id=${S.b.id}`, S.owner.token);
+  assert(byDesign.status === 200 && byDesign.body.data.length >= 5, `views by design ${byDesign.status} ${JSON.stringify(byDesign.body).slice(0, 200)}`);
+  const top = byDesign.body.data[0];
+  assert(top.action === 'original' && top.user_name === S.owner.name && top.design_code === S.b.code && top.created_at, `newest row ${JSON.stringify(top)}`);
+  const share = byDesign.body.data.find((row) => row.action === 'share');
+  assert(share && share.user_name === v.name, `share row ${JSON.stringify(share)}`);
+  const byUser = await api('GET', `/gallery/views?user_id=${v.id}`, S.owner.token);
+  assert(byUser.status === 200 && byUser.body.data.length >= 3 && byUser.body.data.every((row) => row.user_id === v.id), `views by person ${byUser.status}`);
+  assert((await api('GET', '/gallery/views', S.owner.token)).status === 400, 'views with no filter');
+  assert((await api('GET', `/gallery/views?design_id=${S.b.id}`, S.manager.token)).status === 403, 'manager read the view log');
+  assert((await api('GET', `/gallery/views?design_id=${S.b.id}`, v.token)).status === 403, 'counter staff read the view log');
+});
+
+check('order line responses are signed: convert type and edit sale', async () => {
+  await setup();
+  assert(S.lineSaleId, 'line sale check did not run');
+  const conv = await api('PUT', `/sales/${S.lineSaleId}/convert-type`, S.owner.token, {
+    new_order_type: 'delivery', delivery_address: '2 Lock Lane', receiver_name: 'Lock R', receiver_phone: '9998887772',
+  });
+  assert(conv.status === 200, `convert ${conv.status} ${JSON.stringify(conv.body).slice(0, 200)}`);
+  assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(conv.body.data.items[0].image_url), `convert line ${conv.body.data.items[0].image_url}`);
+  const ed = await api('PUT', `/sales/${S.lineSaleId}`, S.owner.token, { notes: 'lock edit' });
+  assert(ed.status === 200, `edit ${ed.status} ${JSON.stringify(ed.body).slice(0, 200)}`);
+  assert(/^\/api\/gallery\/file\/\d+\/line\?/.test(ed.body.data.items[0].image_url), `edit line ${ed.body.data.items[0].image_url}`);
+  assert(!JSON.stringify(conv.body).includes('/uploads/gallery') && !JSON.stringify(ed.body).includes('/uploads/gallery'), 'a clean gallery address leaked');
+});
+
+check('file route: path size wins over a size in the query; owner-file kind=constructor is 403, not a crash', async () => {
+  await setup();
+  const r = await api('GET', `/gallery/designs/${S.a.id}`, S.staff.token);
+  const u = r.body.data.media[0].display_url;
+  const f = await getFile(`${u}&size=original&mediaId=${S.mb.id}`);
+  assert(f.status === 200 && sha(f.buf) === fileSha(await stampRel(S.ma, 'display', S.staff)), `query override ${f.status}`);
+  const exp = Date.now() + 60000;
+  const c = await getFile(`/api/gallery/owner-file/${S.owner.id}/${exp}/${'0'.repeat(32)}/constructor/x`);
+  assert(c.status === 403, `constructor ${c.status}`);
 });
 
 h.run({
@@ -307,6 +488,16 @@ h.run({
       for (const m of media) gm.removeFiles(Object.values(m));
       await db.prepare('DELETE FROM gallery_designs WHERE id = ?').run(id);
     }
+    if (S.settings) {
+      for (const [k, v] of Object.entries(S.settings)) await setSetting(k, v);
+    }
+    for (const id of S.users) {
+      await db.prepare('DELETE FROM attendance WHERE user_id = ?').run(id).catch(() => {});
+      await db.prepare('DELETE FROM gallery_view_log WHERE user_id = ?').run(id).catch(() => {});
+      fs.rmSync(path.join(UPLOADS, gm.STAMP_DIR, String(id)), { recursive: true, force: true });
+    }
+    for (const id of S.designs) await db.prepare('DELETE FROM gallery_view_log WHERE design_id = ?').run(id).catch(() => {});
+    if (S.owner) fs.rmSync(path.join(UPLOADS, gm.STAMP_DIR, String(S.owner.id)), { recursive: true, force: true });
     for (const id of S.users) await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {});
     for (const rel of S.files) fs.rmSync(path.join(UPLOADS, rel), { force: true });
   },

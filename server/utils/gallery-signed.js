@@ -79,7 +79,8 @@ function ownerFileUrl(user, rel, nowMs = Date.now()) {
 
 // Returns { userId, rel } or null.
 function verifyOwnerFile(p, nowMs = Date.now()) {
-  const kind = p && OWNER_FILE_KINDS[p.kind];
+  // Own keys only: kind=constructor must be a plain refusal, not a crash.
+  const kind = p && Object.prototype.hasOwnProperty.call(OWNER_FILE_KINDS, p.kind) ? OWNER_FILE_KINDS[p.kind] : null;
   if (!kind || !kind.re.test(String(p.name)) || !isId(p.u) || !/^\d{1,15}$/.test(String(p.e))) return null;
   if (Number(p.e) <= nowMs) return null;
   if (!sameMac(mac(`owner-file|${p.kind}|${p.name}|${Number(p.u)}|${Number(p.e)}`), p.s)) return null;

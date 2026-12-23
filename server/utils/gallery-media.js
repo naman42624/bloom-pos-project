@@ -356,7 +356,8 @@ async function makeShareCopy(displayPath, code) {
 }
 
 // ---- Watermark ----
-const WM_OPACITY = 0.13;
+// Owner asked for a stronger mark (spec 2026-12-23 §10 item 1); was 0.13.
+const WM_OPACITY = 0.22;
 const LOGO_MAX_EDGE = 600;
 
 async function watermarkSettings(db) {
@@ -369,8 +370,10 @@ async function watermarkSettings(db) {
   };
 }
 
-function watermarkVersion(s) {
-  return crypto.createHash('sha1').update(`${s.on ? 1 : 0}|${s.logoRel}|${s.shopName}|v1`).digest('hex').slice(0, 12);
+// The opacity is part of the version, so changing it makes the background
+// backfill rebuild every copy.
+function watermarkVersion(s, opacity = WM_OPACITY) {
+  return crypto.createHash('sha1').update(`${s.on ? 1 : 0}|${s.logoRel}|${s.shopName}|${opacity}|v1`).digest('hex').slice(0, 12);
 }
 
 // Stores an uploaded logo: at most 600 px on the long edge, PNG with alpha.
@@ -475,6 +478,94 @@ async function ensureMediaWatermarks(db, media, s) {
     removeFiles(made);
     return null;
   }
+}
+
+// ---- Viewer stamp (spec 2026-12-23 §4.7, §9 item 1, §10 item 1) ----
+// Pictures served to anyone but the owner carry the logo watermark (always,
+// whatever the on/off switch says: that switch is for customers only) and
+// "<name> · <D Mon YYYY>" repeated in small text, at the same strength.
+// Made on demand and cached per person and day under gallery/wm/stamp/.
+const STAMP_DIR = 'gallery/wm/stamp';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function stampLabel(name, dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return `${String(name || '').trim() || 'Staff'} \u00b7 ${d} ${MONTHS[m - 1]} ${y}`;
+}
+
+// A transparent layer the size of the image: the label repeated on the same
+// turned grid as the logo tiles, set half a tile down so it runs between them.
+function stampLayer(w, h, label) {
+  const tile = Math.max(40, Math.round(Math.min(w, h) / 4));
+  const fsz = Math.max(9, Math.round(tile * 0.11));
+  const cellW = Math.max(tile, Math.ceil(label.length * fsz * 0.62) + fsz * 2);
+  const text = `<text x="${fsz}" y="${Math.round(tile / 2 + fsz * 0.35)}" font-family="DejaVu Sans, Arial, sans-serif" font-weight="bold" font-size="${fsz}" fill="#ffffff" stroke="#222222" stroke-width="${Math.max(1, Math.round(fsz * 0.12))}" paint-order="stroke">${escapeXml(label)}</text>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">`
+    + `<defs><pattern id="n" width="${cellW}" height="${tile}" patternUnits="userSpaceOnUse" patternTransform="rotate(-30) translate(0 ${Math.round(tile / 2)})">${text}</pattern></defs>`
+    + `<rect x="0" y="0" width="${w}" height="${h}" fill="url(#n)" opacity="${WM_OPACITY}"/></svg>`;
+  return Buffer.from(svg);
+}
+
+// The stamped copy of a media row for one person and one shop day.
+// size 'thumb' uses the thumbnail; every other size uses the display picture
+// (the poster for a video). s: watermarkSettings(). Returns the relative
+// path, or null when the source is missing or anything fails. Never throws.
+async function stampedCopy(media, size, user, dateStr, s) {
+  let tmp = null;
+  try {
+    if (!media || !media.id || !user || !user.id || !DATE_RE.test(String(dateStr))) return null;
+    const kind = size === 'thumb' ? 'thumb' : 'display';
+    const displaySrc = media.kind === 'video' ? media.poster_path : media.display_path;
+    const src = kind === 'thumb' ? (media.thumb_path || displaySrc) : displaySrc;
+    if (!src || !fs.existsSync(absOf(src))) return null;
+    const label = stampLabel(user.name, dateStr);
+    const logo = { ...s, on: true };
+    const ver = crypto.createHash('sha1').update(`${watermarkVersion(logo)}|${label}|stamp-v1`).digest('hex').slice(0, 10);
+    const rel = `${STAMP_DIR}/${Number(user.id)}/${dateStr}/${Number(media.id)}-${kind}-${ver}.jpg`;
+    const out = absOf(rel);
+    if (fs.existsSync(out)) return rel;
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const meta = await sharp(absOf(src)).metadata();
+    const layers = [];
+    const logoLayer = await watermarkLayer(meta.width, meta.height, logo);
+    if (logoLayer) layers.push({ input: logoLayer, left: 0, top: 0 });
+    layers.push({ input: stampLayer(meta.width, meta.height, label), left: 0, top: 0 });
+    // Written aside and renamed, so two requests at once never serve half a file.
+    tmp = `${out.slice(0, -4)}.${crypto.randomBytes(6).toString('hex')}.tmp.jpg`;
+    await sharp(absOf(src)).composite(layers).jpeg({ quality: 85 }).toFile(tmp);
+    fs.renameSync(tmp, out);
+    tmp = null;
+    return rel;
+  } catch (_e) {
+    return null;
+  } finally {
+    if (tmp) try { fs.unlinkSync(tmp); } catch (_e) { /* gone */ }
+  }
+}
+
+// Removes stamp folders of days before `today` (YYYY-MM-DD), and person
+// folders left empty. Returns how many day folders it removed. Never throws.
+function cleanOldStamps(today) {
+  let removed = 0;
+  if (!DATE_RE.test(String(today))) return 0;
+  const root = absOf(STAMP_DIR);
+  let people;
+  try { people = fs.readdirSync(root, { withFileTypes: true }); } catch (_e) { return 0; }
+  for (const p of people) {
+    if (!p.isDirectory()) continue;
+    const dir = path.join(root, p.name);
+    try {
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (d.isDirectory() && DATE_RE.test(d.name) && d.name < today) {
+          fs.rmSync(path.join(dir, d.name), { recursive: true, force: true });
+          removed += 1;
+        }
+      }
+      if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+    } catch (_e) { /* next person */ }
+  }
+  return removed;
 }
 
 // Rebuilds watermarked copies for every photo that is out of date, oldest
@@ -584,6 +675,12 @@ module.exports = {
   saveWatermarkLogo,
   makeWatermarked,
   ensureMediaWatermarks,
+  WM_OPACITY,
+  watermarkLayer,
+  STAMP_DIR,
+  stampLabel,
+  stampedCopy,
+  cleanOldStamps,
   backfillWatermarks,
   startWatermarkBackfill,
   mapLimit,

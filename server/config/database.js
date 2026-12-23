@@ -2023,6 +2023,7 @@ function ensureCompatibilityColumns() {
     )
   `);
   runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_view_log_design ON gallery_view_log(design_id, created_at)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_view_log_user ON gallery_view_log(user_id, created_at)');
   ensureColumn('gallery_media', 'wm_video_path', 'TEXT');
   ensureColumn('gallery_media', 'wm_video_version', 'TEXT');
   {

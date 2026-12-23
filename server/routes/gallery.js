@@ -7,7 +7,8 @@ const fs = require('fs');
 
 const { getDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
-const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT } = require('../utils/gallery-access');
+const { GALLERY_BROWSE, GALLERY_SELL, GALLERY_EDIT, requireGallery, logView } = require('../utils/gallery-access');
+const { deviceIdOf } = require('../utils/shift-gate');
 const { listDesigns, resolveDesign, designDetail, filterDesignIds } = require('../utils/gallery-query');
 const { fileUrlFor, ownerFileUrl } = require('../utils/gallery-signed');
 const { PUBLIC_APP_URL, publicUrlMissingInProduction } = require('../utils/public-url');
@@ -15,7 +16,9 @@ const { allocateCode } = require('../utils/gallery-codes');
 const gm = require('../utils/gallery-media');
 
 const router = express.Router();
-router.use(authenticate);
+// Every gallery route: signed in, then the owner's role ticks and the
+// clock-in rule (utils/gallery-access.js galleryAllowed).
+router.use(authenticate, requireGallery(getDb));
 
 const MB = 1024 * 1024;
 const PHOTO_MAX = 30 * MB;
@@ -261,6 +264,7 @@ router.get('/designs/:idOrCode', authorize(...GALLERY_BROWSE), async (req, res, 
     const found = await resolveDesign(db, req.params.idOrCode, { allowArchived: GALLERY_EDIT.includes(req.user.role) });
     if (!found) return fail(res, 404, "We couldn't find that design.");
     const data = await designDetail(db, found.design, found.resolvedFrom, req.user);
+    await logView(db, { userId: req.user.id, designId: found.design.id, action: 'open', deviceId: deviceIdOf(req) });
     return res.json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -884,6 +888,7 @@ router.post('/share', authorize(...GALLERY_SELL), async (req, res, next) => {
     }
     if (out.length) {
       await db.prepare('UPDATE gallery_designs SET share_count = share_count + 1 WHERE id = ANY(?::int[])').run(pgArr(out.map((o) => o.design_id)));
+      for (const o of out) await logView(db, { userId: req.user.id, designId: o.design_id, action: 'share', deviceId: deviceIdOf(req) });
     }
     return res.json({ success: true, data: out });
   } catch (err) {
@@ -928,7 +933,9 @@ router.post('/customer-view', authorize(...GALLERY_SELL), async (req, res, next)
       }
       return outs.length ? { id: d.id, code: d.code, media: outs } : null;
     });
-    return res.json({ success: true, designs: built.filter(Boolean) });
+    const shown = built.filter(Boolean);
+    for (const d of shown) await logView(db, { userId: req.user.id, designId: d.id, action: 'show_customer', deviceId: deviceIdOf(req) });
+    return res.json({ success: true, designs: shown });
   } catch (err) {
     return next(err);
   }
@@ -1153,6 +1160,45 @@ router.get('/watermark-preview', authorize('owner'), async (req, res, next) => {
     return next(err);
   } finally {
     if (sample) gm.removeFiles([sample.rel]);
+  }
+});
+
+// GET /api/gallery/views?design_id=  or  ?user_id=  (owner): who viewed a
+// design, or what one person viewed. Newest first, at most 200 rows.
+const VIEWS_MAX = 200;
+router.get('/views', authorize('owner'), async (req, res, next) => {
+  try {
+    const designId = Number(req.query.design_id);
+    const userId = Number(req.query.user_id);
+    const byDesign = isId(designId);
+    if (!byDesign && !isId(userId)) return fail(res, 400, 'Pick a design or a person to see who viewed.');
+    const db = await getDb();
+    const rows = await db.prepare(
+      `SELECT v.id, v.user_id, u.name AS user_name, u.role AS user_role, v.design_id, d.code AS design_code,
+              v.media_id, v.action, v.device_id, v.created_at
+         FROM gallery_view_log v
+         LEFT JOIN users u ON u.id = v.user_id
+         LEFT JOIN gallery_designs d ON d.id = v.design_id
+        WHERE ${byDesign ? 'v.design_id = ?' : 'v.user_id = ?'}
+        ORDER BY v.created_at DESC, v.id DESC
+        LIMIT ${VIEWS_MAX}`
+    ).all(byDesign ? designId : userId);
+    return res.json({
+      success: true,
+      data: rows.map((r) => ({
+        id: r.id,
+        user_id: r.user_id,
+        user_name: r.user_name || null,
+        user_role: r.user_role || null,
+        design_id: r.design_id,
+        design_code: r.design_code || null,
+        action: r.action,
+        device_id: r.device_id || null,
+        created_at: r.created_at,
+      })),
+    });
+  } catch (err) {
+    return next(err);
   }
 });
 

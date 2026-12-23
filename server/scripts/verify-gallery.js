@@ -15,6 +15,7 @@ const sharp = require('sharp');
 const ffmpegPath = require('ffmpeg-static');
 const { execFileSync } = require('child_process');
 const gm = require('../utils/gallery-media');
+const { todayStr } = require('../utils/time');
 
 check('schema: gallery tables and sale_items.gallery_design_id exist', async () => {
   const db = await getDb();
@@ -111,10 +112,24 @@ async function upload(token, buffer, filename, mime, fields = {}) {
 const listDir = (d) => (fs.existsSync(d) ? fs.readdirSync(d).sort() : []);
 async function mediaOf(id) { const db = await getDb(); return db.prepare('SELECT * FROM gallery_media WHERE design_id = ?').all(id); }
 function track(r) { if (r.data && r.data.design) U.designIds.add(r.data.design.id); return r; }
+// The gallery needs a clock-in for counter staff, employees and florists, and
+// florists need the owner's tick (Task 6). These checks test the role lists
+// themselves, so every gated test user is clocked in and all roles are ticked
+// for the run; the setting is put back in cleanup. verify-gallery-lock tests
+// the clock-in rule and the ticks.
+const GR = { backup: undefined };
 async function makeUser(role, phone) {
   const db = await getDb();
+  if (GR.backup === undefined) {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'gallery_roles'").get();
+    GR.backup = row ? row.value : null;
+    await db.prepare("UPDATE settings SET value = 'manager,counter_staff,employee,florist_staff' WHERE key = 'gallery_roles'").run();
+  }
   const r = await db.prepare("INSERT INTO users (name, phone, password, role) VALUES (?, ?, 'x', ?)").run(`G3 ${role}`, phone, role);
   U.userIds.push(r.lastInsertRowid);
+  if (['counter_staff', 'employee', 'florist_staff'].includes(role)) {
+    await db.prepare('INSERT INTO attendance (user_id, location_id, date, clock_in) VALUES (?, ?, ?, CURRENT_TIMESTAMP)').run(r.lastInsertRowid, h.TEST_LOCATION_ID, todayStr());
+  }
   return jwt.sign({ id: r.lastInsertRowid }, process.env.JWT_SECRET);
 }
 async function ownerToken() { if (!U.owner) U.owner = await h.loginOwner(); return U.owner.token; }
@@ -1610,10 +1625,19 @@ check('watermark: ensureMediaWatermarks builds copies, reuses them, rebuilds on 
   assert((await get()).wm_display_path === healed.wm_display_path, 'healed path not stored');
   // a stale racer loses, leaves no files behind and the stored copies stay
   const stale = { ...cur, wm_version: null, wm_thumb_path: null, wm_display_path: null };
-  const before = fs.readdirSync(path.join(UPLOADS, 'gallery', 'wm')).length;
+  // Only the files this race made count: the background backfill may be
+  // writing other copies into the same folder at the same time.
+  const wmDir = path.join(UPLOADS, 'gallery', 'wm');
+  const before = new Set(fs.readdirSync(wmDir));
   const lost = await gm.ensureMediaWatermarks(db, stale, s);
   assert(lost && lost.wm_display_path === healed.wm_display_path, 'loser should get the winner copy');
-  assert(fs.readdirSync(path.join(UPLOADS, 'gallery', 'wm')).length === before, 'loser left files behind');
+  const kept = new Set([lost.wm_thumb_path, lost.wm_display_path].map((r) => path.basename(r)));
+  const liveRows = await db.prepare('SELECT wm_thumb_path, wm_display_path FROM gallery_media').all();
+  const owned = new Set(liveRows.flatMap((r) => [r.wm_thumb_path, r.wm_display_path]).filter(Boolean).map((r) => path.basename(r)));
+  // A new file that no media row points to (and is not a preview) was left by the loser.
+  const orphans = fs.readdirSync(wmDir).filter((f) => !before.has(f) && !kept.has(f) && !owned.has(f)
+    && !f.startsWith(gm.PREVIEW_PREFIX) && fs.statSync(path.join(wmDir, f)).isFile());
+  assert(orphans.length === 0, `loser left files behind: ${orphans.join(', ')}`);
   assert(fs.existsSync(path.join(UPLOADS, healed.wm_thumb_path)), 'winner copy deleted');
   const fin2 = await get();
   WM.files.push(fin2.wm_thumb_path, fin2.wm_display_path);
@@ -1950,6 +1974,13 @@ h.run({
     for (const t of B.tags) await db.prepare('DELETE FROM gallery_tags WHERE id = ?').run(t.id);
     for (const id of E.types) await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(id);
     if (B.type) await db.prepare('DELETE FROM gallery_types WHERE id = ?').run(B.type);
+    for (const id of U.userIds) {
+      await db.prepare('DELETE FROM attendance WHERE user_id = ?').run(id);
+      await db.prepare('DELETE FROM gallery_view_log WHERE user_id = ?').run(id);
+      fs.rmSync(path.join(UPLOADS, gm.STAMP_DIR, String(id)), { recursive: true, force: true });
+    }
+    for (const id of U.designIds) await db.prepare('DELETE FROM gallery_view_log WHERE design_id = ?').run(id);
+    if (GR.backup !== undefined && GR.backup !== null) await db.prepare("UPDATE settings SET value = ? WHERE key = 'gallery_roles'").run(GR.backup);
     for (const id of U.userIds) await db.prepare('DELETE FROM users WHERE id = ?').run(id);
     fs.rmSync(U.tmp, { recursive: true, force: true });
   },

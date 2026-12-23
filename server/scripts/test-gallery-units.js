@@ -254,6 +254,91 @@ test('off means plain copy', async () => {
   assert.strictEqual(meta.height, 480);
 });
 
+// ---- Task 6: stronger watermark, viewer stamp ----
+const crypto = require('crypto');
+const { verifyOwnerFile } = require('../utils/gallery-signed');
+
+test('watermark opacity is 0.22 in the SVG layer', async () => {
+  assert.strictEqual(gm.WM_OPACITY, 0.22);
+  const svg = (await gm.watermarkLayer(400, 300, { on: true, logoRel: '', shopName: 'Petal Shop' })).toString();
+  assert(svg.includes('opacity="0.22"'), svg.slice(-200));
+});
+
+test('watermarkVersion changes with the opacity (old 0.13 copies are rebuilt)', () => {
+  const s = { on: true, logoRel: 'gallery/logo/x.png', shopName: 'A' };
+  // The formula before the opacity edit: what every stored copy carries today.
+  const legacy = crypto.createHash('sha1').update(`1|${s.logoRel}|${s.shopName}|v1`).digest('hex').slice(0, 12);
+  assert.notStrictEqual(gm.watermarkVersion(s), legacy);
+  assert.notStrictEqual(gm.watermarkVersion(s, 0.13), gm.watermarkVersion(s, 0.22));
+  assert.strictEqual(gm.watermarkVersion(s), gm.watermarkVersion(s, 0.22));
+});
+
+test('stampLabel reads "<name> · <D Mon YYYY>"', () => {
+  assert.strictEqual(gm.stampLabel('Asha', '2026-12-03'), 'Asha \u00b7 3 Dec 2026');
+  assert.strictEqual(gm.stampLabel('', '2027-01-15'), 'Staff \u00b7 15 Jan 2027');
+});
+
+const pixelDiff = async (relA, relB) => {
+  const a = await sharp(abs(relA)).raw().toBuffer();
+  const b = await sharp(abs(relB)).raw().toBuffer();
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 7) if (Math.abs(a[i] - b[i]) > 3) diff++;
+  return diff;
+};
+
+test('stampedCopy: cached per person and day, differs per person, logo on even with the switch off', async () => {
+  const display = await solidJpeg(640, 480);
+  const thumb = await solidJpeg(160, 120);
+  const media = { id: 987654321, kind: 'photo', display_path: display, thumb_path: thumb };
+  const off = { on: false, logoRel: '', shopName: 'Petal Shop' };
+  const day = '2000-01-02';
+  const a1 = await gm.stampedCopy(media, 'display', { id: 999999991, name: 'Asha' }, day, off);
+  const a2 = await gm.stampedCopy(media, 'line', { id: 999999991, name: 'Asha' }, day, off);
+  const b = await gm.stampedCopy(media, 'display', { id: 999999992, name: 'Ravi' }, day, off);
+  const t = await gm.stampedCopy(media, 'thumb', { id: 999999991, name: 'Asha' }, day, off);
+  try {
+    assert(/^gallery\/wm\/stamp\/999999991\/2000-01-02\/987654321-display-[0-9a-f]{10}\.jpg$/.test(a1), a1);
+    assert.strictEqual(a2, a1, 'line should reuse the display stamp');
+    assert.notStrictEqual(b, a1);
+    assert(/987654321-thumb-/.test(t), t);
+    const meta = await sharp(abs(a1)).metadata();
+    assert.strictEqual(meta.width, 640);
+    assert(await pixelDiff(display, a1) > 50, 'stamp did not change the picture');
+    const sha = (r) => crypto.createHash('sha256').update(fs.readFileSync(abs(r))).digest('hex');
+    assert.notStrictEqual(sha(a1), sha(b), 'two people got the same bytes');
+    const again = await gm.stampedCopy(media, 'display', { id: 999999991, name: 'Asha' }, day, off);
+    assert.strictEqual(sha(again), sha(a1));
+    assert.strictEqual(await gm.stampedCopy(media, 'display', { id: 999999991, name: 'Asha' }, 'today', off), null);
+    assert.strictEqual(await gm.stampedCopy({ ...media, display_path: 'gallery/nope.jpg' }, 'display', { id: 999999991, name: 'Asha' }, day, off), null);
+  } finally {
+    for (const id of [999999991, 999999992]) fs.rmSync(abs(`${gm.STAMP_DIR}/${id}`), { recursive: true, force: true });
+  }
+});
+
+test('cleanOldStamps removes day folders before today and empty person folders only', () => {
+  const p1 = abs(`${gm.STAMP_DIR}/999999993`);
+  const p2 = abs(`${gm.STAMP_DIR}/999999994`);
+  try {
+    for (const d of [`${p1}/2000-01-01`, `${p1}/2000-01-05`, `${p2}/2000-01-01`]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(`${d}/1-display-aaaaaaaaaa.jpg`, 'x');
+    }
+    assert.strictEqual(gm.cleanOldStamps('2000-01-05'), 2);
+    assert(!fs.existsSync(`${p1}/2000-01-01`) && fs.existsSync(`${p1}/2000-01-05/1-display-aaaaaaaaaa.jpg`));
+    assert(!fs.existsSync(p2), 'empty person folder kept');
+    assert.strictEqual(gm.cleanOldStamps('not a day'), 0);
+  } finally {
+    fs.rmSync(p1, { recursive: true, force: true });
+    fs.rmSync(p2, { recursive: true, force: true });
+  }
+});
+
+test('verifyOwnerFile: kind=constructor (or any inherited key) is a plain refusal', () => {
+  for (const kind of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.strictEqual(verifyOwnerFile({ kind, name: 'x', u: '1', e: String(Date.now() + 60000), s: '0'.repeat(32) }), null);
+  }
+});
+
 (async () => {
   fs.mkdirSync(path.join(gm.GALLERY_DIR, 'wm'), { recursive: true });
   const startFiles = filesInDir();

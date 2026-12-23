@@ -37,7 +37,8 @@ const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view
 const { reserveDueSpares, lockFirstOpenSpare, billFromSpare } = require('../utils/bill-spares');
 const { assertMonthOpen } = require('../utils/bill-locks');
 const { resolveGalleryDesignId } = require('../utils/gallery-sale');
-const { signLineImages } = require('../utils/gallery-signed');
+const { signLineImages, galleryRelOf } = require('../utils/gallery-signed');
+const { GALLERY_SELL } = require('../utils/gallery-access');
 const { billDayFor, isBillLocked, billFlagsFor, hasProcessedRefund, BILLED_SALE_MESSAGE, REFUNDED_NO_BILL_MESSAGE } = require('../utils/bill-day');
 
 // ─── Auto-migration: expand schema CHECK constraints ─────────
@@ -1697,6 +1698,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
     });
 
     stripOwnerOnly(newState, req.user.role);
+    await signLineImages(await getAsyncDb(), req.user, newState.items, 'image_url');
 
     res.json({ success: true, message: 'Sale updated successfully', data: newState });
   } catch (err) { next(err); }
@@ -2202,6 +2204,11 @@ router.post(
         is_credit_sale, skip_assignment,
         vendor_name, route_id, source_order_request_id,
       } = req.body;
+      // A picture from the gallery on a line: only roles that may use the
+      // gallery in an order. Anyone else's is dropped; the sale still goes through.
+      if (!GALLERY_SELL.includes(req.user.role) && Array.isArray(items)) {
+        for (const it of items) if (it && galleryRelOf(it.image_url)) it.image_url = null;
+      }
       // Only known values are kept; anything else is stored as NULL
       const entryMode = ['quick', 'close_topup'].includes(req.body.entry_mode) ? req.body.entry_mode : null;
       // Seller: a validated sold_by, otherwise the caller. Checked before any write.
@@ -2976,6 +2983,7 @@ router.post(
       // to attach per-item photos/voice notes right after creation.
       sale.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC').all(sale.id);
       sale.payments = db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(sale.id);
+      await signLineImages(await getAsyncDb(), req.user, sale.items, 'image_url');
 
       // Normalize date/time fields for consistent API output (uses shared normalizeDateFields from utils)
 
@@ -3537,7 +3545,7 @@ router.post(
   [
     body('sale_item_id').isInt({ min: 1 }).withMessage('sale_item_id is required'),
   ],
-  (req, res, next) => {
+  async (req, res, next) => {
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
@@ -3601,6 +3609,7 @@ router.post(
 
       const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(sale.id);
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
+      await signLineImages(await getAsyncDb(), req.user, updated.items, 'image_url');
       stripOwnerOnly(updated, req.user.role);
       res.json({ success: true, message: 'Item fulfilled from stock', data: updated });
       settleAlerts({ saleId: sale.id });
@@ -3848,6 +3857,7 @@ router.put(
         LEFT JOIN locations l ON s.location_id = l.id WHERE s.id = ?
       `).get(sale.id);
       updated.items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
+      await signLineImages(await getAsyncDb(), req.user, updated.items, 'image_url');
       const delivery = db.prepare('SELECT * FROM deliveries WHERE sale_id = ?').get(sale.id);
       if (delivery) updated.delivery = delivery;
       stripOwnerOnly(updated, req.user.role);

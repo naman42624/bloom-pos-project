@@ -277,6 +277,17 @@ httpServer.listen(PORT, () => {
   // Gallery: drop watermark preview files left by earlier runs
   require('./utils/gallery-media').cleanPreviewFiles();
 
+  // Gallery: viewer-stamped copies are kept for one shop day; drop older day
+  // folders at boot and then every hour (cheap: one folder listing).
+  {
+    const sweepStamps = () => {
+      try { require('./utils/gallery-media').cleanOldStamps(require('./utils/time').todayStr()); } catch (_e) { /* next hour */ }
+    };
+    sweepStamps();
+    const stampTimer = setInterval(sweepStamps, 60 * 60 * 1000);
+    if (stampTimer.unref) stampTimer.unref();
+  }
+
   // Gallery: build watermarked copies for photos that have none yet, 30 s after boot
   require('./utils/gallery-media').startWatermarkBackfill(getAsyncDb, 30 * 1000);
 
