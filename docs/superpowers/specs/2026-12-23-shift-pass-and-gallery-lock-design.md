@@ -74,7 +74,7 @@ Push notifications: not sent to a gated-role person who has no active pass/shop-
 ### 4.6 What the staff member sees
 
 - **Off shift** (at home, or at the shop before scanning): a full-screen card "You're not on shift. Sales, orders and photos open at the shop. Tap Start shift and scan the code on the counter screen." Buttons: Start shift (primary), My attendance, My pay, Log out.
-- **Off Wi-Fi** (pass active, grace over): "Connect to the shop Wi-Fi to keep working." Button: Try again. Small line: "Using a VPN or iCloud Private Relay? Turn it off."
+- **Off Wi-Fi** (pass active, grace over): "Connect to the shop Wi-Fi to keep working." Buttons: Try again (primary), My attendance, Log out. Small line: "Using a VPN or iCloud Private Relay? Turn it off." My attendance and Log out are there so that someone who went home without clocking out (case 8) is not stuck: they can still clock out.
 - **Pass ended** at closing: same Off shift card with "Your shift ended at 10:00 PM."
 - Any screen already open when the gate refuses switches to the right card (central API error handler, like the helper expiry handling).
 
