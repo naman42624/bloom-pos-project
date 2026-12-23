@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const { getDb } = require('../config/database-async');
 const { refuseIfExpired } = require('./helper-access');
 const { ACTIVE_USER_SQL, refuseInactive } = require('./active-user');
+const { isGated, liveUserIds, hasLiveSession } = require('./shift-gate');
 
 // One hub for "something changed, refresh your screen" messages.
 // The payload is only { kinds, locationId } - never any order or money data.
@@ -83,6 +84,8 @@ async function socketUserFor(token) {
   if (STAFF_ROLES.includes(user.role) && user.role !== 'owner') {
     locs = (await db.prepare('SELECT location_id FROM user_locations WHERE user_id = ?').all(user.id)).map((l) => l.location_id);
   }
+  // Off shift: signed in, but in no room until Start shift (recheckSockets).
+  if (isGated(user) && !(await hasLiveSession(db, user.id))) return { user, rooms: [] };
   return { user, rooms: roomsFor(user, locs) };
 }
 
@@ -93,7 +96,8 @@ function isManagedRoom(room) {
 }
 
 // Runs the sign-in checks again for every open socket (or one person's).
-// A refused person is disconnected; everyone else gets the rooms they have now.
+// A refused person is disconnected; everyone else gets the rooms they have now
+// (none for counter staff, employees and florists who are off shift).
 // Returns how many sockets were closed. A database error closes nobody.
 async function recheckSockets(userId) {
   if (!ioRef) return 0;
@@ -103,6 +107,7 @@ async function recheckSockets(userId) {
   const marks = ids.map(() => '?').join(',');
   let byId;
   let locsById;
+  let onShift;
   try {
     const db = await getDb();
     const users = await db.prepare(`SELECT id, phone, email, name, role, is_active, access_until FROM users WHERE id IN (${marks})`).all(...ids);
@@ -114,6 +119,8 @@ async function recheckSockets(userId) {
       if (!locsById.has(k)) locsById.set(k, []);
       locsById.get(k).push(l.location_id);
     }
+    const gated = users.filter(isGated).map((u) => Number(u.id));
+    onShift = gated.length ? await liveUserIds(db, gated) : new Set();
   } catch (err) {
     console.error('Live re-check failed, nobody was closed:', err.message);
     return 0;
@@ -128,11 +135,12 @@ async function recheckSockets(userId) {
       continue;
     }
     socket.user.role = user.role;
-    const want = new Set(roomsFor(user, locsById.get(Number(user.id)) || []));
+    const offShift = isGated(user) && !onShift.has(Number(user.id));
+    const want = new Set(offShift ? [] : roomsFor(user, locsById.get(Number(user.id)) || []));
     for (const room of [...socket.rooms]) {
       if (room === socket.id) continue;
       if (want.has(room)) continue;
-      if (isManagedRoom(room) || (user.role === 'helper' && room.startsWith('delivery:'))) socket.leave(room);
+      if (isManagedRoom(room) || ((offShift || user.role === 'helper') && room.startsWith('delivery:'))) socket.leave(room);
     }
     for (const room of want) if (!socket.rooms.has(room)) socket.join(room);
     socket.liveRooms = [...want];

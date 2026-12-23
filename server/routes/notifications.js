@@ -4,6 +4,7 @@ const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
 const { sendPush: sendToPhones, isExpoToken } = require('../utils/push');
 const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
+const { liveUserIds } = require('../utils/shift-gate');
 
 const router = express.Router();
 
@@ -33,14 +34,28 @@ function emitRefresh(userIds) {
   safeEmit(cleanIds(userIds), { refresh: true });
 }
 
+/** The people who may be told about orders right now: everyone except counter
+ * staff, employees and florists who are off shift. If that cannot be checked,
+ * nobody is told (the rows are saved either way). Never throws. Uses the pool,
+ * not the caller's handle, so a failed check cannot break a transaction. */
+async function onShiftOnly(ids) {
+  try {
+    const live = await liveUserIds(await getAsyncDb(), ids);
+    return ids.filter((id) => live.has(id));
+  } catch (err) {
+    console.error('shift check for alerts failed, not sent:', err.message);
+    return [];
+  }
+}
+
 /** Sends a push to every device of these users, fire and forget. Staff are
- * pushed only for urgent alerts; customers always. Does nothing when
+ * pushed only for urgent alerts; customers always; off-shift staff never. Does nothing when
  * DISABLE_PUSH=1. Never throws.
  * @param {Object} [opts.rows] - [{ id, userId }] from insertNotifications, so each phone is told its own row */
 async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'normal', alertKey = null, rows = [] }) {
   if (process.env.DISABLE_PUSH === '1') return;
   try {
-    const ids = cleanIds(userIds);
+    const ids = await onShiftOnly(cleanIds(userIds));
     if (ids.length === 0) return;
     const who = priority === 'urgent' ? "(u.role = 'customer' OR u.is_active = 1)" : "u.role = 'customer'";
     const tokens = await db.prepare(
@@ -79,12 +94,14 @@ async function createNotification({ userIds, title, body, type = 'general', data
     if (ids.length === 0) return true;
     const createdAt = nowLocal();
     const rows = await withTransaction((tx) => insertNotifications(tx, ids, { title, body, type, data, priority, alertKey, createdAt }));
+    // Everyone has the row; only people on shift are told now.
+    const present = new Set(await onShiftOnly(ids));
     if (priority === 'urgent') {
-      for (const row of rows) {
+      for (const row of rows.filter((r) => present.has(r.userId))) {
         safeEmit([row.userId], { id: row.id, title, body, type, data, priority, alert_key: alertKey, created_at: createdAt, chime: chime !== false });
       }
     } else {
-      emitRefresh(ids);
+      emitRefresh([...present]);
     }
     if (sendPush) await pushToUsers(await getAsyncDb(), ids, { title, body, data, priority, alertKey, rows });
     return true;

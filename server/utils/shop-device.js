@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { networkKey, isPrivateAddress } = require('./shift-rules');
 const { notifyByRole } = require('../routes/notifications');
+const { recheckLive } = require('./shift-gate');
 
 const DEVICE_CACHE_MS = 60 * 1000;
 const ADDRESS_CACHE_MS = 60 * 1000;
@@ -10,7 +11,8 @@ const LEARN_EVERY_MS = 60 * 1000;
 
 const deviceCache = new Map(); // key hash -> { device, at }
 const addressCache = new Map(); // location id -> { addresses: Set, at }
-const learnedAt = new Map(); // "device:address" -> ms of the last write
+const learnedAt = new Map(); // "device:address:user" -> ms of the last write
+const userOnDevice = new Map(); // device id -> who it was last written for
 let warnedPrivate = false;
 let cacheGeneration = 0; // stops a lookup in flight from re-caching a removed device
 
@@ -49,8 +51,11 @@ async function learnAddress(db, device, ip, userId = null) {
     }
     return;
   }
-  const throttleKey = `${device.id}:${net.address}`;
-  if (Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
+  // A change of person is written at once: alerts follow who is on the device.
+  const throttleKey = `${device.id}:${net.address}:${userId}`;
+  const previous = userOnDevice.get(device.id);
+  if (previous === userId && Date.now() - (learnedAt.get(throttleKey) || 0) < LEARN_EVERY_MS) return;
+  userOnDevice.set(device.id, userId);
   learnedAt.set(throttleKey, Date.now());
   try {
     const where = [device.location_id, net.address];
@@ -80,6 +85,9 @@ async function learnAddress(db, device, ip, userId = null) {
     await db.prepare(
       'UPDATE shop_devices SET last_seen_at = CURRENT_TIMESTAMP, last_ip = ?, last_user_id = ? WHERE id = ?'
     ).run(String(ip).slice(0, 64), userId, device.id);
+    if (previous !== userId) {
+      for (const id of [previous, userId]) if (id) recheckLive(id);
+    }
     addressCache.delete(Number(device.location_id));
     // Not awaited: the request must not wait for it. It never throws.
     if (changed) {
@@ -91,6 +99,7 @@ async function learnAddress(db, device, ip, userId = null) {
     }
   } catch (err) {
     learnedAt.delete(throttleKey); // try again on the next request
+    userOnDevice.set(device.id, previous);
     throw err;
   }
 }

@@ -45,8 +45,8 @@ function clearShiftSettingsCache() {
   settingsCache = null;
 }
 
-// Runs the socket sign-in checks again for this person (Task 4 gates live
-// messages on it). Never throws.
+// Runs the socket sign-in checks again for this person, so live messages start
+// and stop with their shift. Never throws.
 function recheckLive(userId) {
   try {
     const live = require('./live');
@@ -126,25 +126,32 @@ async function gateCheck(db, user, req) {
   return refusal('OFF_WIFI');
 }
 
-// Is this person at work right now, as far as alerts are concerned? (Task 4:
-// push and live messages go only to people with a live session.)
+// Which of these people are at work right now, as far as alerts are concerned:
+// push and live messages go only to them. People who are never gated always
+// are; a gated person needs an open pass, or to have been the person on a shop
+// device in the last 15 minutes. One query for the whole list. Returns a Set.
+async function liveUserIds(db, userIds) {
+  const ids = [...new Set((userIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+  if (ids.length === 0 || !(await shiftSettings(db)).required) return new Set(ids);
+  const rows = await db.prepare(`
+    SELECT u.id FROM users u
+    WHERE u.id IN (${ids.map(() => '?').join(',')}) AND (
+      u.role NOT IN (${GATED_ROLES.map(() => '?').join(',')})
+      OR EXISTS (
+        SELECT 1 FROM shift_passes p LEFT JOIN attendance a ON a.id = p.attendance_id
+        WHERE p.user_id = u.id AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP AND a.clock_out IS NULL
+      )
+      OR EXISTS (
+        SELECT 1 FROM shop_devices d
+        WHERE d.last_user_id = u.id AND d.removed_at IS NULL AND d.last_seen_at > CURRENT_TIMESTAMP - INTERVAL '15 minutes'
+      )
+    )
+  `).all(...ids, ...GATED_ROLES);
+  return new Set(rows.map((r) => Number(r.id)));
+}
+
 async function hasLiveSession(db, userId) {
-  const user = await db.prepare('SELECT id, role FROM users WHERE id = ?').get(userId);
-  if (!user) return false;
-  if (!isGated(user)) return true;
-  if (!(await shiftSettings(db)).required) return true;
-  const pass = await db.prepare(`
-    SELECT p.id FROM shift_passes p LEFT JOIN attendance a ON a.id = p.attendance_id
-    WHERE p.user_id = ? AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP AND a.clock_out IS NULL
-    LIMIT 1
-  `).get(userId);
-  if (pass) return true;
-  const device = await db.prepare(`
-    SELECT id FROM shop_devices
-    WHERE last_user_id = ? AND removed_at IS NULL AND last_seen_at > CURRENT_TIMESTAMP - INTERVAL '15 minutes'
-    LIMIT 1
-  `).get(userId);
-  return !!device;
+  return (await liveUserIds(db, [userId])).has(Number(userId));
 }
 
 module.exports = {
@@ -158,6 +165,7 @@ module.exports = {
   activePass,
   endPasses,
   gateCheck,
+  liveUserIds,
   hasLiveSession,
   recheckLive,
 };

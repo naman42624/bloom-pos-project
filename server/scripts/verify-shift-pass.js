@@ -604,8 +604,204 @@ check('in production a private address is never learned as the shop address', as
   assert(warnings === 1, `one warning, got ${warnings}`);
 });
 
+// ─── Alerts and live messages stay off phones that are off shift ──
+// A small server inside this process: the real live hub, the real shift and
+// attendance routes and the real createNotification, so the sockets and the
+// pushes can be watched. Nothing reaches Expo.
+const pushed = [];
+let hub = null;
+
+async function startHub() {
+  if (hub) return hub;
+  const http = require('http');
+  const express = require('express');
+  const { Server } = require('socket.io');
+  const live = require('../utils/live');
+  const realFetch = global.fetch;
+  const realDisable = process.env.DISABLE_PUSH;
+  delete process.env.DISABLE_PUSH;
+  global.fetch = async (url, opts) => {
+    if (!String(url).includes('exp.host')) return realFetch(url, opts);
+    pushed.push(...JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ data: [] }) };
+  };
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json());
+  app.use('/api/shift', require('../routes/shift'));
+  app.use('/api/attendance', require('../routes/attendance'));
+  const server = http.createServer(app);
+  const io = new Server(server);
+  io.use(async (socket, next) => {
+    try {
+      const { user, rooms } = await live.socketUserFor(socket.handshake.auth?.token);
+      socket.user = { id: user.id, role: user.role };
+      socket.liveRooms = rooms;
+      next();
+    } catch (err) { next(err); }
+  });
+  io.on('connection', (socket) => { for (const room of socket.liveRooms) socket.join(room); });
+  live.setIo(io);
+  // The shop address was learned by the other server process.
+  require('../utils/shop-device').clearShopCaches();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const clients = [];
+  hub = {
+    async post(url, token, body, headers) {
+      const res = await realFetch(`${base}/api${url}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers },
+        body: JSON.stringify(body || {}),
+      });
+      return { status: res.status, body: await res.json() };
+    },
+    async open(user) {
+      const { io: connect } = require('socket.io-client');
+      const client = connect(base, { transports: ['websocket'], auth: { token: user.token }, reconnection: false, forceNew: true });
+      clients.push(client);
+      const got = [];
+      client.on('live:notification', (p) => got.push(p));
+      await new Promise((resolve, reject) => { client.on('connect', resolve); client.on('connect_error', reject); });
+      await sleep(100);
+      const rooms = () => [...io.sockets.sockets.get(client.id).rooms].filter((r) => r !== client.id);
+      return { got, rooms };
+    },
+    close() {
+      clients.forEach((c) => c.close());
+      io.close();
+      server.close();
+      live.setIo(null);
+      global.fetch = realFetch;
+      if (realDisable !== undefined) process.env.DISABLE_PUSH = realDisable;
+    },
+  };
+  return hub;
+}
+
+const pushToken = (u) => `ExponentPushToken[shift-test-${u.id}]`;
+const pushedTo = (u) => pushed.filter((m) => m.to === pushToken(u)).length;
+const savedRows = async (u, title) => (await (await getDb()).prepare(
+  'SELECT COUNT(*)::int AS n FROM notifications WHERE user_id = ? AND title = ?'
+).get(u.id, title)).n;
+
+// Sends one urgent and one routine alert to these people; says what arrived.
+async function alertBoth(title, people2) {
+  const { createNotification } = require('../routes/notifications');
+  pushed.length = 0;
+  for (const p of people2) p.socket.got.length = 0;
+  const userIds = people2.map((p) => p.user.id);
+  assert(await createNotification({ userIds, title, body: 'Order for 12 Rose Lane', priority: 'urgent' }), 'urgent saved');
+  assert(await createNotification({ userIds, title, body: 'Order for 12 Rose Lane' }), 'routine saved');
+  await sleep(400);
+}
+
+let off; // the counter staff and manager watched by the next checks
+
+check('off shift: the alert row is saved, but no live message and no push; others get both', async () => {
+  const { clearShiftSettingsCache } = require('../utils/shift-gate');
+  await setShift({ shift_pass_required: '1', shift_wifi_check: '1' });
+  clearShiftSettingsCache();
+  const staff = await person('counter_staff');
+  const manager = await person('manager');
+  const db = await getDb();
+  await db.prepare("UPDATE shift_passes SET ended_at = CURRENT_TIMESTAMP, ended_reason = 'logout' WHERE user_id = ? AND ended_at IS NULL").run(staff.id);
+  await db.prepare('UPDATE shop_devices SET last_user_id = NULL WHERE last_user_id = ?').run(staff.id);
+  for (const u of [staff, manager]) {
+    await db.prepare("INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, 'expo')").run(u.id, pushToken(u));
+  }
+  const h2 = await startHub();
+  off = { staff: { user: staff, socket: await h2.open(staff) }, manager: { user: manager, socket: await h2.open(manager) } };
+  assert(off.staff.socket.rooms().length === 0, `off-shift rooms: ${off.staff.socket.rooms()}`);
+  await alertBoth('Shift test off', [off.staff, off.manager]);
+  assert(await savedRows(staff, 'Shift test off') === 2, 'rows saved for the off-shift person');
+  assert(off.staff.socket.got.length === 0, `off shift heard ${JSON.stringify(off.staff.socket.got)}`);
+  assert(pushedTo(staff) === 0, 'off shift was pushed');
+  assert(off.manager.socket.got.length === 2 && pushedTo(manager) === 1, `manager: ${off.manager.socket.got.length} live, ${pushedTo(manager)} push`);
+  // Other senders (spare bill reminder, rider events) call pushToUsers directly.
+  const { pushToUsers } = require('../routes/notifications');
+  pushed.length = 0;
+  await pushToUsers(db, [staff.id, manager.id], { title: 'Direct', body: 'x', priority: 'urgent' });
+  await sleep(200);
+  assert(pushedTo(staff) === 0 && pushedTo(manager) === 1, `direct push: staff ${pushedTo(staff)}, manager ${pushedTo(manager)}`);
+});
+
+async function hearsAlerts(expected, label) {
+  const title = `Shift test ${label}`;
+  await alertBoth(title, [off.staff]);
+  const got = off.staff.socket.got.length;
+  const sent = pushedTo(off.staff.user);
+  assert(expected ? got === 2 && sent === 1 : got === 0 && sent === 0, `${label}: ${got} live, ${sent} push`);
+  assert(await savedRows(off.staff.user, title) === 2, `${label}: rows saved`);
+}
+
+check('the same socket hears alerts after Start shift, and stops after leave, a manager end and clock-out', async () => {
+  const h2 = await startHub();
+  const { user } = off.staff;
+  const start = async () => {
+    const r = await h2.post('/shift/start', user.token, { location_id: TEST_LOCATION_ID, code: codeFor(TEST_LOCATION_ID) }, phone(PHONE_1, IP_SHOP));
+    assert(r.status === 200, `start: ${r.status} ${r.body?.message}`);
+    await sleep(400);
+    assert(off.staff.socket.rooms().includes(`user:${user.id}`), `rooms after Start shift: ${off.staff.socket.rooms()}`);
+  };
+  const silent = async (label) => {
+    await sleep(400);
+    assert(off.staff.socket.rooms().length === 0, `${label}: rooms ${off.staff.socket.rooms()}`);
+    await hearsAlerts(false, label);
+  };
+  await start();
+  await hearsAlerts(true, 'on shift');
+
+  await h2.post('/shift/leave', user.token, {}, phone(PHONE_1, IP_SHOP));
+  await silent('after leave');
+
+  await start();
+  const pass = await openPass(user.id);
+  const end = await h2.post(`/shift/passes/${pass.id}/end`, off.manager.user.token);
+  assert(end.status === 200, `end: ${end.status}`);
+  await silent('after manager end');
+
+  await start();
+  const out = await h2.post('/attendance/clock-out', user.token, {}, phone(PHONE_1, IP_SHOP));
+  assert(out.status === 200, `clock-out: ${out.status} ${out.body?.message}`);
+  await silent('after clock-out');
+});
+
+check('signing in and out of the shop device moves live messages at once', async () => {
+  await startHub();
+  const { learnAddress } = require('../utils/shop-device');
+  const db = await getDb();
+  const device = { id: shopDevice.id, location_id: TEST_LOCATION_ID, name: 'Gate counter' };
+  const staff = off.staff.user;
+  // Two different people within the one-minute write throttle.
+  await learnAddress(db, device, IP_SHOP, off.manager.user.id);
+  await learnAddress(db, device, IP_SHOP, staff.id);
+  await sleep(400);
+  assert(off.staff.socket.rooms().includes(`user:${staff.id}`), `rooms on the shop device: ${off.staff.socket.rooms()}`);
+  await hearsAlerts(true, 'on the shop device');
+  await learnAddress(db, device, IP_SHOP, null); // signed out: the code screen
+  await sleep(400);
+  assert(off.staff.socket.rooms().length === 0, `rooms after sign-out: ${off.staff.socket.rooms()}`);
+  await hearsAlerts(false, 'signed out of the shop device');
+});
+
+check('shift pass off: alerts reach counter staff as before', async () => {
+  const { clearShiftSettingsCache } = require('../utils/shift-gate');
+  await setShift({ shift_pass_required: '0' });
+  clearShiftSettingsCache();
+  const h2 = await startHub();
+  off.staff.socket = await h2.open(off.staff.user);
+  assert(off.staff.socket.rooms().includes(`user:${off.staff.user.id}`), 'rooms');
+  await hearsAlerts(true, 'pass off');
+});
+
 async function cleanup() {
   const db = await getDb();
+  if (hub) hub.close();
+  for (const id of createdUserIds) {
+    await db.prepare('DELETE FROM notifications WHERE user_id = ?').run(id);
+    await db.prepare('DELETE FROM push_tokens WHERE user_id = ?').run(id);
+  }
   // Put the shift settings back through the owner, so the server forgets
   // its cached values at once; the database write is the fallback.
   if (settingsBefore) {
