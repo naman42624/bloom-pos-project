@@ -62,7 +62,8 @@ function requireGallery(getDb) {
 }
 
 // ---- View log (spec §4.7) ----
-const VIEW_ACTIONS = ['open', 'share', 'show_customer', 'original'];
+// screenshot: the iPhone app saw a screenshot while a design was open.
+const VIEW_ACTIONS = ['open', 'share', 'show_customer', 'original', 'screenshot'];
 const OPEN_REPEAT_MINUTES = 10;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 

@@ -150,6 +150,44 @@ class ApiService {
     return this.request('/shift/leave', { method: 'POST', skipShiftCard: true });
   }
 
+  // The Start shift code. On a shop device it is asked for with the device
+  // key only (no sign-in), so it also works on a signed-out or locked
+  // counter screen. Owner/manager without a key ask with their sign-in.
+  shiftCode({ locationId, keyOnly } = {}) {
+    if (keyOnly) return this.request('/shift/code', { noAuth: true, skipShiftCard: true });
+    return this.request(`/shift/code${locationId ? `?location_id=${encodeURIComponent(locationId)}` : ''}`, { skipShiftCard: true });
+  }
+
+  // A shop device keeps the shop's internet address fresh (spec §9 item 6).
+  shiftPing() {
+    return this.request('/shift/ping', { skipShiftCard: true });
+  }
+
+  shopDevices() {
+    return this.request('/shift/shop-devices');
+  }
+
+  // Answers { id, key } once; the key is kept on this device only.
+  approveShopDevice(locationId, name) {
+    return this.request('/shift/shop-devices', { method: 'POST', body: JSON.stringify({ location_id: locationId, name }) });
+  }
+
+  removeShopDevice(id) {
+    return this.request(`/shift/shop-devices/${id}`, { method: 'DELETE' });
+  }
+
+  shopAddresses(locationId) {
+    return this.request(`/shift/addresses?location_id=${encodeURIComponent(locationId)}`);
+  }
+
+  shiftPasses(locationId) {
+    return this.request(`/shift/passes?location_id=${encodeURIComponent(locationId)}`);
+  }
+
+  endShiftPass(id) {
+    return this.request(`/shift/passes/${id}/end`, { method: 'POST' });
+  }
+
   // ─── Auth ────────────────────────────────────────────────
   getSetupStatus() {
     return this.request('/auth/setup-status');
@@ -2179,6 +2217,15 @@ class ApiService {
   }
   galleryBackupStatus() {
     return this.request('/gallery/backup-status');
+  }
+  // Owner: who opened, shared or downloaded. { designId } or { userId }.
+  galleryViews({ designId, userId } = {}) {
+    const q = designId ? `design_id=${encodeURIComponent(designId)}` : `user_id=${encodeURIComponent(userId)}`;
+    return this.request(`/gallery/views?${q}`);
+  }
+  // The iPhone app saw a screenshot while this design was open.
+  galleryLogScreenshot(designId) {
+    return this.request('/gallery/views', { method: 'POST', body: JSON.stringify({ design_id: designId, action: 'screenshot' }) });
   }
   // Public link page: never sends the staff token.
   galleryPublic(token) {

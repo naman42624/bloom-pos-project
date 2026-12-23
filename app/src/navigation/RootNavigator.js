@@ -10,6 +10,7 @@ import StartShiftScreen from '../screens/StartShiftScreen';
 import AttendanceScreen from '../screens/AttendanceScreen';
 import MyPayScreen from '../screens/MyPayScreen';
 import ShiftGateCard from '../components/ShiftGateCard';
+import { ShopDevicePing } from '../components/ShiftCodeTile';
 import LoadingScreen from '../components/LoadingScreen';
 import useIdleLock from '../hooks/useIdleLock';
 import usePushNotifications from '../hooks/usePushNotifications';
@@ -132,6 +133,8 @@ export default function RootNavigator() {
           {/* Keyed by person: a PIN switch starts with no alerts and no sound. */}
           <AlertProvider key={`alerts-${user?.id}`}>
           <PhonePush />
+          {/* A shop device keeps the shop's internet address fresh. */}
+          <ShopDevicePing key={`ping-${user?.id}`} />
           <BelowBanner locked={locked}>
           {/* MainNavigator stays mounted through a lock, instead of being
               swapped out for LockedNavigator — locking used to UNMOUNT

@@ -512,6 +512,38 @@ check('view log: two opens in 10 minutes give one open row; share, show customer
   assert((await api('GET', `/gallery/views?design_id=${S.b.id}`, v.token)).status === 403, 'counter staff read the view log');
 });
 
+check('view log: the app reports a screenshot (any gallery role, own device id); only screenshot is accepted; someone off the gallery is refused', async () => {
+  await setup();
+  const db = await getDb();
+  const dev = `shotdev${tag}`;
+  const v = await makeUser('counter_staff', 13);
+  await clockIn(v);
+  const post = (token, body, extra = {}) => fetch(`${API_BASE}/gallery/views`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Device-Id': dev, ...extra },
+    body: JSON.stringify(body),
+  });
+  const ok = await post(v.token, { design_id: S.b.id, action: 'screenshot' });
+  assert(ok.status === 200, `screenshot ${ok.status}`);
+  const rows = await db.prepare("SELECT * FROM gallery_view_log WHERE user_id = ? AND design_id = ? AND action = 'screenshot'").all(v.id, S.b.id);
+  assert(rows.length === 1 && rows[0].device_id === dev, `screenshot rows ${JSON.stringify(rows)}`);
+  // Two screenshots are two rows (no 10-minute folding like opens).
+  assert((await post(v.token, { design_id: S.b.id, action: 'screenshot' })).status === 200, 'second screenshot');
+  const again = await db.prepare("SELECT COUNT(*)::int AS n FROM gallery_view_log WHERE user_id = ? AND action = 'screenshot'").get(v.id);
+  assert(again.n === 2, `screenshot count ${again.n}`);
+  assert((await post(S.manager.token, { design_id: S.b.id, action: 'screenshot' })).status === 200, 'manager screenshot');
+  for (const action of ['open', 'share', 'original', 'show_customer', 'nope']) {
+    assert((await post(v.token, { design_id: S.b.id, action })).status === 400, `action ${action} accepted`);
+  }
+  assert((await post(v.token, { design_id: 0, action: 'screenshot' })).status === 400, 'no design');
+  assert((await post(v.token, { design_id: 2147483000, action: 'screenshot' })).status === 404, 'missing design');
+  assert((await post(S.rider.token, { design_id: S.b.id, action: 'screenshot' })).status === 403, 'rider logged a screenshot');
+  await clockOut(v);
+  assert((await post(v.token, { design_id: S.b.id, action: 'screenshot' })).status === 403, 'clocked out staff logged a screenshot');
+  const owner = await api('GET', `/gallery/views?design_id=${S.b.id}`, S.owner.token);
+  assert(owner.body.data.some((row) => row.action === 'screenshot' && row.user_id === v.id), 'owner does not see the screenshot');
+});
+
 check('order line responses are signed: convert type and edit sale', async () => {
   await setup();
   assert(S.lineSaleId, 'line sale check did not run');

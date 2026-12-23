@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, TouchableOpacity, FlatList, Image, ActivityIndi
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { useAuth, isAccessEndedMessage } from '../context/AuthContext';
+import ShiftCodeTile from '../components/ShiftCodeTile';
 
 // staff-login answers that mean this phone's helper is gone for good (code no
 // longer known, or switched off), as opposed to a wrong PIN or ended access.
@@ -166,6 +167,9 @@ export default function LockScreen({ navigation }) {
   return (
     <View style={styles.container}>
       {lockMessage ? <Text style={styles.noticeText}>{lockMessage}</Text> : null}
+      {/* Shop device only (renders nothing elsewhere): staff on their own
+          phones scan this to start a shift. */}
+      <ShiftCodeTile mode="device" qrSize={160} style={styles.codeTile} />
       <Text style={styles.title}>Who's working?</Text>
       {loading ? (
         <ActivityIndicator color={Colors.primary} style={{ marginTop: Spacing.xl }} />
@@ -203,6 +207,7 @@ export default function LockScreen({ navigation }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background, padding: Spacing.lg, justifyContent: 'center' },
+  codeTile: { marginBottom: Spacing.md },
   title: { fontSize: FontSize.xl, fontWeight: '700', color: Colors.text, textAlign: 'center', marginBottom: Spacing.lg },
   emptyText: { fontSize: FontSize.md, color: Colors.textSecondary, textAlign: 'center', marginTop: Spacing.xl },
   tileGrid: { paddingVertical: Spacing.md },

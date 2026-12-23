@@ -1160,6 +1160,24 @@ router.get('/watermark-preview', authorize('owner'), async (req, res, next) => {
   }
 });
 
+// POST /api/gallery/views { design_id, action: 'screenshot' }: the iPhone app
+// reports a screenshot taken while this person had a design open. Only
+// screenshots come from the app; every other action is logged by the server.
+router.post('/views', authorize(...GALLERY_BROWSE), async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const designId = Number(b.design_id);
+    if (b.action !== 'screenshot' || !isId(designId)) return fail(res, 400, 'Pick a design.');
+    const db = await getDb();
+    const design = await db.prepare('SELECT id FROM gallery_designs WHERE id = ? AND deleted_at IS NULL').get(designId);
+    if (!design) return fail(res, 404, "We couldn't find that design.");
+    await logView(db, { userId: req.user.id, designId: design.id, action: 'screenshot', deviceId: deviceIdOf(req) });
+    return res.json({ success: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // GET /api/gallery/views?design_id=  or  ?user_id=  (owner): who viewed a
 // design, or what one person viewed. Newest first, at most 200 rows.
 const VIEWS_MAX = 200;

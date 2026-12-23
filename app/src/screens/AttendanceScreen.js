@@ -93,8 +93,12 @@ function AutoClockInRow({ userId }) {
   );
 }
 
-export default function AttendanceScreen({ navigation }) {
+export default function AttendanceScreen({ navigation, route }) {
   const { user, activeLocation, locations: assignedLocations, settings } = useAuth();
+  // Opened from the Off shift card (RootNavigator's shift overlay): clocking
+  // in is refused off shift (Start shift is the way in), and My Advances is
+  // not reachable off shift (server/utils/shift-routes.js), so both are hidden.
+  const offShiftView = route?.name === 'ShiftAttendance';
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [attendance, setAttendance] = useState(null);
@@ -551,7 +555,11 @@ export default function AttendanceScreen({ navigation }) {
 
         {/* Clock In / Clock Out Buttons */}
         <View style={styles.actionRow}>
-          {!isClockedIn && !isClockedOut && (
+          {offShiftView && !isClockedIn && (
+            <Text style={styles.offShiftNote}>To clock in, go back and tap Start shift.</Text>
+          )}
+
+          {!offShiftView && !isClockedIn && !isClockedOut && (
             <TouchableOpacity
               style={[styles.clockBtn, { backgroundColor: Colors.secondary }]}
               onPress={handleClockIn}
@@ -573,7 +581,7 @@ export default function AttendanceScreen({ navigation }) {
                 <Text style={styles.clockBtnText}>Clock Out</Text>
               </TouchableOpacity>
 
-              {!activeOutdoor && (
+              {!offShiftView && !activeOutdoor && (
                 <TouchableOpacity
                   style={[styles.clockBtn, { backgroundColor: Colors.warning, marginLeft: Spacing.sm }]}
                   onPress={() => setOutdoorModal(true)}
@@ -584,7 +592,7 @@ export default function AttendanceScreen({ navigation }) {
                 </TouchableOpacity>
               )}
 
-              {activeOutdoor && activeOutdoor.status === 'approved' && (
+              {!offShiftView && activeOutdoor && activeOutdoor.status === 'approved' && (
                 <TouchableOpacity
                   style={[styles.clockBtn, { backgroundColor: Colors.info || '#2196F3', marginLeft: Spacing.sm }]}
                   onPress={handleCompleteOutdoor}
@@ -597,7 +605,7 @@ export default function AttendanceScreen({ navigation }) {
             </>
           )}
 
-          {isClockedOut && (
+          {!offShiftView && isClockedOut && (
             <TouchableOpacity
               style={[styles.clockBtn, { backgroundColor: Colors.secondary }]}
               onPress={handleClockIn}
@@ -757,7 +765,7 @@ export default function AttendanceScreen({ navigation }) {
         </View>
       )}
 
-      {!isManagerOrOwner && (
+      {!isManagerOrOwner && !offShiftView && (
         <View style={styles.quickLinks}>
           <TouchableOpacity style={styles.quickLink} onPress={() => navigation.navigate('SalaryAdvances')}>
             <Ionicons name="cash" size={20} color={Colors.primary} />
@@ -893,6 +901,7 @@ const styles = StyleSheet.create({
     paddingVertical: 14, borderRadius: BorderRadius.md, gap: 8,
   },
   clockBtnText: { color: '#fff', fontSize: FontSize.md, fontWeight: '700' },
+  offShiftNote: { flex: 1, fontSize: FontSize.md, color: Colors.textSecondary, textAlign: 'center', paddingVertical: Spacing.md },
 
   outdoorBanner: {
     flexDirection: 'row', alignItems: 'center', padding: Spacing.sm,

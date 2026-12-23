@@ -159,3 +159,75 @@ export function takeGalleryDirty() {
   galleryDirty = false;
   return was;
 }
+
+// ─── Signed picture links (spec 2026-12-23 §4.7) ─────────────
+// Picture links end after about 10 minutes. When a picture fails to load on a
+// screen that has been open a while, fetch the screen's data again for fresh
+// links. Not again within minAgeMs of the last load, so a picture that is
+// really broken cannot cause a reload loop.
+export function createLinkRefresher({ refresh, minAgeMs = 60 * 1000, now = () => Date.now() }) {
+  let loadedAt = now();
+  let running = false;
+  return {
+    markLoaded() { loadedAt = now(); },
+    onImageError() {
+      if (running || now() - loadedAt < minAgeMs) return false;
+      running = true;
+      Promise.resolve()
+        .then(refresh)
+        .catch(() => {})
+        .then(() => { running = false; loadedAt = now(); });
+      return true;
+    },
+  };
+}
+
+export const VIDEO_NOT_AVAILABLE = 'Video not available';
+
+// Share gave nothing back: the reason in plain words.
+export function shareEmptyCopy({ videoUnavailable, many } = {}) {
+  if (videoUnavailable) {
+    return {
+      title: 'Video not ready',
+      message: many
+        ? "These videos aren't ready to send yet. Try again in a few minutes, or send a photo."
+        : "This video isn't ready to send yet. Try again in a few minutes, or send a photo.",
+    };
+  }
+  return { title: 'Nothing to share', message: many ? 'These designs have no photo yet.' : 'This design has no photo yet.' };
+}
+
+// ─── View log (owner) ────────────────────────────────────────
+const VIEW_ACTION_LABELS = {
+  open: 'Opened',
+  share: 'Shared',
+  show_customer: 'Showed a customer',
+  original: 'Downloaded the original',
+  screenshot: 'Took a screenshot',
+};
+export function viewActionLabel(action) {
+  return VIEW_ACTION_LABELS[action] || String(action || '');
+}
+
+// ─── Who can see the gallery (owner setting gallery_roles) ───
+export const GALLERY_ROLE_CHOICES = [
+  { role: 'manager', label: 'Managers' },
+  { role: 'counter_staff', label: 'Counter staff' },
+  { role: 'employee', label: 'Employees' },
+  { role: 'florist_staff', label: 'Florists' },
+];
+export const DEFAULT_GALLERY_ROLES = 'manager,counter_staff,employee';
+
+// The setting's value -> list of ticked roles. Not set yet = the default.
+export function parseGalleryRoles(value) {
+  const raw = value === undefined || value === null ? DEFAULT_GALLERY_ROLES : String(value);
+  const picked = raw.split(',').map((r) => r.trim()).filter(Boolean);
+  return GALLERY_ROLE_CHOICES.map((c) => c.role).filter((r) => picked.includes(r));
+}
+
+// Tick or untick one role; the answer is the value to save.
+export function toggleGalleryRole(value, role) {
+  const list = parseGalleryRoles(value);
+  const next = list.includes(role) ? list.filter((r) => r !== role) : [...list, role];
+  return GALLERY_ROLE_CHOICES.map((c) => c.role).filter((r) => next.includes(r)).join(',');
+}

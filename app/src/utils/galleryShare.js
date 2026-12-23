@@ -92,19 +92,23 @@ export async function shareOneNative(item) {
 
 const withOrigin = (list, origin) => (list || []).map((d) => ({ ...d, url: /^https?:/i.test(d.url) ? d.url : `${origin}${d.url}` }));
 
-// Web first tap: ask the server for stamped copies and fetch them. Returns { items, files }.
+// Web first tap: ask the server for stamped copies and fetch them.
+// Returns { items, files, videoUnavailable } — videoUnavailable: a video was
+// left out because its watermarked copy is not ready (never the clean one).
 export async function prepareWebByIds(api, ids, origin) {
   const res = await api.galleryShare(ids);
   const items = withOrigin(res.data, origin);
   const files = items.length ? await prepareShare(items, { fetchFile: fetchAsFile }) : [];
-  return { items, files };
+  return { items, files, videoUnavailable: !!res.video_unavailable };
 }
 
 // Native: share one design at a time.
 export async function shareNativeByIds(api, ids, origin, onProgress) {
   const res = await api.galleryShare(ids);
   const items = withOrigin(res.data, origin);
-  if (items.length === 0) return { shared: 0, downloaded: 0, cancelled: false, empty: true };
-  return shareDesigns(items, { platform: 'native', share: shareOneNative, onProgress });
+  const videoUnavailable = !!res.video_unavailable;
+  if (items.length === 0) return { shared: 0, downloaded: 0, cancelled: false, empty: true, videoUnavailable };
+  const out = await shareDesigns(items, { platform: 'native', share: shareOneNative, onProgress });
+  return { ...out, videoUnavailable };
 }
 

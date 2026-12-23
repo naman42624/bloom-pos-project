@@ -19,7 +19,9 @@ import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
   GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, NO_MATCH_COPY,
   emptyCopy, viewLinkHint, archiveConfirm, deleteForeverConfirm, freedCopy,
+  createLinkRefresher, shareEmptyCopy,
 } from '../utils/gallery';
+import useGalleryCaptureGuard from '../hooks/useGalleryCaptureGuard';
 
 const PAGE = 40;
 const MAX_WIDTH = 800;
@@ -90,6 +92,7 @@ export default function GalleryScreen({ navigation, route }) {
 
   const pageRef = useRef(1);
   const reqRef = useRef(0);
+  const refresherRef = useRef(null);
 
   // "Tag them now" from the Upload screen opens the To tag filter (owner and manager only).
   const toTagParam = route && route.params && route.params.toTag;
@@ -121,6 +124,7 @@ export default function GalleryScreen({ navigation, route }) {
     try {
       const res = await api.galleryDesigns({ ...params, page });
       if (mine !== reqRef.current) return;
+      if (page === 1 && refresherRef.current) refresherRef.current.markLoaded();
       const rows = res.data || [];
       pageRef.current = page;
       setItems((prev) => {
@@ -142,6 +146,29 @@ export default function GalleryScreen({ navigation, route }) {
       if (mine === reqRef.current) { setLoading(false); setLoadingMore(false); setRefreshing(false); }
     }
   }, [params]);
+
+  // Picture links end after about 10 minutes. When a tile picture stops
+  // loading, fetch the pages already shown again for fresh links, keeping
+  // the list and scroll where they are. Dropped if a new search starts.
+  const refreshLinks = useCallback(async () => {
+    const mine = reqRef.current;
+    const rows = [];
+    for (let page = 1; page <= pageRef.current; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await api.galleryDesigns({ ...params, page });
+      if (mine !== reqRef.current) return;
+      rows.push(...(res.data || []));
+    }
+    const seen = new Set();
+    setItems(rows.filter((d) => !seen.has(d.id) && seen.add(d.id)));
+  }, [params]);
+  const refreshRef = useRef(refreshLinks);
+  refreshRef.current = refreshLinks;
+  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => refreshRef.current() });
+  const onImageError = useCallback(() => { refresherRef.current.onImageError(); }, []);
+
+  // Android: no screenshots of the gallery (no design is open here to log on iPhone).
+  useGalleryCaptureGuard(null);
 
   // Load page 1 on first mount and whenever a filter changes.
   useEffect(() => { load(1); }, [load]);
@@ -191,12 +218,16 @@ export default function GalleryScreen({ navigation, route }) {
     try {
       if (Platform.OS === 'web') {
         const r = await prepareWebByIds(api, [...selected], getApiOrigin());
-        if (r.items.length === 0) showAlert('Nothing to share', 'These designs have no photo yet.');
-        else setReady(r);
+        if (r.items.length === 0) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable, many: selected.size > 1 });
+          showAlert(c.title, c.message);
+        } else setReady(r);
       } else {
         const r = await shareNativeByIds(api, [...selected], getApiOrigin(), (i, n) => setWorking(`Share ${i} of ${n}`));
-        if (r.empty) showAlert('Nothing to share', 'These designs have no photo yet.');
-        else if (!r.cancelled) exitSelect();
+        if (r.empty) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable, many: selected.size > 1 });
+          showAlert(c.title, c.message);
+        } else if (!r.cancelled) exitSelect();
       }
     } catch (e) {
       showAlert("Couldn't get the photos ready", 'Check the connection and tap Share again.');
@@ -366,7 +397,7 @@ export default function GalleryScreen({ navigation, route }) {
         accessibilityLabel={`Design ${item.code}${item.is_best ? ', best' : ''}`}
         style={[styles.tile, { width: colWidth, height: colWidth }, on && styles.tileOn]}
       >
-        {thumb ? <Image source={{ uri: thumb }} style={styles.tileImg} resizeMode="cover" /> : <View style={[styles.tileImg, { backgroundColor: Colors.surfaceAlt }]} />}
+        {thumb ? <Image source={{ uri: thumb }} style={styles.tileImg} resizeMode="cover" onError={onImageError} /> : <View style={[styles.tileImg, { backgroundColor: Colors.surfaceAlt }]} />}
         <View style={styles.codeBadge}><Text style={styles.codeText}>{item.code}</Text></View>
         {item.is_best ? <View style={styles.starBadge}><Ionicons name="star" size={14} color={Colors.warning} /></View> : null}
         <View style={styles.metaRow}>

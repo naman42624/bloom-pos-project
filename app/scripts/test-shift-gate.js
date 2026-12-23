@@ -176,6 +176,101 @@ atest('deviceHeaders carries the shop key once set, and drops it when cleared', 
   assert.strictEqual(await d.createDeviceIdentity({ plain, isPhone: false }).getShopDeviceKey(), null);
 });
 
+
+// ─── Task 9: shop device, code tile, Shift pass settings ─────
+const gal = loadModule(path.join(__dirname, '../src/utils/gallery.js'));
+
+test('exact copy for the shift pass switch and the Wi-Fi note', () => {
+  assert.strictEqual(g.NEED_SHOP_DEVICE, "Approve the counter computer as a shop device first, or staff can't start a shift.");
+  assert.strictEqual(g.WIFI_CHECK_OFF_NOTE, 'If this is off, anyone with a started shift can work from anywhere until closing.');
+  assert.strictEqual(g.CODE_REFRESH_MS, 5000);
+  assert.strictEqual(g.SHOP_PING_MS, 300000);
+});
+test('shift pass can be turned on only with a shop device for this shop', () => {
+  const devices = [{ id: 1, location_id: 4 }, { id: 2, location_id: '7' }];
+  assert.strictEqual(g.hasShopDeviceFor(devices, 4), true);
+  assert.strictEqual(g.hasShopDeviceFor(devices, '7'), true);
+  assert.strictEqual(g.hasShopDeviceFor(devices, 5), false);
+  assert.strictEqual(g.hasShopDeviceFor([], 4), false);
+  assert.strictEqual(g.hasShopDeviceFor(null, 4), false);
+  assert.strictEqual(g.hasShopDeviceFor(devices, null), false);
+});
+test('code is shown as two groups of three', () => {
+  assert.strictEqual(g.formatShiftCode('012345'), '012 345');
+  assert.strictEqual(g.formatShiftCode('12345'), '12345');
+  assert.strictEqual(g.formatShiftCode(null), '');
+});
+test('seconds left count down locally and never go below 0 or above 30', () => {
+  assert.strictEqual(g.secondsLeftNow(20, 1000, 1000), 20);
+  assert.strictEqual(g.secondsLeftNow(20, 1000, 4999), 17);
+  assert.strictEqual(g.secondsLeftNow(3, 0, 9000), 0);
+  assert.strictEqual(g.secondsLeftNow(99, 0, 0), 30);
+  assert.strictEqual(g.secondsLeftNow(10, 5000, 1000), 10, 'clock going back');
+  assert.strictEqual(g.secondsLeftNow('x', 0, 0), 0);
+  assert.strictEqual(g.secondsLeftLabel(1), 'New code in 1 second');
+  assert.strictEqual(g.secondsLeftLabel(12), 'New code in 12 seconds');
+});
+test('code tile problems are plain and say what to do', () => {
+  assert.ok(/no longer a shop device/.test(g.shiftCodeProblem({ status: 401 })));
+  assert.ok(/Settings → Shift pass/.test(g.shiftCodeProblem({ status: 401 })));
+  assert.strictEqual(g.shiftCodeProblem({ status: 0 }), "Can't reach the shop server. Check the internet.");
+  assert.strictEqual(g.shiftCodeProblem({ status: 500, message: 'Try again.' }), 'Try again.');
+  assert.ok(g.shiftCodeProblem(null));
+});
+test('last seen label', () => {
+  assert.strictEqual(g.lastSeenLabel(null, () => 'x'), 'Not seen yet');
+  assert.strictEqual(g.lastSeenLabel('2026-12-24T10:00:00Z', () => '24 Dec, 3:30 pm'), 'Last seen 24 Dec, 3:30 pm');
+});
+
+// ─── Task 9: gallery helpers ─────────────────────────────────
+test('gallery role ticks: default when unset, canonical order, toggle', () => {
+  assert.deepStrictEqual(gal.parseGalleryRoles(undefined), ['manager', 'counter_staff', 'employee']);
+  assert.deepStrictEqual(gal.parseGalleryRoles(''), [], 'owner unticked everyone');
+  assert.deepStrictEqual(gal.parseGalleryRoles('florist_staff, manager,bogus'), ['manager', 'florist_staff']);
+  assert.strictEqual(gal.toggleGalleryRole('manager,counter_staff,employee', 'florist_staff'), 'manager,counter_staff,employee,florist_staff');
+  assert.strictEqual(gal.toggleGalleryRole('florist_staff,manager', 'manager'), 'florist_staff');
+  assert.strictEqual(gal.toggleGalleryRole(undefined, 'employee'), 'manager,counter_staff');
+});
+test('view log action labels', () => {
+  assert.strictEqual(gal.viewActionLabel('open'), 'Opened');
+  assert.strictEqual(gal.viewActionLabel('screenshot'), 'Took a screenshot');
+  assert.strictEqual(gal.viewActionLabel('original'), 'Downloaded the original');
+  assert.strictEqual(gal.viewActionLabel('show_customer'), 'Showed a customer');
+  assert.strictEqual(gal.viewActionLabel('share'), 'Shared');
+});
+test('empty share says why: video not ready, or no photo', () => {
+  assert.strictEqual(gal.shareEmptyCopy({ videoUnavailable: true }).title, 'Video not ready');
+  assert.ok(/This video isn't ready/.test(gal.shareEmptyCopy({ videoUnavailable: true }).message));
+  assert.ok(/These videos/.test(gal.shareEmptyCopy({ videoUnavailable: true, many: true }).message));
+  assert.deepStrictEqual(gal.shareEmptyCopy({}), { title: 'Nothing to share', message: 'This design has no photo yet.' });
+  assert.strictEqual(gal.VIDEO_NOT_AVAILABLE, 'Video not available');
+});
+asyncTests.push({ name: 'link refresher: reloads once on a failed picture after links age, never in a loop', fn: async () => {
+  let t = 0;
+  let calls = 0;
+  let release;
+  const r = gal.createLinkRefresher({ refresh: () => { calls += 1; return new Promise((res) => { release = res; }); }, minAgeMs: 60000, now: () => t });
+  assert.strictEqual(r.onImageError(), false, 'fresh links: a failure is not expiry');
+  t = 61000;
+  assert.strictEqual(r.onImageError(), true);
+  assert.strictEqual(r.onImageError(), false, 'second failure while reloading');
+  await Promise.resolve();
+  assert.strictEqual(calls, 1);
+  release();
+  await new Promise((res) => setImmediate(res));
+  assert.strictEqual(r.onImageError(), false, 'just reloaded');
+  t = 130000;
+  assert.strictEqual(r.onImageError(), true);
+  await new Promise((res) => setImmediate(res));
+  r.markLoaded();
+  assert.strictEqual(r.onImageError(), false, 'a normal load resets the age');
+  // A failed refresh must not leave it stuck.
+  const bad = gal.createLinkRefresher({ refresh: () => Promise.reject(new Error('x')), minAgeMs: 0, now: () => t });
+  assert.strictEqual(bad.onImageError(), true);
+  await new Promise((res) => setImmediate(res));
+  assert.strictEqual(bad.onImageError(), true);
+} });
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

@@ -11,12 +11,15 @@ import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import {
   canEditGallery, canSellGallery, markGalleryDirty, mediaUrl, formatPriceGuide, TAG_GROUP_LABELS,
   designEditForm, designEditBody, deletePhotoConfirm, deleteForeverConfirm, freedCopy, photoFreedCopy,
+  createLinkRefresher, shareEmptyCopy,
 } from '../utils/gallery';
 import { showAlert, showConfirm } from '../utils/alert';
 import useSubmitGuard from '../hooks/useSubmitGuard';
 import ShareReadySheet from '../components/ShareReadySheet';
 import GalleryTagSheet from '../components/GalleryTagSheet';
 import GalleryLinkSheet from '../components/GalleryLinkSheet';
+import VideoUnavailable from '../components/VideoUnavailable';
+import useGalleryCaptureGuard from '../hooks/useGalleryCaptureGuard';
 import { prepareWebByIds, shareNativeByIds } from '../utils/galleryShare';
 
 const MAX_WIDTH = 800;
@@ -27,15 +30,20 @@ function dayLabel(d) {
   return dt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-function Slide({ item, size }) {
+// Picture links come from the API as they are (signed, about 10 minutes);
+// onImageError asks the screen for fresh ones when one stops loading.
+function Slide({ item, size, onImageError }) {
   const poster = mediaUrl(item.poster_url || item.display_url);
+  if (item.kind === 'video' && !item.video_url) {
+    return <VideoUnavailable poster={poster} style={{ width: size, height: size }} onPosterError={onImageError} />;
+  }
   if (item.kind === 'video') {
     const src = mediaUrl(item.video_url);
     if (Platform.OS === 'web') {
       return (
         <View style={{ width: size, height: size, backgroundColor: Colors.black }}>
           {React.createElement('video', {
-            src, poster, controls: true, playsInline: true, preload: 'metadata',
+            src, poster, controls: true, playsInline: true, preload: 'metadata', onError: onImageError,
             style: { width: '100%', height: '100%', objectFit: 'contain' },
           })}
         </View>
@@ -48,14 +56,14 @@ function Slide({ item, size }) {
         accessibilityLabel="Play video"
         style={{ width: size, height: size, backgroundColor: Colors.black, alignItems: 'center', justifyContent: 'center' }}
       >
-        {poster ? <Image source={{ uri: poster }} style={StyleSheet.absoluteFill} resizeMode="contain" /> : null}
+        {poster ? <Image source={{ uri: poster }} style={StyleSheet.absoluteFill} resizeMode="contain" onError={onImageError} /> : null}
         <Ionicons name="play-circle" size={72} color={Colors.white} />
       </TouchableOpacity>
     );
   }
   return (
     <View style={{ width: size, height: size, backgroundColor: Colors.surfaceAlt }}>
-      <Image source={{ uri: mediaUrl(item.display_url) }} style={{ width: '100%', height: '100%' }} resizeMode="contain" />
+      <Image source={{ uri: mediaUrl(item.display_url) }} style={{ width: '100%', height: '100%' }} resizeMode="contain" onError={onImageError} />
     </View>
   );
 }
@@ -102,10 +110,12 @@ export default function GalleryDesignScreen({ navigation, route }) {
     if (!keepTyping) setForm(designEditForm(data));
   };
 
+  const refresherRef = useRef(null);
   const load = useCallback(async () => {
     setError('');
     try {
       const res = await api.galleryDesign(idOrCode);
+      if (refresherRef.current) refresherRef.current.markLoaded();
       showDesign(res.data);
       setIndex((i) => Math.min(i, Math.max(0, (res.data.media || []).length - 1)));
       navigation.setOptions({ title: res.data.code });
@@ -117,6 +127,15 @@ export default function GalleryDesignScreen({ navigation, route }) {
   }, [idOrCode, navigation]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  // A picture link ran out while the screen was open: fetch fresh links.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => loadRef.current() });
+  const onImageError = useCallback(() => { refresherRef.current.onImageError(); }, []);
+
+  // Android: no screenshots here. iPhone: a screenshot goes in the owner's view log.
+  useGalleryCaptureGuard(design ? design.id : null);
 
   useEffect(() => {
     if (!canEdit) return;
@@ -221,11 +240,16 @@ export default function GalleryDesignScreen({ navigation, route }) {
     try {
       if (Platform.OS === 'web') {
         const r = await prepareWebByIds(api, [design.id], getApiOrigin());
-        if (r.items.length === 0) showAlert('Nothing to share', 'This design has no photo yet.');
-        else setReady(r);
+        if (r.items.length === 0) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable });
+          showAlert(c.title, c.message);
+        } else setReady(r);
       } else {
         const r = await shareNativeByIds(api, [design.id], getApiOrigin());
-        if (r.empty) showAlert('Nothing to share', 'This design has no photo yet.');
+        if (r.empty) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable });
+          showAlert(c.title, c.message);
+        }
       }
     } catch (e) {
       showAlert("Couldn't get the photo ready", 'Check the connection and tap Share again.');
@@ -346,7 +370,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
           pagingEnabled
           showsHorizontalScrollIndicator={false}
           keyExtractor={(m) => String(m.id)}
-          renderItem={({ item }) => <Slide item={item} size={size} />}
+          renderItem={({ item }) => <Slide item={item} size={size} onImageError={onImageError} />}
           onMomentumScrollEnd={(e) => setIndex(Math.round(e.nativeEvent.contentOffset.x / size))}
           getItemLayout={(_d, i) => ({ length: size, offset: size * i, index: i })}
           style={{ height: size }}
@@ -397,6 +421,30 @@ export default function GalleryDesignScreen({ navigation, route }) {
             <TouchableOpacity onPress={deletePhoto} disabled={busy} accessibilityRole="button" accessibilityLabel="Delete photo" style={[styles.deletePhotoBtn, busy && styles.disabled]}>
               <Ionicons name="trash-outline" size={20} color={Colors.error} />
               <Text style={styles.deletePhotoText}>Delete photo</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {isOwner && current && current.hq_url ? (
+            <TouchableOpacity
+              onPress={() => Linking.openURL(mediaUrl(current.hq_url)).catch(() => showAlert("Couldn't open the original", 'Check the connection and try again.'))}
+              accessibilityRole="button"
+              accessibilityLabel="Download original"
+              accessibilityHint="Full quality, no watermark. Only the owner can do this."
+              style={styles.ownerBtn}
+            >
+              <Ionicons name="download-outline" size={20} color={Colors.primary} />
+              <Text style={styles.ownerBtnText}>Download original</Text>
+            </TouchableOpacity>
+          ) : null}
+          {isOwner ? (
+            <TouchableOpacity
+              onPress={() => navigation.navigate('GalleryViews', { designId: design.id, code: design.code })}
+              accessibilityRole="button"
+              accessibilityLabel="Who viewed this design"
+              style={styles.ownerBtn}
+            >
+              <Ionicons name="eye-outline" size={20} color={Colors.primary} />
+              <Text style={styles.ownerBtnText}>Who viewed</Text>
             </TouchableOpacity>
           ) : null}
 
@@ -528,7 +576,7 @@ export default function GalleryDesignScreen({ navigation, route }) {
                       const thumb = mediaUrl(m.thumb_url || m.poster_url || m.display_url);
                       return (
                         <View key={m.id} style={styles.coverItem}>
-                          {thumb ? <Image source={{ uri: thumb }} style={styles.coverThumb} resizeMode="cover" /> : <View style={[styles.coverThumb, { backgroundColor: Colors.surfaceAlt }]} />}
+                          {thumb ? <Image source={{ uri: thumb }} style={styles.coverThumb} resizeMode="cover" onError={onImageError} /> : <View style={[styles.coverThumb, { backgroundColor: Colors.surfaceAlt }]} />}
                           {isCover ? (
                             <View style={styles.coverOn}><Text style={styles.coverOnText}>Cover</Text></View>
                           ) : (
@@ -615,6 +663,8 @@ const styles = StyleSheet.create({
   actionText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   deletePhotoBtn: { marginTop: Spacing.md, minHeight: 48, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.error, paddingHorizontal: Spacing.lg },
   deletePhotoText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.error },
+  ownerBtn: { marginTop: Spacing.sm, minHeight: 48, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, paddingHorizontal: Spacing.lg },
+  ownerBtnText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.primary },
   deleteForeverBtn: { marginTop: Spacing.md, minHeight: 56, flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', justifyContent: 'center', borderRadius: BorderRadius.md, backgroundColor: Colors.error, paddingHorizontal: Spacing.lg },
   primaryBtn: { marginTop: Spacing.lg, minHeight: 56, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.lg },
   primaryText: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.white },

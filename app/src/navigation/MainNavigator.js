@@ -25,6 +25,8 @@ import ProfileScreen from '../screens/ProfileScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import QuickSaleTilesScreen from '../screens/QuickSaleTilesScreen';
 import GallerySettingsScreen from '../screens/GallerySettingsScreen';
+import ShiftPassSettingsScreen from '../screens/ShiftPassSettingsScreen';
+import GalleryViewsScreen from '../screens/GalleryViewsScreen';
 import BillSettingsScreen from '../screens/BillSettingsScreen';
 import ReminderSettingsScreen from '../screens/ReminderSettingsScreen';
 import DataManagementScreen from '../screens/DataManagementScreen';
@@ -227,6 +229,7 @@ function DashboardStack() {
       <Stack.Screen name="Notifications" component={NotificationCenterScreen} options={{ title: 'Notifications' }} />
       <Stack.Screen name="Gallery" component={GalleryScreen} options={{ title: 'Design Gallery' }} />
       <Stack.Screen name="GalleryDesign" component={GalleryDesignScreen} options={{ title: 'Design' }} />
+      <Stack.Screen name="GalleryViews" component={GalleryViewsScreen} options={{ title: 'Who viewed' }} />
       <Stack.Screen name="GalleryUpload" component={GalleryUploadScreen} options={{ title: 'Upload Photos' }} />
       <Stack.Screen name="GalleryLinks" component={GalleryLinksScreen} options={{ title: 'Customer Links' }} />
       <Stack.Screen name="GalleryShow" component={GalleryShowScreen} options={{ headerShown: false, presentation: 'fullScreenModal' }} />
@@ -399,6 +402,7 @@ function ProfileStack() {
       <Stack.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
       <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
+      <Stack.Screen name="ShiftPassSettings" component={ShiftPassSettingsScreen} options={{ title: 'Shift pass' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="ExpenseItem" component={ExpenseItemScreen} options={{ title: 'Expense item' }} />
@@ -643,6 +647,7 @@ function MoreStack() {
       <Stack.Screen name="PasteWords" component={PasteWordsScreen} options={{ title: 'WhatsApp order words' }} />
       <Stack.Screen name="QuickSaleTiles" component={QuickSaleTilesScreen} options={{ title: 'Quick sale buttons' }} />
       <Stack.Screen name="GallerySettings" component={GallerySettingsScreen} options={{ title: 'Gallery' }} />
+      <Stack.Screen name="ShiftPassSettings" component={ShiftPassSettingsScreen} options={{ title: 'Shift pass' }} />
       <Stack.Screen name="BillSettings" component={BillSettingsScreen} options={{ title: 'Bill and GST' }} />
       <Stack.Screen name="ReminderSettings" component={ReminderSettingsScreen} options={{ title: 'Customer reminders' }} />
       <Stack.Screen name="DataManagement" component={DataManagementScreen} options={{ title: 'Data Management' }} />

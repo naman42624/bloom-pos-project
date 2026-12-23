@@ -55,3 +55,52 @@ export function shiftEndedLine(status, formatTime) {
 export function showWifiManagerHint(failedTries) {
   return Number(failedTries) >= WIFI_TRIES_BEFORE_MANAGER_HINT;
 }
+
+// ─── Shop device, Start shift code, Shift pass settings (Task 9) ─────────
+
+// Exact copy (plan Task 9). Do not reword.
+export const NEED_SHOP_DEVICE = "Approve the counter computer as a shop device first, or staff can't start a shift.";
+export const WIFI_CHECK_OFF_NOTE = 'If this is off, anyone with a started shift can work from anywhere until closing.';
+
+export const CODE_REFRESH_MS = 5000;
+export const SHOP_PING_MS = 5 * 60 * 1000;
+
+// "Shift pass required" may be turned on only when the shop has a shop device.
+export function hasShopDeviceFor(devices, locationId) {
+  if (!locationId || !Array.isArray(devices)) return false;
+  return devices.some((d) => d && Number(d.location_id) === Number(locationId));
+}
+
+// "123 456": easier to read from across the counter.
+export function formatShiftCode(code) {
+  const s = String(code == null ? '' : code);
+  return /^\d{6}$/.test(s) ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
+}
+
+// Seconds the code on screen has left, counted down locally between fetches.
+export function secondsLeftNow(secondsLeft, fetchedAtMs, nowMs) {
+  const left = Number(secondsLeft);
+  if (!Number.isFinite(left)) return 0;
+  const gone = Math.floor(Math.max(0, Number(nowMs) - Number(fetchedAtMs)) / 1000);
+  return Math.max(0, Math.min(30, left - gone));
+}
+
+export function secondsLeftLabel(seconds) {
+  const n = Math.max(0, Math.floor(Number(seconds) || 0));
+  return n === 1 ? 'New code in 1 second' : `New code in ${n} seconds`;
+}
+
+// What the code tile says when it can't get a code.
+export function shiftCodeProblem(error) {
+  const status = error && Number(error.status);
+  if (status === 401) return 'This device is no longer a shop device. Ask the owner or manager to approve it again in Settings → Shift pass.';
+  if (status === 0) return "Can't reach the shop server. Check the internet.";
+  return (error && error.message) || "Couldn't get the code. It will try again by itself.";
+}
+
+// "2 Jan, 9:41 am" style; formatTime is passed in (time zone lives in the app).
+export function lastSeenLabel(iso, formatTime) {
+  if (!iso) return 'Not seen yet';
+  const t = formatTime(iso);
+  return t ? `Last seen ${t}` : 'Not seen yet';
+}

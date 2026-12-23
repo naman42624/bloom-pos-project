@@ -340,6 +340,22 @@ export default function SettingsScreen() {
             </TouchableOpacity>
           )}
 
+          {/* ─── Shift pass (Owner and manager): shop devices, who is on shift; switches are owner-only ─── */}
+          {(isOwner || user?.role === 'manager') && (
+            <TouchableOpacity
+              style={[styles.settingRow, { flexDirection: 'row', alignItems: 'center', minHeight: 56 }]}
+              onPress={() => navigation.navigate('ShiftPassSettings')}
+              accessibilityRole="button"
+              accessibilityLabel="Shift pass"
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Shift pass</Text>
+                <Text style={styles.settingDesc}>The counter computer, who is on shift now, and whether staff can work only at the shop</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={22} color={Colors.textSecondary} />
+            </TouchableOpacity>
+          )}
+
           {/* ─── WhatsApp order words (Owner and manager): how pasted messages are read ─── */}
           {(isOwner || user?.role === 'manager') && (
             <TouchableOpacity

@@ -4,8 +4,10 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { mediaUrl } from '../utils/gallery';
+import { mediaUrl, createLinkRefresher } from '../utils/gallery';
 import api from '../services/api';
+import VideoUnavailable from '../components/VideoUnavailable';
+import useGalleryCaptureGuard from '../hooks/useGalleryCaptureGuard';
 
 const MAX_SHOW = 60;
 const TOO_MANY = 'Pick up to 60 designs to show.';
@@ -17,9 +19,11 @@ function toSlides(designs) {
   (designs || []).forEach((d) => {
     (d.media || []).forEach((m) => {
       if (m.kind === 'video') {
-        if (m.video_url) out.push({ code: d.code, kind: 'video', url: m.video_url, poster: m.poster_url || m.display_url || null });
+        // No watermarked copy yet: the poster with "Video not available".
+        if (m.video_url) out.push({ designId: d.id, code: d.code, kind: 'video', url: m.video_url, poster: m.poster_url || m.display_url || null });
+        else if (m.poster_url || m.display_url) out.push({ designId: d.id, code: d.code, kind: 'video_unavailable', url: null, poster: m.poster_url || m.display_url });
       } else if (m.display_url) {
-        out.push({ code: d.code, kind: 'photo', url: m.display_url, poster: null });
+        out.push({ designId: d.id, code: d.code, kind: 'photo', url: m.display_url, poster: null });
       }
     });
   });
@@ -38,22 +42,35 @@ export default function GalleryShowScreen({ navigation, route }) {
   const [index, setIndex] = useState(0);
   const listRef = useRef(null);
 
-  const load = useCallback(async () => {
+  const refresherRef = useRef(null);
+  // quiet: fresh picture links for the same slides (a link ran out while the
+  // customer was looking), keeping the slide on screen.
+  const load = useCallback(async (quiet) => {
     if (idsKey && idsKey.split(',').length > MAX_SHOW) { setItems([]); setStatus('toomany'); return; }
-    setStatus('loading');
+    if (!quiet) setStatus('loading');
     try {
       const res = await api.galleryCustomerView(idsKey ? idsKey.split(',').map(Number) : []);
       const slides = toSlides(res && res.designs);
+      if (refresherRef.current) refresherRef.current.markLoaded();
       setItems(slides);
-      setIndex(0);
+      if (!quiet) setIndex(0);
+      else setIndex((i) => Math.min(i, Math.max(0, slides.length - 1)));
       setStatus(slides.length ? 'ready' : 'empty');
     } catch (_e) {
+      if (quiet) return;
       setItems([]);
       setStatus('error');
     }
   }, [idsKey]);
 
   useEffect(() => { load(); }, [load]);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => loadRef.current(true) });
+  const onImageError = useCallback(() => { refresherRef.current.onImageError(); }, []);
+
+  // Android: no screenshots. iPhone: a screenshot is logged against the design on screen.
+  useGalleryCaptureGuard(items[index] ? items[index].designId : null);
 
   const goTo = (i) => {
     if (i < 0 || i >= items.length) return;
@@ -65,18 +82,20 @@ export default function GalleryShowScreen({ navigation, route }) {
     const poster = mediaUrl(item.poster);
     return (
       <View style={{ width, height }}>
-        {item.kind === 'video' ? (
+        {item.kind === 'video_unavailable' ? (
+          <VideoUnavailable poster={poster} style={styles.fill} onPosterError={onImageError} />
+        ) : item.kind === 'video' ? (
           Platform.OS === 'web' ? React.createElement('video', {
-            src: mediaUrl(item.url), poster: poster || undefined, controls: true, playsInline: true, preload: 'metadata',
+            src: mediaUrl(item.url), poster: poster || undefined, controls: true, playsInline: true, preload: 'metadata', onError: onImageError,
             style: { width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000' },
           }) : (
             <TouchableOpacity onPress={() => Linking.openURL(mediaUrl(item.url))} accessibilityRole="button" accessibilityLabel={`Play video ${item.code}`} style={styles.fill}>
-              {poster ? <Image source={{ uri: poster }} style={StyleSheet.absoluteFill} resizeMode="contain" /> : null}
+              {poster ? <Image source={{ uri: poster }} style={StyleSheet.absoluteFill} resizeMode="contain" onError={onImageError} /> : null}
               <Ionicons name="play-circle" size={96} color={Colors.white} />
             </TouchableOpacity>
           )
         ) : (
-          <Image source={{ uri: mediaUrl(item.url) }} style={styles.fill} resizeMode="contain" accessibilityLabel={`Design ${item.code}`} />
+          <Image source={{ uri: mediaUrl(item.url) }} style={styles.fill} resizeMode="contain" accessibilityLabel={`Design ${item.code}`} onError={onImageError} />
         )}
         <View style={styles.codeWrap} pointerEvents="none">
           <Text style={styles.code}>{item.code}</Text>
@@ -119,7 +138,7 @@ export default function GalleryShowScreen({ navigation, route }) {
           {status === 'error' ? (
             <>
               <Text style={styles.message} accessibilityLiveRegion="polite">{LOAD_ERROR}</Text>
-              <TouchableOpacity onPress={load} accessibilityRole="button" accessibilityLabel="Try again" style={styles.retry}>
+              <TouchableOpacity onPress={() => load()} accessibilityRole="button" accessibilityLabel="Try again" style={styles.retry}>
                 <Text style={styles.doneText}>Try again</Text>
               </TouchableOpacity>
             </>

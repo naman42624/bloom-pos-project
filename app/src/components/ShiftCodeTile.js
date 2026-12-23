@@ -1,0 +1,164 @@
+// The rotating Start shift code (spec 2026-12-23 §4.2, §4.3). Staff scan the
+// QR (or type the 6 digits) from their own phone to start a shift.
+//
+// On an approved shop device the tile asks with the device key only, so it
+// works on the lock screen and even when nobody is signed in. An owner or
+// manager without a key can show a shop's code with their sign-in (pass
+// locationId), for when the counter computer is off (spec §5 case 12).
+//
+// ShopDevicePing keeps the shop's internet address fresh while someone is
+// signed in on a shop device (spec §9 item 6).
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { View, Text, StyleSheet, Image, Platform, AppState, ActivityIndicator } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import api from '../services/api';
+import { getShopDeviceKey } from '../utils/deviceIdentity';
+import {
+  CODE_REFRESH_MS, SHOP_PING_MS, formatShiftCode, secondsLeftNow, secondsLeftLabel, shiftCodeProblem,
+} from '../utils/shiftGate';
+import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
+
+function QrPicture({ svg, size }) {
+  if (!svg) return <View style={{ width: size, height: size }} />;
+  if (Platform.OS === 'web') {
+    return (
+      <Image
+        source={{ uri: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` }}
+        style={{ width: size, height: size }}
+        accessibilityLabel="Start shift QR code"
+      />
+    );
+  }
+  // eslint-disable-next-line global-require
+  const { SvgXml } = require('react-native-svg');
+  return <SvgXml xml={svg} width={size} height={size} accessibilityLabel="Start shift QR code" />;
+}
+
+// Is the app on screen? A hidden tab or a phone in the pocket stops asking.
+function useAppActive() {
+  const [active, setActive] = useState(AppState.currentState !== 'background');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (s) => setActive(s !== 'background'));
+    return () => sub.remove();
+  }, []);
+  return active;
+}
+
+// mode 'device': only on a device that holds a shop key (renders nothing
+// elsewhere). mode 'manager': the signed-in owner/manager's view of a shop.
+export default function ShiftCodeTile({ mode = 'device', locationId = null, paused = false, qrSize = 180, style }) {
+  const [hasKey, setHasKey] = useState(mode === 'manager' ? true : null);
+  const [code, setCode] = useState(null); // { code, qr_svg, seconds_left, fetchedAt }
+  const [problem, setProblem] = useState('');
+  const [now, setNow] = useState(Date.now());
+  const active = useAppActive();
+  const inFlight = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
+
+  // The key is kept in memory after the first read, so looking again is
+  // cheap: a device approved (or removed) in Settings shows (or hides) the
+  // tile within a few seconds without a reload.
+  useEffect(() => {
+    if (mode === 'manager') return undefined;
+    const look = () => getShopDeviceKey()
+      .then((k) => { if (alive.current) setHasKey(!!k); })
+      .catch(() => { if (alive.current) setHasKey(false); });
+    look();
+    const t = setInterval(look, CODE_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [mode]);
+
+  const fetchCode = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    try {
+      const res = mode === 'manager' ? await api.shiftCode({ locationId }) : await api.shiftCode({ keyOnly: true });
+      if (!alive.current) return;
+      setCode({ code: res.code, qr_svg: res.qr_svg, seconds_left: res.seconds_left, fetchedAt: Date.now() });
+      setProblem('');
+    } catch (e) {
+      if (!alive.current) return;
+      setProblem(shiftCodeProblem(e));
+      if (e && Number(e.status) === 401) setCode(null);
+    } finally {
+      inFlight.current = false;
+    }
+  }, [mode, locationId]);
+
+  const running = !!hasKey && active && !paused && (mode !== 'manager' || !!locationId);
+
+  // Ask every 5 s; count the seconds down in between.
+  useEffect(() => {
+    if (!running) return undefined;
+    fetchCode();
+    const poll = setInterval(fetchCode, CODE_REFRESH_MS);
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => { clearInterval(poll); clearInterval(tick); };
+  }, [running, fetchCode]);
+
+  const left = code ? secondsLeftNow(code.seconds_left, code.fetchedAt, now) : 0;
+  // The code just changed: get the new one at once rather than up to 5 s late.
+  useEffect(() => {
+    if (running && code && left === 0) fetchCode();
+  }, [running, code, left, fetchCode]);
+
+  if (!hasKey) return null;
+
+  return (
+    <View style={[styles.card, style]} accessibilityRole="summary">
+      <View style={styles.titleRow}>
+        <Ionicons name="qr-code-outline" size={22} color={Colors.primary} />
+        <Text style={styles.title}>Start shift code</Text>
+      </View>
+      <Text style={styles.hint}>On your own phone: tap Start shift, then scan this.</Text>
+      {code ? (
+        <>
+          <View style={styles.qrBox}>
+            <QrPicture svg={code.qr_svg} size={qrSize} />
+          </View>
+          <Text style={styles.code} accessibilityLabel={`Code ${String(code.code).split('').join(' ')}`} selectable={false}>
+            {formatShiftCode(code.code)}
+          </Text>
+          <Text style={styles.timer} accessibilityLiveRegion="none">{secondsLeftLabel(left)}</Text>
+        </>
+      ) : !problem ? (
+        <ActivityIndicator color={Colors.primary} style={{ marginVertical: Spacing.lg }} accessibilityLabel="Getting the code" />
+      ) : null}
+      {problem ? <Text style={styles.problem} accessibilityLiveRegion="polite">{problem}</Text> : null}
+    </View>
+  );
+}
+
+// Signed in on a shop device: GET /shift/ping every 5 minutes.
+export function ShopDevicePing() {
+  useEffect(() => {
+    let timer = null;
+    let stopped = false;
+    getShopDeviceKey().then((key) => {
+      if (!key || stopped) return;
+      const ping = () => { api.shiftPing().catch(() => {}); };
+      ping();
+      timer = setInterval(ping, SHOP_PING_MS);
+    }).catch(() => {});
+    return () => { stopped = true; if (timer) clearInterval(timer); };
+  }, []);
+  return null;
+}
+
+const styles = StyleSheet.create({
+  card: {
+    backgroundColor: Colors.surface, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: Colors.border,
+    padding: Spacing.md, alignItems: 'center', width: '100%', maxWidth: 480, alignSelf: 'center',
+  },
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  title: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.text },
+  hint: { fontSize: FontSize.md, color: Colors.textSecondary, textAlign: 'center', marginTop: Spacing.xs },
+  qrBox: { marginTop: Spacing.md, padding: Spacing.sm, backgroundColor: Colors.white, borderRadius: BorderRadius.md },
+  code: {
+    fontSize: 52, fontWeight: '800', color: Colors.text, letterSpacing: 4, marginTop: Spacing.sm,
+    fontVariant: ['tabular-nums'], textAlign: 'center',
+  },
+  timer: { fontSize: FontSize.md, color: Colors.textSecondary, fontVariant: ['tabular-nums'] },
+  problem: { fontSize: FontSize.md, color: Colors.danger, textAlign: 'center', marginTop: Spacing.sm },
+});
