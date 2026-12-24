@@ -309,8 +309,12 @@ check('rider petrol item flag', async () => {
   eq(typed.body.message, copy, 'copy');
   const picked = await api('POST', '/expenses', c.counter, { ...base, item_id: item.id, given_to_user_id: c.rider });
   eq(picked.status, 201, 'picked rider ' + JSON.stringify(picked.body));
+  // Fix 2026-12-22: nobody picked is refused; "Not for a rider" saves.
   const nameless = await api('POST', '/expenses', c.counter, { ...base, item_id: item.id });
-  eq(nameless.status, 201, 'no one named is not refused ' + JSON.stringify(nameless.body));
+  eq(nameless.status, 400, 'no one named is refused ' + JSON.stringify(nameless.body));
+  eq(nameless.body.message, 'Pick the rider who got the petrol — or tap Not for a rider.', 'nameless copy');
+  const notRider = await api('POST', '/expenses', c.counter, { ...base, item_id: item.id, not_for_rider: true });
+  eq(notRider.status, 201, 'not for a rider saves ' + JSON.stringify(notRider.body));
   const other = await api('POST', '/expenses', c.counter, { ...base, item_id: plain.id, given_to_name: 'Some Person' });
   eq(other.status, 201, 'other item with a typed name ' + JSON.stringify(other.body));
   const move = await api('PUT', `/expenses/${other.body.data.id}`, c.owner, { item_id: item.id });

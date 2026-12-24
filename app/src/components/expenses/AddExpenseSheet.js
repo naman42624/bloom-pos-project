@@ -59,6 +59,7 @@ import MoneyToStaffForm from './MoneyToStaffForm';
 import OldExpenseAdvanceSheet from './OldExpenseAdvanceSheet';
 import { canMarkSalaryAdvance, canChangeAdvancePerson } from '../../utils/oldExpenseAdvance';
 import { moneyLinksFor, heldBy, isBackHint } from '../../utils/staffMoney';
+import { petrolAsk, petrolWhoError, petrolDefaultRider, fuelNotCounted } from '../../utils/riderKm';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 
 export const EXPENSE_CATEGORIES = [
@@ -180,6 +181,11 @@ function SheetBody({
   const [isReturn, setIsReturn] = useState(!!start.is_return);
   const [givenTo, setGivenTo] = useState(startGivenTo);
   const [givenToTouched, setGivenToTouched] = useState(false);
+  // Rider petrol (fix 2026-12-22): the riders here, and "Not for a rider".
+  const [riders, setRiders] = useState([]);
+  const [notForRider, setNotForRider] = useState(false);
+  const scrollRef = useRef(null);
+  const riderY = useRef(0);
   const [note, setNote] = useState(expense?.note || '');
   const [photo, setPhoto] = useState(null); // a newly picked local asset
   const [photoUrl, setPhotoUrl] = useState(expense?.photo_url || null); // already saved
@@ -277,6 +283,13 @@ function SheetBody({
   }, [locationId]);
 
   useEffect(() => {
+    if (!locationId || editing || !canGive) return;
+    api.getKmRiders(locationId)
+      .then((res) => setRiders((res.data || []).filter((r) => r.is_active !== false)))
+      .catch(() => setRiders([]));
+  }, [locationId]);
+
+  useEffect(() => {
     const q = name.trim();
     if (!showTyped || !q || !locationId) {
       // A reply still on its way must not change the item any more.
@@ -296,7 +309,7 @@ function SheetBody({
           setTypedFor(q);
           // Typed the exact name of a known item: use it, no kind to pick.
           const exact = rows.find((r) => nameKey(r.name) === nameKey(q));
-          if (exact) setItem((cur) => (cur && cur.id === exact.id ? cur : { id: exact.id, name: exact.name, category: exact.category }));
+          if (exact) setItem((cur) => (cur && cur.id === exact.id ? cur : { id: exact.id, name: exact.name, category: exact.category, is_rider_petrol: !!exact.is_rider_petrol }));
         })
         .catch(() => { if (id === reqId.current) setTyped([]); });
     }, 250);
@@ -307,7 +320,7 @@ function SheetBody({
     reqId.current += 1; // a slower type-ahead reply must not replace this pick
     const d = pickDefaults(s, { userId: user?.id });
     setName(s.name);
-    setItem({ id: s.id, name: s.name, category: s.category });
+    setItem({ id: s.id, name: s.name, category: s.category, is_rider_petrol: !!s.is_rider_petrol });
     setCategory(s.category);
     setKindChosen(false);
     if (d.amount) setAmount(String(d.amount));
@@ -320,8 +333,10 @@ function SheetBody({
     }
     // A change keeps the row's own Given to (controller ruling, fix round 1).
     if (!editing) {
-      setGivenTo(d.givenTo);
+      // Rider petrol: the rider who got it last (riders need not be clocked in).
+      setGivenTo(s.is_rider_petrol ? petrolDefaultRider(s.last_given_to, riders) : d.givenTo);
       setGivenToTouched(true);
+      setNotForRider(false);
     }
     setShowTyped(false);
     setErrors({});
@@ -444,12 +459,54 @@ function SheetBody({
   const amt = parseFloat(amount);
   const amountOk = Number.isFinite(amt) && amt > 0;
 
+  // Rider petrol by shop cash or UPI asks which rider got it, so it counts
+  // against their km (fix 2026-12-22).
+  const isRiderPetrol = !!(item && item.is_rider_petrol);
+  const askRider = !isSalary && petrolAsk({ isRiderPetrol, method: paymentMethod, isReturn, editing });
+  const fuelLine = !isSalary && !isReturn ? fuelNotCounted({ name, isRiderPetrol, givenTo, riders }) : null;
+  const pickRider = (r) => {
+    setGivenTo({ user_id: Number(r.id), name: r.name });
+    setGivenToTouched(true);
+    setNotForRider(false);
+    setErrors((e) => ({ ...e, rider: undefined }));
+  };
+  const pickNotForRider = () => {
+    setGivenTo(null);
+    setGivenToTouched(true);
+    setNotForRider(true);
+    setErrors((e) => ({ ...e, rider: undefined }));
+  };
+  // "Use Petrol": the item marked Rider petrol, keeping amount and person.
+  const usePetrolItem = async () => {
+    const known = suggestItems.concat(typed).find((r) => r.is_rider_petrol);
+    let row = known;
+    if (!row) {
+      try {
+        const res = await api.getExpenseSuggestions({ location_id: locationId, q: 'petrol' });
+        row = (res.data || []).find((r) => r.is_rider_petrol);
+      } catch { row = null; }
+    }
+    if (!row) { appAlert('No Petrol item yet', 'Ask the owner to mark the Petrol item as Rider petrol.'); return; }
+    reqId.current += 1;
+    setName(row.name);
+    setItem({ id: row.id, name: row.name, category: row.category, is_rider_petrol: true });
+    setCategory(row.category);
+    setKindChosen(false);
+    setShowTyped(false);
+  };
+
   const validate = () => {
     const e = {};
     if (!name.trim()) e.name = 'Type what this was for, like Petrol.';
     if (!amountOk) e.amount = 'Type how much was paid.';
     if (needsKind && !effectiveCategory) e.category = 'Tap Kind and pick what kind of expense this is.';
     if (isSalary && !salaryEmployee) e.salary = 'Pick which employee this salary payment is for.';
+    if (askRider) {
+      const who = petrolWhoError({ isRiderPetrol, method: paymentMethod, isReturn, editing, givenTo, notForRider });
+      if (who) e.rider = who;
+    }
+    // The rider question sits below the fold: bring it into view.
+    if (e.rider && !e.name && !e.amount) setTimeout(() => scrollRef.current?.scrollTo({ y: Math.max(0, riderY.current - 16), animated: true }), 50);
     setErrors(e);
     if (e.amount && !e.name) setTimeout(() => amountRef.current?.focus(), 50);
     return Object.keys(e).length === 0;
@@ -496,6 +553,7 @@ function SheetBody({
         body.given_to_user_id = Number(salaryEmployee.id);
         body.given_to_name = null;
       } else if (!editing || givenToTouched) Object.assign(body, givenToFields());
+      if (askRider && notForRider) body.not_for_rider = true;
       if (newPhotoUrl) body.photo_url = newPhotoUrl;
       else if (editing && expense.photo_url && !photoUrl) body.photo_url = null;
       if (isBoss && (!editing ? expenseDate !== today : expenseDate !== dateStr(expense.expense_date))) body.expense_date = expenseDate;
@@ -699,7 +757,7 @@ function SheetBody({
         </TouchableOpacity>
       </View>
 
-      <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <ScrollView ref={scrollRef} style={styles.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {isReturn && (
           <View style={styles.returnNote}>
             <Ionicons name="arrow-undo" size={18} color={Colors.success} />
@@ -814,8 +872,41 @@ function SheetBody({
           <Text style={styles.hint}>Cash comes out of the drawer that is open now.</Text>
         )}
 
+        {/* Rider petrol: which rider got it (required), or Not for a rider. */}
+        {askRider && (
+          <View onLayout={(ev) => { riderY.current = ev.nativeEvent.layout.y; }}>
+            <Text style={styles.label}>Which rider got the petrol?</Text>
+            <View style={styles.chipWrap}>
+              {riders.map((r) => {
+                const active = !!(givenTo && Number(givenTo.user_id) === Number(r.id));
+                return (
+                  <TouchableOpacity
+                    key={r.id}
+                    style={[styles.chip, active && styles.chipActive]}
+                    onPress={() => pickRider(r)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Ionicons name="bicycle-outline" size={18} color={active ? Colors.white : Colors.textSecondary} />
+                    <Text style={[styles.chipText, active && styles.chipTextActive]}>{r.name}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+              <TouchableOpacity
+                style={[styles.chip, notForRider && styles.chipActive]}
+                onPress={pickNotForRider}
+                accessibilityRole="button"
+                accessibilityState={{ selected: notForRider }}
+              >
+                <Text style={[styles.chipText, notForRider && styles.chipTextActive]}>Not for a rider</Text>
+              </TouchableOpacity>
+            </View>
+            {!!errors.rider && <Text style={styles.error}>{errors.rider}</Text>}
+          </View>
+        )}
+
         {/* Given to (optional). Not for Salary: the employee below is the person. */}
-        {!isSalary && (
+        {!isSalary && !askRider && (
           <>
             <Text style={styles.label}>Given to <Text style={styles.optional}>(optional)</Text></Text>
             <RecentPeople
@@ -824,6 +915,14 @@ function SheetBody({
               value={givenTo}
               onChange={(v) => { setGivenTo(v); setGivenToTouched(true); }}
             />
+            {!!fuelLine && (
+              <View style={styles.fuelWarn}>
+                <Text style={styles.fuelWarnText}>{fuelLine}</Text>
+                <TouchableOpacity style={styles.fuelWarnBtn} onPress={usePetrolItem} accessibilityRole="button">
+                  <Text style={styles.fuelWarnBtnText}>Use Petrol</Text>
+                </TouchableOpacity>
+              </View>
+            )}
             {!!isBackLine && (
               <TouchableOpacity style={styles.isBackRow} onPress={goIsBack} accessibilityRole="button">
                 <Text style={styles.isBackText}>{isBackLine}</Text>
@@ -1180,6 +1279,16 @@ const styles = StyleSheet.create({
   chipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   chipText: { fontSize: FontSize.md, color: Colors.text },
   chipTextActive: { color: Colors.white, fontWeight: '700' },
+  fuelWarn: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, marginTop: Spacing.sm,
+    padding: Spacing.sm, borderRadius: BorderRadius.md, backgroundColor: Colors.warningLight || '#FEF3C7',
+  },
+  fuelWarnText: { flex: 1, fontSize: FontSize.md, color: Colors.text },
+  fuelWarnBtn: {
+    minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.surface,
+  },
+  fuelWarnBtnText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
 
   typedList: {
     marginTop: Spacing.xs, borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md,

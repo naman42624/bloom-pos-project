@@ -342,6 +342,77 @@ test('riderTodayLine: none / arrived only / both', () => {
     'Arrived 12,340 · 9:12 am · Going home 12,402');
 });
 
+// ── Fix 2026-12-22: rider petrol, full km working ──
+const riders = [{ id: 5, name: 'Aman Kumar' }, { id: 6, name: 'Lakhan' }];
+test('petrolAsk: rider petrol by cash or UPI asks who got it', () => {
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: true, method: 'upi' }), true);
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: true, method: 'cash' }), true);
+});
+test('petrolAsk: not for own pocket, a return, a change or another item', () => {
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: true, method: 'own_pocket' }), false);
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: true, method: 'upi', isReturn: true }), false);
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: true, method: 'upi', editing: true }), false);
+  assert.strictEqual(k.petrolAsk({ isRiderPetrol: false, method: 'upi' }), false);
+});
+test('petrolWhoError: nobody picked -> the copy; a rider or Not for a rider -> null', () => {
+  const ask = { isRiderPetrol: true, method: 'upi' };
+  assert.strictEqual(k.petrolWhoError({ ...ask, givenTo: null }), 'Pick the rider who got the petrol — or tap Not for a rider.');
+  assert.strictEqual(k.petrolWhoError({ ...ask, givenTo: { name: 'Typed' } }), 'Pick the rider who got the petrol — or tap Not for a rider.');
+  assert.strictEqual(k.petrolWhoError({ ...ask, givenTo: { user_id: 5 } }), null);
+  assert.strictEqual(k.petrolWhoError({ ...ask, notForRider: true }), null);
+  assert.strictEqual(k.petrolWhoError({ isRiderPetrol: true, method: 'own_pocket' }), null);
+});
+test('petrolDefaultRider: last petrol person when a rider here, else the only rider, else none', () => {
+  assert.deepStrictEqual(k.petrolDefaultRider({ user_id: 6, name: 'Lakhan' }, riders), { user_id: 6, name: 'Lakhan' });
+  assert.strictEqual(k.petrolDefaultRider({ user_id: 9, name: 'Tota Ram' }, riders), null);
+  assert.strictEqual(k.petrolDefaultRider(null, riders), null);
+  assert.deepStrictEqual(k.petrolDefaultRider(null, [riders[0]]), { user_id: 5, name: 'Aman Kumar' });
+});
+test('fuelNotCounted: fuel words given to a rider on an unmarked item warn', () => {
+  assert.strictEqual(k.fuelNotCounted({ name: 'Diesel', isRiderPetrol: false, givenTo: { user_id: 5 }, riders }),
+    "This won't count against Aman's km. Only the Petrol item does.");
+  assert.strictEqual(k.fuelNotCounted({ name: 'bike fuel', isRiderPetrol: false, givenTo: { user_id: 6 }, riders }),
+    "This won't count against Lakhan's km. Only the Petrol item does.");
+});
+test('fuelNotCounted: no warning for other words, non-riders or marked items', () => {
+  assert.strictEqual(k.fuelNotCounted({ name: 'Tea', isRiderPetrol: false, givenTo: { user_id: 5 }, riders }), null);
+  assert.strictEqual(k.fuelNotCounted({ name: 'Fuel', isRiderPetrol: false, givenTo: { user_id: 9 }, riders }), null);
+  assert.strictEqual(k.fuelNotCounted({ name: 'Petrol', isRiderPetrol: true, givenTo: { user_id: 5 }, riders }), null);
+  assert.strictEqual(k.fuelNotCounted({ name: 'Fuel', isRiderPetrol: false, givenTo: null, riders }), null);
+});
+test('kmMoneyView: km, petrol counted, petrol waiting, carry; rider owes', () => {
+  const v = k.kmMoneyView({ km_paise: 12000, petrol_taken_paise: 20000, petrol_waiting_paise: 7000, carried_in_paise: -1000,
+    supply_held_paise: 0, cod_held_paise: 0, gaps_open: 0, balance_paise: -16000 }, 'Aman Kumar');
+  assert.deepStrictEqual(v.lines.map((l) => `${l.label}|${l.amount}`), [
+    'Km money|₹120', 'Petrol taken|−₹200', 'Petrol after the last Going home|−₹70', 'Carried from last time|−₹10',
+  ]);
+  assert.strictEqual(v.lines[2].hint, 'Counts at the next Going home reading');
+  assert.strictEqual(v.headline, 'Aman owes ₹160');
+});
+test('kmMoneyView: shop owes, nothing owed, gaps, mine', () => {
+  const base = { km_paise: 12000, petrol_taken_paise: 0, petrol_waiting_paise: 0, carried_in_paise: 0, supply_held_paise: 0, cod_held_paise: 0, gaps_open: 0 };
+  assert.strictEqual(k.kmMoneyView({ ...base, balance_paise: 12000 }, 'Aman Kumar').headline, 'Shop owes Aman ₹120');
+  assert.strictEqual(k.kmMoneyView({ ...base, km_paise: 0, balance_paise: 0 }, 'Aman Kumar').headline, 'Nothing owed');
+  assert.strictEqual(k.kmMoneyView({ ...base, gaps_open: 1, balance_paise: null }, 'Aman Kumar').headline, 'Answer the gaps to see the money');
+  assert.strictEqual(k.kmMoneyView({ ...base, balance_paise: -500 }, 'Aman Kumar', { mine: true }).headline, 'You owe ₹5');
+  assert.strictEqual(k.kmMoneyView({ ...base, balance_paise: 500 }, 'Aman Kumar', { mine: true }).headline, 'Shop owes you ₹5');
+  // Only lines with money show; COD and supply money when held.
+  assert.deepStrictEqual(k.kmMoneyView({ ...base, cod_held_paise: 5000, supply_held_paise: 300, balance_paise: 6700 }, 'Aman Kumar').lines.map((l) => l.label),
+    ['Km money', 'COD with Aman', 'Supply money with Aman']);
+  assert.strictEqual(k.kmMoneyView(null, 'Aman Kumar'), null);
+});
+test('myKmMoney: petrol waiting is listed with petrol taken', () => {
+  const m = k.myKmMoney({ unsettled_km: 40, unsettled_paise: 12000, petrol_taken_paise: 20000, petrol_waiting_paise: 7000, cod_held_paise: 0, gaps_open: 0, balance_paise: -15000, last: [] });
+  assert.strictEqual(m.taken, 'Petrol taken ₹200 · Petrol after the last Going home ₹70');
+  assert.strictEqual(m.balance, 'Owed by you now: ₹150');
+});
+
+test('settleWaitingNote: petrol after the last Going home is named, else null', () => {
+  assert.strictEqual(k.settleWaitingNote({ petrol_waiting_paise: 7000 }), 'Petrol after the last Going home (₹70) is not in this. It counts next time.');
+  assert.strictEqual(k.settleWaitingNote({ petrol_waiting_paise: 0 }), null);
+  assert.strictEqual(k.settleWaitingNote(null), null);
+});
+
 let failed = 0;
 for (const t of tests) {
   try { t.fn(); console.log(`ok   ${t.name}`); } catch (e) { failed++; console.log(`FAIL ${t.name}: ${e.message}`); }

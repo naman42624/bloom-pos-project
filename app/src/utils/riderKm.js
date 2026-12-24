@@ -282,6 +282,7 @@ export function myKmMoney(km) {
   if (!km) return null;
   const taken = [];
   if (Number(km.petrol_taken_paise) > 0) taken.push(`Petrol taken ${rupees(km.petrol_taken_paise)}`);
+  if (Number(km.petrol_waiting_paise) > 0) taken.push(`Petrol after the last Going home ${rupees(km.petrol_waiting_paise)}`);
   if (Number(km.cod_held_paise) > 0) taken.push(`COD ${rupees(km.cod_held_paise)}`);
   const b = km.balance_paise;
   let balance;
@@ -381,4 +382,65 @@ export function riderTodayLine(r) {
   const head = `Arrived ${n(a.meter)} · ${clockText(a.read_at)}`;
   const l = r.today_leave;
   return `${head} · ${l ? `Going home ${n(l.meter)}` : 'Going home: not yet'}`;
+}
+
+// ── Rider petrol in the Add expense sheet (fix 2026-12-22) ──
+// Shop cash or UPI for a Rider petrol item must name the rider, or say it
+// is not for one, or it never counts against anyone's km.
+export const PETROL_WHO_MESSAGE = 'Pick the rider who got the petrol — or tap Not for a rider.';
+
+export function petrolAsk({ isRiderPetrol, method, isReturn = false, editing = false } = {}) {
+  return !!isRiderPetrol && !isReturn && !editing && (method === 'cash' || method === 'upi');
+}
+
+export function petrolWhoError(o = {}) {
+  if (!petrolAsk(o)) return null;
+  if (o.notForRider) return null;
+  return o.givenTo && o.givenTo.user_id ? null : PETROL_WHO_MESSAGE;
+}
+
+// The rider picked for petrol at first: whoever got this item last if they
+// are a rider here, else the only rider, else nobody.
+export function petrolDefaultRider(lastGivenTo, riders) {
+  const list = riders || [];
+  const last = lastGivenTo && lastGivenTo.user_id ? list.find((r) => Number(r.id) === Number(lastGivenTo.user_id)) : null;
+  const r = last || (list.length === 1 ? list[0] : null);
+  return r ? { user_id: Number(r.id), name: r.name } : null;
+}
+
+// Fuel given to a rider on an item not marked Rider petrol: warn once.
+const FUEL_WORDS = /\b(petrol|fuel|diesel|cng)\b/i;
+export function fuelNotCounted({ name, isRiderPetrol, givenTo, riders } = {}) {
+  if (isRiderPetrol || !givenTo || !givenTo.user_id || !FUEL_WORDS.test(String(name || ''))) return null;
+  const r = (riders || []).find((x) => Number(x.id) === Number(givenTo.user_id));
+  return r ? `This won't count against ${firstName(r.name)}'s km. Only the Petrol item does.` : null;
+}
+
+// ── The km page's full working (fix 2026-12-22) ──
+// money: the server's money block. Lines with no money are left out.
+export function kmMoneyView(money, name, { mine = false } = {}) {
+  if (!money) return null;
+  const first = firstName(name);
+  const lines = [{ key: 'km', label: 'Km money', amount: moneyText(money.km_paise || 0) }];
+  const minus = (key, label, paise, hint) => {
+    if (Number(paise) > 0) lines.push({ key, label, amount: moneyText(-paise, true), ...(hint ? { hint } : {}) });
+  };
+  minus('petrol', 'Petrol taken', money.petrol_taken_paise);
+  minus('waiting', 'Petrol after the last Going home', money.petrol_waiting_paise, 'Counts at the next Going home reading');
+  minus('cod', mine ? 'COD with you' : `COD with ${first}`, money.cod_held_paise);
+  minus('supply', mine ? 'Supply money with you' : `Supply money with ${first}`, money.supply_held_paise);
+  if (Number(money.carried_in_paise)) lines.push({ key: 'carry', label: 'Carried from last time', amount: moneyText(money.carried_in_paise, true) });
+  const b = money.balance_paise;
+  let headline;
+  if (Number(money.gaps_open) > 0 || b === null || b === undefined) headline = 'Answer the gaps to see the money';
+  else if (b < 0) headline = mine ? `You owe ${moneyText(b)}` : `${first} owes ${moneyText(b)}`;
+  else if (b > 0) headline = mine ? `Shop owes you ${moneyText(b)}` : `Shop owes ${first} ${moneyText(b)}`;
+  else headline = 'Nothing owed';
+  return { lines, headline, owes: Number(b) < 0 };
+}
+
+// Settle sheet: petrol given after the cutoff waits for the next settle.
+export function settleWaitingNote(lines) {
+  const p = Number(lines && lines.petrol_waiting_paise) || 0;
+  return p > 0 ? `Petrol after the last Going home (${moneyText(p)}) is not in this. It counts next time.` : null;
 }

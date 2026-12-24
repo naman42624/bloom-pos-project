@@ -11,6 +11,7 @@ const { authenticate } = require('../middleware/auth');
 const { buildChain, priceStretches } = require('../utils/rider-km');
 const {
   loadChainInputs, isRider, fmtLocal, computeSettlement, commitSettlement, collectOpenItems, SETTLE_MSG,
+  moneyBlock,
 } = require('../utils/rider-km-data');
 const { todayStr } = require('../utils/time');
 const { riderKmState } = require('../utils/rider-km-guard');
@@ -273,7 +274,8 @@ async function accountFor(db, riderId) {
   if (!rider) return null;
   const inputs = await loadChainInputs(db, riderId);
   const v = buildView(rider, inputs);
-  return { ...v.data, history: await history(db, riderId) };
+  const money = moneyBlock(await computeSettlement(db, riderId));
+  return { ...v.data, money, history: await history(db, riderId) };
 }
 
 // A reading is settled when a settlement holds it or it is at or before the
@@ -369,7 +371,7 @@ router.get('/riders', authenticate, forGivers, async (req, res, next) => {
         id: Number(r.id), name: r.name, is_active: active,
         has_account: inputs.readings.length > 0 || !!inputs.lastSettlement,
         unsettled_km: v.priced.paidKm, open_day: v.chain.openDay,
-        gaps: v.gapsOpen, balance_paise: s.gapsOpen ? null : s.netPaise,
+        gaps: v.gapsOpen, balance_paise: s.balanceNowPaise,
         today_arrive: await todayOf(r.id, 'arrive'), today_leave: await todayOf(r.id, 'leave'),
       });
     }
