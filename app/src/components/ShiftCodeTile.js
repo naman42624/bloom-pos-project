@@ -9,7 +9,7 @@
 // ShopDevicePing keeps the shop's internet address fresh while someone is
 // signed in on a shop device (spec §9 item 6).
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, Image, Platform, AppState, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, Image, Platform, AppState, ActivityIndicator, Modal, TouchableOpacity, ScrollView } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { getShopDeviceKey } from '../utils/deviceIdentity';
@@ -130,6 +130,56 @@ export default function ShiftCodeTile({ mode = 'device', locationId = null, paus
   );
 }
 
+// The approved shop device keeps the code out of the way: a small button that
+// opens the code on its own full-screen page, big enough to scan from across
+// the counter. Renders nothing on any other device. `hidden` (lock screen or
+// shift card coming up) closes the page.
+export function ShiftCodeButton({ hidden = false, compact = false, style }) {
+  const [hasKey, setHasKey] = useState(false);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const look = () => getShopDeviceKey()
+      .then((k) => { if (alive) setHasKey(!!k); })
+      .catch(() => { if (alive) setHasKey(false); });
+    look();
+    const t = setInterval(look, CODE_REFRESH_MS);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  useEffect(() => { if (hidden || !hasKey) setOpen(false); }, [hidden, hasKey]);
+
+  if (!hasKey || hidden) return null;
+  return (
+    <>
+      <TouchableOpacity
+        style={[compact ? styles.pill : styles.button, style]}
+        onPress={() => setOpen(true)}
+        accessibilityRole="button"
+        accessibilityLabel="Show the Start shift code"
+      >
+        <Ionicons name="qr-code-outline" size={compact ? 18 : 22} color={Colors.primary} />
+        <Text style={compact ? styles.pillText : styles.buttonText}>{compact ? 'Shift code' : 'Show Start shift code'}</Text>
+        {compact ? null : <Ionicons name="chevron-forward" size={20} color={Colors.textSecondary} />}
+      </TouchableOpacity>
+      <Modal visible={open} animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={styles.page}>
+          <ScrollView contentContainerStyle={styles.pageBody}>
+            <ShiftCodeTile mode="device" qrSize={260} style={styles.pageTile} />
+          </ScrollView>
+          <TouchableOpacity
+            style={styles.closeButton}
+            onPress={() => setOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close the Start shift code"
+          >
+            <Text style={styles.closeText}>Close</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+    </>
+  );
+}
+
 // Signed in on a shop device: GET /shift/ping every 5 minutes. The key is
 // looked at every few seconds (like the tile), so a device approved while the
 // app is open starts pinging without a reload.
@@ -169,4 +219,23 @@ const styles = StyleSheet.create({
   },
   timer: { fontSize: FontSize.md, color: Colors.textSecondary, fontVariant: ['tabular-nums'] },
   problem: { fontSize: FontSize.md, color: Colors.danger, textAlign: 'center', marginTop: Spacing.sm },
+  button: {
+    flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 52,
+    paddingHorizontal: Spacing.md, backgroundColor: Colors.surface, borderRadius: BorderRadius.md,
+    borderWidth: 1, borderColor: Colors.border, width: '100%', maxWidth: 480, alignSelf: 'center',
+  },
+  pill: {
+    flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 40, paddingHorizontal: 12,
+    borderRadius: 20, borderWidth: 1, borderColor: Colors.primary, marginRight: 4,
+  },
+  pillText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.primary },
+  buttonText: { flex: 1, fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
+  page: { flex: 1, backgroundColor: Colors.background },
+  pageBody: { flexGrow: 1, justifyContent: 'center', padding: Spacing.lg },
+  pageTile: { borderWidth: 0, backgroundColor: 'transparent' },
+  closeButton: {
+    margin: Spacing.lg, minHeight: 56, borderRadius: BorderRadius.md, backgroundColor: Colors.primary,
+    alignItems: 'center', justifyContent: 'center', width: '100%', maxWidth: 480, alignSelf: 'center',
+  },
+  closeText: { color: Colors.white, fontSize: FontSize.lg, fontWeight: '700' },
 });

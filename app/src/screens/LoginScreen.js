@@ -8,7 +8,7 @@ import DismissKeyboard from '../components/DismissKeyboard';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { appAlert } from '../utils/alert';
 import { canSelfSignUp } from '../utils/signUpRule';
-import ShiftCodeTile from '../components/ShiftCodeTile';
+import { ShiftCodeButton } from '../components/ShiftCodeTile';
 
 export default function LoginScreen({ navigation }) {
   const { login } = useAuth();
@@ -67,7 +67,7 @@ export default function LoginScreen({ navigation }) {
 
         {/* Signed out on a shop device: the Start shift code still shows
             (renders nothing on any other device). */}
-        <ShiftCodeTile mode="device" qrSize={160} style={{ marginBottom: Spacing.lg }} />
+        <ShiftCodeButton style={{ marginBottom: Spacing.lg }} />
 
         <View style={styles.form}>
           <Input

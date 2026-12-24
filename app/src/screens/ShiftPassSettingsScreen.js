@@ -120,6 +120,8 @@ export default function ShiftPassSettingsScreen() {
   }, [locationId, isOwner]);
 
   useEffect(() => { load(); }, [load]);
+  // A refusal is about the shop it was shown for: picking another shop clears it.
+  useEffect(() => { setSwitchError(''); }, [locationId]);
 
   // One action at a time.
   const run = async (label, work) => {

@@ -38,7 +38,6 @@ import HelperCashCard from '../components/helperCash/HelperCashCard';
 import ShoppingMoneyCard from '../components/expenses/ShoppingMoneyCard';
 import AttachmentVoiceRow from '../components/AttachmentVoiceRow';
 import ImageModal from '../components/ImageModal';
-import ShiftCodeTile from '../components/ShiftCodeTile';
 import {
   ORDER_TYPES,
   ORDER_STATUS_LABELS,
@@ -1449,10 +1448,6 @@ export default function DashboardScreen({ navigation }) {
           </Text>
         </View>
 
-        {/* Start shift code: only on an approved shop device (renders
-            nothing elsewhere). Paused while the lock screen, which shows
-            its own, is up. */}
-        {isStaff && <ShiftCodeTile mode="device" paused={locked || !!shiftCard} style={{ marginBottom: 12 }} />}
 
         {/* Location & Date picker — owner/manager only */}
         {!isEmployee && !isCounterStaff && !isDeliveryPartner && !isCustomer && (locations.length > 0 || isOwnerOrManager) && (
