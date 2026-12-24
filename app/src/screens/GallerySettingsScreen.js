@@ -9,7 +9,10 @@ import { useAuth } from '../context/AuthContext';
 import Button from '../components/Button';
 import { showConfirm } from '../utils/alert';
 import { parseServerDate } from '../utils/datetime';
-import { TAG_GROUP_LABELS, TAG_GROUP_ORDER, formatBytes, mediaUrl } from '../utils/gallery';
+import {
+  TAG_GROUP_LABELS, TAG_GROUP_ORDER, formatBytes, mediaUrl,
+  GALLERY_ROLE_CHOICES, parseGalleryRoles, toggleGalleryRole,
+} from '../utils/gallery';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../constants/theme';
 
 const EXPIRY_CHOICES = [
@@ -222,6 +225,9 @@ export default function GallerySettingsScreen() {
   const [wmBusy, setWmBusy] = useState('');
   const [wmError, setWmError] = useState('');
   const wmLock = useRef(false);
+  const [galleryRoles, setGalleryRoles] = useState(undefined); // the setting's value
+  const [rolesError, setRolesError] = useState('');
+  const rolesLock = useRef(false);
 
   const refreshPreview = useCallback(async () => {
     try {
@@ -249,6 +255,7 @@ export default function GallerySettingsScreen() {
       setDays(['7', '30', '90', '0'].includes(d) ? d : '30');
       setWmOn(!(settings.gallery_watermark_on && String(settings.gallery_watermark_on.value).trim() === '0'));
       setWmHasLogo(!!(settings.gallery_watermark_logo && String(settings.gallery_watermark_logo.value || '').trim()));
+      setGalleryRoles(settings.gallery_roles ? settings.gallery_roles.value : undefined);
     } catch (_err) {
       setLoadError('Could not load the gallery settings. Check your connection and tap Try again.');
       setLoading(false);
@@ -397,6 +404,24 @@ export default function GallerySettingsScreen() {
     );
   };
 
+  // Who can see the gallery (owner). Each tick saves at once.
+  const tickRole = async (role) => {
+    if (rolesLock.current) return;
+    rolesLock.current = true;
+    const before = galleryRoles;
+    const next = toggleGalleryRole(before, role);
+    setGalleryRoles(next);
+    setRolesError('');
+    try {
+      await api.updateSettings({ gallery_roles: next });
+    } catch (err) {
+      setGalleryRoles(before);
+      setRolesError(problem(err, 'Could not save. Check the internet and try again.'));
+    } finally {
+      rolesLock.current = false;
+    }
+  };
+
   const pickDays = async (value) => {
     if (value === days) return;
     const before = days;
@@ -478,11 +503,33 @@ export default function GallerySettingsScreen() {
       {/* Watermark (owner only) */}
       {isOwner ? (
         <>
+          <Text style={styles.section}>Who can see the gallery</Text>
+          <Text style={styles.hint}>You can always see it. Counter staff, employees and florists also need to be clocked in.</Text>
+          <View style={styles.card}>
+            {GALLERY_ROLE_CHOICES.map((c) => {
+              const on = parseGalleryRoles(galleryRoles).includes(c.role);
+              return (
+                <TouchableOpacity
+                  key={c.role}
+                  style={styles.tickRow}
+                  onPress={() => tickRole(c.role)}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: on }}
+                  accessibilityLabel={c.label}
+                >
+                  <Ionicons name={on ? 'checkbox' : 'square-outline'} size={26} color={on ? Colors.primary : Colors.textSecondary} />
+                  <Text style={styles.tickLabel}>{c.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+          {rolesError ? <Text style={styles.error} accessibilityLiveRegion="polite">{rolesError}</Text> : null}
+
           <Text style={styles.section}>Watermark</Text>
-          <Text style={styles.hint}>Pictures you show or send to customers carry your logo, so they cannot be passed off as someone else's. Your own staff screens stay clean.</Text>
+          <Text style={styles.hint}>Pictures your staff see in the app carry your logo and their name. Pictures they show or send to a customer, customer links and order slips carry your logo. This switch changes only the pictures you yourself show or send to a customer.</Text>
           <View style={[styles.card, styles.switchRow]}>
-            <Text style={styles.switchLabel}>Put the watermark on customer pictures</Text>
-            <Switch value={wmOn} onValueChange={toggleWm} disabled={!!wmBusy} accessibilityLabel="Put the watermark on customer pictures" trackColor={{ true: Colors.primary + '80' }} thumbColor={wmOn ? Colors.primary : Colors.textLight} />
+            <Text style={styles.switchLabel}>Put the logo on pictures I show or send to customers</Text>
+            <Switch value={wmOn} onValueChange={toggleWm} disabled={!!wmBusy} accessibilityLabel="Put the logo on pictures I show or send to customers" trackColor={{ true: Colors.primary + '80' }} thumbColor={wmOn ? Colors.primary : Colors.textLight} />
           </View>
           <View style={styles.chips}>
             <TouchableOpacity style={styles.chip} onPress={pickLogo} disabled={!!wmBusy} accessibilityRole="button" accessibilityLabel={wmHasLogo ? 'Change logo' : 'Upload logo'}>
@@ -590,6 +637,8 @@ const styles = StyleSheet.create({
   chipOn: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   chipText: { fontSize: FontSize.md, color: Colors.text, fontWeight: '600' },
   chipTextOn: { color: '#FFFFFF' },
+  tickRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, minHeight: 48 },
+  tickLabel: { flex: 1, fontSize: FontSize.md, color: Colors.text },
   switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 56 },
   switchLabel: { flex: 1, fontSize: FontSize.md, color: Colors.text, marginRight: Spacing.md },
   wmPreview: { width: '100%', height: 260, marginTop: Spacing.sm, borderRadius: BorderRadius.md, backgroundColor: Colors.surfaceAlt },

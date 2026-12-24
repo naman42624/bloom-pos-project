@@ -20,6 +20,7 @@ const { lateDeliveriesSql, shopNow } = require('../utils/late-deliveries');
 const { setCheck, loadSaleForChecks } = require('../utils/load-checks');
 const { affectsDues } = require('../utils/open-balance');
 const { stripOwnerPayments } = require('../utils/owner-only');
+const { signLineImages } = require('../utils/gallery-signed');
 
 // Use todayStr() from time.js for timezone-aware date strings
 
@@ -248,6 +249,8 @@ router.get('/', authenticate, authorize('owner', 'manager', 'delivery_partner', 
          FROM sale_items
          WHERE sale_id IN (${placeholders})`
       ).all(...saleIds);
+      // A gallery picture on a line goes out as a signed link to its watermarked copy.
+      await signLineImages(db, req.user, itemRows, 'item_image_url');
 
       const itemsBySaleId = new Map();
       for (const row of itemRows) {
@@ -515,6 +518,7 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
       FROM sale_items si LEFT JOIN products p ON si.product_id = p.id
       WHERE si.sale_id = ?
     `).all(delivery.sale_id);
+    await signLineImages(db, req.user, delivery.items, 'image_url');
 
     // Payments on this sale
     delivery.payments = await db.prepare(`

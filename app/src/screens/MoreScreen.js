@@ -16,6 +16,9 @@ const MENU_ITEMS = [
   { key: 'Expenses', icon: 'receipt', label: 'Expenses', roles: ['owner', 'manager'] },
   { key: 'Profile', icon: 'person-circle', label: 'Profile', roles: ['owner', 'manager'] },
   { key: 'Settings', icon: 'settings', label: 'Settings', roles: ['owner'] },
+  // Managers have no Settings; their way to Settings → Shift pass (shop
+  // devices, who is on shift). The owner reaches it inside Settings.
+  { key: 'ShiftPassSettings', icon: 'qr-code', label: 'Shift pass', roles: ['manager'] },
   { key: 'DataManagement', icon: 'construct', label: 'Data Management', roles: ['owner'] },
 ];
 

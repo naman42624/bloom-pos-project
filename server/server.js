@@ -27,6 +27,8 @@ const expensesRoutes = require('./routes/expenses');
 const customersRoutes = require('./routes/customers');
 const customerHistoryRoutes = require('./routes/customer-history');
 const galleryRoutes = require('./routes/gallery');
+const galleryFilesRoutes = require('./routes/gallery-files');
+const { blockGalleryUploads } = require('./utils/gallery-block');
 const orderRequestsRoutes = require('./routes/order-requests');
 const productionRoutes = require('./routes/production');
 const deliveriesRoutes = require('./routes/deliveries');
@@ -54,6 +56,7 @@ const riderKmRoutes = require('./routes/rider-km');
 const billSparesRoutes = require('./routes/bill-spares');
 const accountingRoutes = require('./routes/accounting');
 const payRoutes = require('./routes/pay');
+const shiftRoutes = require('./routes/shift');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { performanceMonitor } = require('./middleware/performance-monitor');
 const { getDb, closeDb } = require('./config/database');
@@ -80,6 +83,11 @@ app.use(performanceMonitor); // ⚡ Performance tracking middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// Gallery files are never served from /uploads (spec 2026-12-23 §4.7): staff
+// get signed links (/api/gallery/file/...), customers get token routes. The
+// check decodes and normalises the path first, so /uploads/./gallery,
+// /uploads/%67allery and a different letter case are refused too.
+app.use('/uploads', blockGalleryUploads);
 // Serve uploaded files
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
@@ -95,6 +103,7 @@ app.get('/api/health', (_req, res) => {
 
 // ─── Routes ──────────────────────────────────────────────────
 app.use('/api/auth', authRoutes);
+app.use('/api/shift', shiftRoutes); // shop devices and Start shift code; router applies authenticate
 app.use('/api/users', usersRoutes);
 app.use('/api/locations', locationsRoutes);
 app.use('/api/settings', settingsRoutes);
@@ -122,6 +131,8 @@ app.use('/api/pay', payRoutes); // staff pay account; router applies authenticat
 app.use('/api/customers', liveChanges(LIVE_ROUTE_KINDS['/api/customers']));
 app.use('/api/customers', customersRoutes);
 app.use('/api/customer-history', customerHistoryRoutes);
+// Signed gallery file links: before the gallery router, which needs a sign-in header.
+app.use('/api/gallery', galleryFilesRoutes);
 app.use('/api/gallery', galleryRoutes);
 app.use('/api/order-requests', liveChanges(LIVE_ROUTE_KINDS['/api/order-requests']));
 app.use('/api/order-requests', orderRequestsRoutes);
@@ -233,8 +244,9 @@ io.on('connection', (socket) => {
 
   // Customer tracks their delivery
   socket.on('track:delivery', (deliveryId) => {
-    // Helpers join no rooms (spec 8.2: no deliveries).
-    if (user.role === 'helper') return;
+    // Helpers join no rooms (spec 8.2: no deliveries), and neither does
+    // anyone who is off shift (they were given no rooms).
+    if (user.role === 'helper' || !(socket.liveRooms || []).length) return;
     socket.join(`delivery:${deliveryId}`);
   });
 
@@ -265,6 +277,17 @@ httpServer.listen(PORT, () => {
   // Gallery: drop watermark preview files left by earlier runs
   require('./utils/gallery-media').cleanPreviewFiles();
 
+  // Gallery: viewer-stamped copies are kept for one shop day; drop older day
+  // folders at boot and then every hour (cheap: one folder listing).
+  {
+    const sweepStamps = () => {
+      try { require('./utils/gallery-media').cleanOldStamps(require('./utils/time').todayStr()); } catch (_e) { /* next hour */ }
+    };
+    sweepStamps();
+    const stampTimer = setInterval(sweepStamps, 60 * 60 * 1000);
+    if (stampTimer.unref) stampTimer.unref();
+  }
+
   // Gallery: build watermarked copies for photos that have none yet, 30 s after boot
   require('./utils/gallery-media').startWatermarkBackfill(getAsyncDb, 30 * 1000);
 
@@ -274,6 +297,11 @@ httpServer.listen(PORT, () => {
   // ─── Geofence timeout auto clock-out (check every 60 seconds) ──
   const CLOCKOUT_SWEEP_GRACE_HOURS = 4; // hours past the last matched shift-segment end before auto-closing
   const CLOCKOUT_SWEEP_FALLBACK_HOURS = 16; // no shift configured at all — flat safety net
+  // A shift pass ends with any clock-out; the gate would also end it on the
+  // next request, this ends it (and its live messages) at once.
+  const endShiftPasses = (userId, attendanceId) => getAsyncDb()
+    .then((adb) => require('./utils/shift-gate').endPasses(adb, { userId, attendanceId, reason: 'clock_out' }))
+    .catch((err) => console.error('End shift pass on auto clock-out failed:', err.message));
   setInterval(() => {
     try {
       const db = getDb();
@@ -324,6 +352,7 @@ httpServer.listen(PORT, () => {
         `).run(now, Math.round(totalHours * 100) / 100, Math.round(totalHours * 100) / 100, event.attendance_id);
 
         db.prepare('UPDATE geofence_events SET processed = 1, auto_action = ? WHERE id = ?').run('auto_clock_out', event.id);
+        endShiftPasses(event.user_id, event.attendance_id);
 
         console.log(`⏰ Auto clock-out: user ${event.user_id} after ${event.geofence_timeout_minutes}min geofence timeout`);
       }
@@ -408,6 +437,7 @@ httpServer.listen(PORT, () => {
           total_hours = ?, effective_hours = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
         `).run(clockOutIso, Math.round(totalHours * 100) / 100, Math.round(totalHours * 100) / 100, session.id);
+        endShiftPasses(session.user_id, session.id);
 
         console.log(`⏰ Clock-out sweep: closed session ${session.id} for user ${session.user_id}, open since ${session.clock_in}`);
       }

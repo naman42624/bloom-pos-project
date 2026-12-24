@@ -8,6 +8,7 @@ import DismissKeyboard from '../components/DismissKeyboard';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { appAlert } from '../utils/alert';
 import { canSelfSignUp } from '../utils/signUpRule';
+import { ShiftCodeButton } from '../components/ShiftCodeTile';
 
 export default function LoginScreen({ navigation }) {
   const { login } = useAuth();
@@ -63,6 +64,10 @@ export default function LoginScreen({ navigation }) {
           <Text style={styles.title}>Flower point</Text>
           <Text style={styles.subtitle}>Sign in to your account</Text>
         </View>
+
+        {/* Signed out on a shop device: the Start shift code still shows
+            (renders nothing on any other device). */}
+        <ShiftCodeButton style={{ marginBottom: Spacing.lg }} />
 
         <View style={styles.form}>
           <Input

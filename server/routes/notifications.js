@@ -4,6 +4,7 @@ const { authenticate } = require('../middleware/auth');
 const { nowLocal } = require('../utils/time');
 const { sendPush: sendToPhones, isExpoToken } = require('../utils/push');
 const { parseData, safeEmit, cleanIds, markReadCtes, ALERT_ROLES } = require('../utils/alerts');
+const { liveUserIds, cachedShiftSettings, GATED_ROLES } = require('../utils/shift-gate');
 
 const router = express.Router();
 
@@ -33,14 +34,45 @@ function emitRefresh(userIds) {
   safeEmit(cleanIds(userIds), { refresh: true });
 }
 
+/** The people who may be told about orders right now: everyone except counter
+ * staff, employees and florists who are off shift. If that cannot be checked:
+ * everyone when the last known settings say the shift pass is off, otherwise
+ * only the people who are never gated (nobody, if even that fails). The rows
+ * are saved either way. Never throws. Uses the pool, not the caller's handle,
+ * so a failed check cannot break a transaction. deps is for tests. */
+async function onShiftOnly(ids, deps = {}) {
+  const live = deps.liveUserIds || liveUserIds;
+  const pool = deps.getDb || getAsyncDb;
+  const lastSettings = deps.cachedShiftSettings || cachedShiftSettings;
+  try {
+    const on = await live(await pool(), ids);
+    return ids.filter((id) => on.has(id));
+  } catch (err) {
+    const known = lastSettings();
+    if (known && !known.required) return ids;
+    try {
+      if (ids.length === 0) return [];
+      const rows = await (await pool()).prepare(
+        `SELECT id FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND role NOT IN (${GATED_ROLES.map(() => '?').join(',')})`
+      ).all(...ids, ...GATED_ROLES);
+      const keep = new Set(rows.map((r) => Number(r.id)));
+      console.error('shift check for alerts failed, sent to people who are never gated only:', err.message);
+      return ids.filter((id) => keep.has(Number(id)));
+    } catch (_e) {
+      console.error('shift check for alerts failed, not sent:', err.message);
+      return [];
+    }
+  }
+}
+
 /** Sends a push to every device of these users, fire and forget. Staff are
- * pushed only for urgent alerts; customers always. Does nothing when
+ * pushed only for urgent alerts; customers always; off-shift staff never. Does nothing when
  * DISABLE_PUSH=1. Never throws.
  * @param {Object} [opts.rows] - [{ id, userId }] from insertNotifications, so each phone is told its own row */
 async function pushToUsers(db, userIds, { title, body, data = {}, priority = 'normal', alertKey = null, rows = [] }) {
   if (process.env.DISABLE_PUSH === '1') return;
   try {
-    const ids = cleanIds(userIds);
+    const ids = await onShiftOnly(cleanIds(userIds));
     if (ids.length === 0) return;
     const who = priority === 'urgent' ? "(u.role = 'customer' OR u.is_active = 1)" : "u.role = 'customer'";
     const tokens = await db.prepare(
@@ -79,12 +111,14 @@ async function createNotification({ userIds, title, body, type = 'general', data
     if (ids.length === 0) return true;
     const createdAt = nowLocal();
     const rows = await withTransaction((tx) => insertNotifications(tx, ids, { title, body, type, data, priority, alertKey, createdAt }));
+    // Everyone has the row; only people on shift are told now.
+    const present = new Set(await onShiftOnly(ids));
     if (priority === 'urgent') {
-      for (const row of rows) {
+      for (const row of rows.filter((r) => present.has(r.userId))) {
         safeEmit([row.userId], { id: row.id, title, body, type, data, priority, alert_key: alertKey, created_at: createdAt, chime: chime !== false });
       }
     } else {
-      emitRefresh(ids);
+      emitRefresh([...present]);
     }
     if (sendPush) await pushToUsers(await getAsyncDb(), ids, { title, body, data, priority, alertKey, rows });
     return true;
@@ -314,3 +348,4 @@ module.exports.notifyByRole = notifyByRole;
 module.exports.insertNotifications = insertNotifications;
 module.exports.pushToUsers = pushToUsers;
 module.exports.emitRefresh = emitRefresh;
+module.exports.onShiftOnly = onShiftOnly;

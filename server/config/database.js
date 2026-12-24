@@ -1968,6 +1968,75 @@ function ensureCompatibilityColumns() {
   // No register sum takes this part.
   ensureColumn('refunds', 'owner_amount', 'DECIMAL(10,2)');
 
+  // Shift pass + gallery lock (2026-12-23), all additive. The view log has
+  // no foreign keys so it outlives a design that is deleted for good.
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS shop_devices (
+      id SERIAL PRIMARY KEY,
+      location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+      name VARCHAR(60) NOT NULL,
+      key_hash VARCHAR(64) NOT NULL UNIQUE,
+      approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      last_seen_at TIMESTAMP,
+      last_ip VARCHAR(64),
+      last_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      removed_at TIMESTAMP
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS shop_network_addresses (
+      id SERIAL PRIMARY KEY,
+      location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+      address VARCHAR(64) NOT NULL,
+      family INTEGER NOT NULL,
+      first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      seen_from_device_id INTEGER REFERENCES shop_devices(id) ON DELETE SET NULL,
+      UNIQUE(location_id, address)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS shift_passes (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+      device_id TEXT NOT NULL,
+      attendance_id INTEGER,
+      started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      ends_at TIMESTAMP NOT NULL,
+      ended_at TIMESTAMP,
+      ended_reason VARCHAR(30),
+      last_onsite_at TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_shift_passes_open ON shift_passes(user_id, device_id) WHERE ended_at IS NULL');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS gallery_view_log (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER,
+      design_id INTEGER,
+      media_id INTEGER,
+      action VARCHAR(20) NOT NULL,
+      device_id TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_view_log_design ON gallery_view_log(design_id, created_at)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_gallery_view_log_user ON gallery_view_log(user_id, created_at)');
+  ensureColumn('gallery_media', 'wm_video_path', 'TEXT');
+  ensureColumn('gallery_media', 'wm_video_version', 'TEXT');
+  {
+    const shiftSettings = [
+      ['shift_pass_required', '0', 'Counter staff, employees and florists can use the app only at the shop: 1 on, 0 off'],
+      ['shift_wifi_check', '1', 'A shift pass on an own phone also needs the shop Wi-Fi: 1 on, 0 off'],
+      ['gallery_roles', 'manager,counter_staff,employee', 'Staff roles that may open the photo gallery (the owner always can)'],
+    ];
+    for (const [k, v, d] of shiftSettings) {
+      runPsql(`INSERT INTO settings (key, value, description) VALUES (${quoteLiteral(k)}, ${quoteLiteral(v)}, ${quoteLiteral(d)}) ON CONFLICT (key) DO NOTHING`);
+    }
+  }
+
   // Create additional indexes only when required tables/columns exist.
   ensurePerformanceIndexes();
 }

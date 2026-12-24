@@ -185,6 +185,8 @@ JWT_EXPIRES_IN=7d
 DATABASE_URL=postgresql://bloomcart:REPLACE_WITH_STRONG_PASSWORD@127.0.0.1:5432/bloomcart
 TRACKING_LINK_SECRET=<a-different-strong-random-string>
 PUBLIC_APP_URL=https://your-shop-domain.com
+# Optional: secret for the Start shift code. Left out, it is derived from JWT_SECRET.
+SHIFT_CODE_SECRET=<another-strong-random-string>
 ```
 
 `PUBLIC_APP_URL` is the public base URL customers' tracking links resolve against (e.g. `https://your-shop-domain.com`). Required in production — `server/utils/tracking-token.js` now fails fast at boot (`NODE_ENV=production` with no `PUBLIC_APP_URL` set throws instead of starting) rather than the old behavior of silently defaulting to `http://localhost:19006` and shipping customers a dead link.
@@ -389,7 +391,7 @@ The database dump above does **not** include uploaded files. Everything in `serv
    Run it once by hand first and check the log: `RCLONE_REMOTE=... server/scripts/backup-uploads.sh`.
 5. The script writes the time to `server/uploads/.backup-ok` only when rclone succeeds. The owner sees it as "Photos last backed up" in Settings → Gallery (`GET /api/gallery/backup-status`). If that date stops moving, the backup is failing: read `/var/log/petal-uploads-backup.log`. The file is not served publicly.
    **Deliberate deletes.** The sync refuses to delete more than 1000 remote files in one run, so a big owner clean-up would otherwise stop every later backup. When the owner uses "Delete for good" in the gallery, the server adds the number of files it removed to `server/uploads/.backup-allow-deletes`. The script allows `1000 + that number` deletes, and after a successful run takes the number it used off the file. If the file is missing or not a number it counts as 0, and an empty or wiped uploads folder is still refused. The file is excluded from the sync.
-   **Watermarked copies.** `gallery/wm/` holds the watermarked customer pictures. They can be rebuilt from the originals, so the backup script excludes them. After a restore they are recreated by the server's background job (about 30 seconds after boot) or on the first view of a link.
+   **Watermarked copies.** `gallery/wm/` holds the watermarked pictures and videos, and `gallery/wm/stamp/` the per-viewer daily copies with the viewer's name. They can all be rebuilt from the originals, so the backup script excludes the whole `gallery/wm/` folder. After a restore they are recreated by the server's background job (about 30 seconds after boot) or on the first view of a link.
 6. **Restore** (new server or lost files):
    ```bash
    rclone copy "$RCLONE_REMOTE" server/uploads
@@ -616,7 +618,7 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
      cd server && node -e "const p=require('ffmpeg-static');require('fs').accessSync(p);console.log(p)"
      ```
      It must print a path. An error means the binary is missing: run `npm install-scripts approve ffmpeg-static` (npm 11+) and install again.
-   - **`/uploads/` must reach Express.** Every gallery photo, thumbnail, video and stamped share copy is served by Express at `/uploads/...` on the API's origin. If the app and the API share one domain, the web-build server block's SPA catch-all would answer `/uploads/...` with `index.html` and every photo would show blank. Add, next to the `/api/` block:
+   - **`/uploads/` must reach Express.** Product photos, item photos, voice notes and bills are served by Express at `/uploads/...` on the API's origin (gallery files are not, see 2f). If the app and the API share one domain, the web-build server block's SPA catch-all would answer `/uploads/...` with `index.html` and those photos would show blank. Add, next to the `/api/` block:
      ```nginx
      location /uploads/ {
          client_max_body_size 1m;
@@ -627,10 +629,22 @@ This guide's whole scope (see §1/title) is the **backend API only** — a Node/
      }
      ```
      This makes everything under server/uploads (expense bills, voice notes) reachable on this domain too, as it already is on the API domain.
-     Check: open any photo URL from the gallery (`https://<domain>/uploads/gallery/<file>.jpg`) and it must show the picture, not the app.
+     Check: open the gallery in the app and open one design: the pictures must show (they come through `/api/gallery/file/...`). A direct address such as `https://<domain>/uploads/gallery/<file>.jpg` must answer **404 Not found**. That is on purpose.
    - **`PUBLIC_APP_URL` must be set** to the public web origin. Without it the app refuses to make gallery links ("Links can't be made until the shop's web address is set").
    - **Deploy order: server first, then the app.** A newer app against an older server has no `/api/gallery` routes.
    - **Back up the uploads** (§12.2, "Uploads backup"). The gallery's photos exist nowhere else.
+
+2f. **Shift pass and gallery lock (added 2026-12-24).** Read all of this before deploying it.
+   - **Deploy the server first, then the app.** The app needs a **new native build** (new module `expo-screen-capture`, for the Android screenshot block and the iPhone screenshot log), and the web build must be exported again.
+   - **Nginx must pass the real client address.** Every block that proxies to Express needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, and the server must run with `NODE_ENV=production`. The shop Wi-Fi check compares these addresses. Without the header every request looks like it comes from `127.0.0.1`; in production the server refuses to learn a private address (and logs a warning), but with any other `NODE_ENV` it would learn it and the check would let everyone through.
+   - **Node only behind Nginx.** Port 3001 must not be reachable from the internet: block it in the firewall (§3.3). The server has no setting to listen on `127.0.0.1` only, so the firewall is the control. The server trusts one proxy hop, so anyone reaching Node directly can claim any address. For the same reason Nginx must be the only proxy: with a CDN or second proxy in front, Express would see that proxy's address, not the phone's.
+   - **IPv6.** If the API domain has an AAAA record, the counter PC and a staff phone can reach it over different address families, and the phone is refused. Either remove the AAAA record, or keep "Check shop Wi-Fi" off until Settings → Shift pass shows both an IPv4 and an IPv6 address learned.
+   - **CORS.** The app now sends `X-Device-Id` and `X-Shop-Device`. The server's current `cors()` setting accepts them. If production lists `allowedHeaders` (in the server or in Nginx), add both.
+   - **`SHIFT_CODE_SECRET`** in `.env` is optional (§6.3).
+   - **Gallery files are no longer public.** `/uploads/gallery/...` now answers 404 for everyone. Keep `/uploads/` going to Express: never serve the uploads folder from Nginx with `root` or `alias`, because that would hand out the clean originals again.
+   - **This takes effect at deploy**, before any setting is touched: the gallery block, staff name stamps, the gallery role ticks (florists off), and the clock-in needed by counter staff, employees and florists to open the gallery.
+   - **First boot rebuilds every watermarked copy** (the watermark is stronger) and makes a watermarked copy of each video. It runs in the background and uses CPU and disk for a while; a video without its copy shows "Video not available" to everyone but the owner.
+   - **Turning the shift pass on.** It ships **off**. In this order: (1) put the new app on the counter PC and every staff phone; (2) on the counter PC, owner or manager: Settings → Shift pass → "This is a shop device" (managers: More → Shift pass); (3) the owner checks the learned address on that screen (only the owner sees the addresses); (4) the owner switches "Shift pass required" on. A staff phone on the old app has no Start shift button and is refused once it is on.
 
 3. **Re-verify after wiring this up**, the same way the original tracking-page plan's own testing section (`docs/superpowers/specs/2026-09-11-customer-tracking-page-design.md` §7) verified it locally: open a real `tracking_url` in a private/incognito browser tab against the *production* domain, confirm it renders `TrackingScreen.js` and never touches the login screen, confirm an invalid token shows the friendly not-found state, confirm the Share Tracking Link button's WhatsApp message opens a link that actually resolves to the tracking page rather than a 404.
 

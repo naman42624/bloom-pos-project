@@ -43,7 +43,8 @@ log "Backing up '$UPLOADS_DIR' to '$RCLONE_REMOTE' (allowing $((1000 + N)) delet
 # --max-delete is a second guard: if a sync would remove more than 1000 remote
 # files (plus the deliberate ones counted above), rclone stops with an error,
 # so no stamp is written.
-# gallery/wm holds watermarked copies that are rebuilt on demand, so they are not backed up
+# gallery/wm holds watermarked copies (pictures, videos, and the per-viewer daily
+# copies in gallery/wm/stamp/) that are rebuilt on demand, so none are backed up
 rclone sync "$UPLOADS_DIR" "$RCLONE_REMOTE" --exclude ".backup-ok" --exclude ".backup-allow-deletes" --exclude "gallery/tmp/**" --exclude "gallery/wm/**" --max-delete $((1000 + N))
 
 # Take off what this run used. Re-read, so deletes made during the sync stay.

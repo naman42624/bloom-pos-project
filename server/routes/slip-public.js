@@ -14,6 +14,8 @@ const { getDb: getAsyncDb } = require('../config/database-async');
 const { verifySlipToken } = require('../utils/slip-token');
 const { getChecklistForSale, setCheck } = require('../utils/load-checks');
 const gm = require('../utils/gallery-media');
+const { galleryRelOf, mediaForRels } = require('../utils/gallery-signed');
+const { sendGalleryFile } = require('./gallery-files');
 
 // Own in-memory per-IP fixed-window limiter, same shape as track.js and
 // deliberately not sharing its state. 60/min because the page polls.
@@ -78,30 +80,9 @@ router.use((req, res, next) => {
   next();
 });
 
-// A line picture may be a gallery picture chosen at checkout, stored as its clean file.
-// This public page must only ever show the watermarked copy of those: a gallery path
-// is swapped for the copy, and if the copy cannot be made the picture is left out.
-// Any other path (product or staff photos) is returned unchanged.
-async function publicImageUrl(db, wmSettings, imageUrl) {
-  if (!imageUrl) return null;
-  const m = String(imageUrl).replace(/[?#].*$/, '').match(/(?:^|\/)uploads\/(gallery\/.+)$/) || String(imageUrl).replace(/[?#].*$/, '').match(/^\/?(gallery\/.+)$/);
-  if (!m) return imageUrl;
-  const row = await db.prepare(
-    `SELECT m.* FROM gallery_media m JOIN gallery_designs d ON d.id = m.design_id
-      WHERE (m.display_path = ? OR m.thumb_path = ?) AND d.deleted_at IS NULL LIMIT 1`
-  ).get(m[1], m[1]);
-  if (!row) return imageUrl;
-  const wm = await gm.ensureMediaWatermarks(db, row, wmSettings);
-  return wm && wm.wm_display_path ? `/uploads/${wm.wm_display_path}` : null;
-}
-
-router.get('/:token', async (req, res, next) => {
-  try {
-    const db = await getAsyncDb();
-    const sale = await loadSlipSale(db, req.params.token);
-    if (!sale) return notFound(res);
-
-    const itemRows = await db.prepare(`
+// The sale's line pictures, with the product's first picture as the fallback.
+async function lineRows(db, saleId) {
+  return db.prepare(`
       SELECT si.id, si.quantity, si.image_url AS custom_image_url,
              COALESCE(si.product_name, p.name, m.name, 'Item') AS item_name,
              COALESCE(
@@ -113,12 +94,42 @@ router.get('/:token', async (req, res, next) => {
       LEFT JOIN materials m ON si.material_id = m.id
       WHERE si.sale_id = ?
       ORDER BY si.id ASC
-    `).all(sale.id);
+    `).all(saleId);
+}
+
+// Gallery media rows the sale's line pictures point at: Map rel -> row.
+async function lineGalleryMedia(db, rows) {
+  return mediaForRels(db, rows.flatMap((r) => [galleryRelOf(r.custom_image_url), galleryRelOf(r.item_image_url)]));
+}
+
+// A line picture may be a gallery picture chosen at checkout, stored as its clean file.
+// This public page must only ever show the watermarked copy of those, through this
+// slip's own file route; if the copy cannot be made, or the design is gone, the
+// picture is left out. Any other path (product or staff photos) is returned unchanged.
+async function publicImageUrl(db, wmSettings, token, byRel, imageUrl) {
+  if (!imageUrl) return null;
+  const rel = galleryRelOf(imageUrl);
+  if (!rel) return imageUrl;
+  const row = byRel.get(rel);
+  if (!row) return null;
+  const wm = await gm.ensureMediaWatermarks(db, row, wmSettings);
+  return wm && wm.wm_display_path ? `/api/slip/${token}/file/${row.id}` : null;
+}
+
+router.get('/:token', async (req, res, next) => {
+  try {
+    const db = await getAsyncDb();
+    const sale = await loadSlipSale(db, req.params.token);
+    if (!sale) return notFound(res);
+
+    const itemRows = await lineRows(db, sale.id);
 
     const wmSettings = await gm.watermarkSettings(db);
+    const byRel = await lineGalleryMedia(db, itemRows);
+    const token = encodeURIComponent(req.params.token);
     for (const r of itemRows) {
-      r.custom_image_url = await publicImageUrl(db, wmSettings, r.custom_image_url);
-      r.item_image_url = await publicImageUrl(db, wmSettings, r.item_image_url);
+      r.custom_image_url = await publicImageUrl(db, wmSettings, token, byRel, r.custom_image_url);
+      r.item_image_url = await publicImageUrl(db, wmSettings, token, byRel, r.item_image_url);
     }
 
     const attachmentRows = await db.prepare(`
@@ -178,6 +189,22 @@ router.get('/:token', async (req, res, next) => {
         checklist: publicChecklist(checklist),
       },
     });
+  } catch (err) { next(err); }
+});
+
+// GET /api/slip/:token/file/:mediaId: the watermarked copy of a gallery
+// picture on one of this slip's lines. Nothing else can be opened this way.
+router.get('/:token/file/:mediaId(\\d+)', async (req, res, next) => {
+  try {
+    const db = await getAsyncDb();
+    const sale = await loadSlipSale(db, req.params.token);
+    if (!sale) return notFound(res);
+    const byRel = await lineGalleryMedia(db, await lineRows(db, sale.id));
+    const row = [...byRel.values()].find((m) => m.id === Number(req.params.mediaId));
+    if (!row) return notFound(res);
+    const wm = await gm.ensureMediaWatermarks(db, row, await gm.watermarkSettings(db));
+    if (!wm) return notFound(res);
+    return sendGalleryFile(res, wm.wm_display_path);
   } catch (err) { next(err); }
 });
 

@@ -10,6 +10,7 @@ import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { Colors, Spacing, FontSize, BorderRadius } from '../constants/theme';
 import { mediaUrl, askPriceUrl } from '../utils/gallery';
+import VideoUnavailable from '../components/VideoUnavailable';
 
 const ENDED_COPY = 'This link has ended. Message us on WhatsApp for the latest designs';
 const BUSY_COPY = 'Too many visits — try again in a minute.';
@@ -26,6 +27,8 @@ function columnsFor(width) {
 
 function VideoOrImage({ m, style, contain }) {
   const poster = mediaUrl(m.poster_url || m.thumb_url);
+  // No watermarked copy of this video yet: its picture, "Video not available".
+  if (m.kind === 'video' && !m.video_url) return <VideoUnavailable poster={poster} style={styles.fill} />;
   if (m.kind === 'video') {
     if (Platform.OS === 'web') {
       return React.createElement('video', {
@@ -215,7 +218,7 @@ export default function GalleryLinkPageScreen({ token }) {
                 {item.kind === 'video' ? (
                   <>
                     {item.poster_url || item.thumb_url ? <Image source={{ uri: mediaUrl(item.poster_url || item.thumb_url) }} style={styles.fill} resizeMode="cover" /> : null}
-                    <View style={styles.playBadge}><Ionicons name="play" size={22} color={Colors.white} /></View>
+                    <View style={styles.playBadge}><Ionicons name={item.video_url ? 'play' : 'videocam-off-outline'} size={22} color={Colors.white} /></View>
                   </>
                 ) : (
                   <Image source={{ uri: mediaUrl(item.thumb_url || item.display_url) }} style={styles.fill} resizeMode="cover" />

@@ -19,7 +19,9 @@ import {
   canEditGallery, canSellGallery, gridColumns, toggleSelection, mediaUrl,
   GALLERY_SORTS, takeGalleryDirty, markGalleryDirty, TAG_GROUP_LABELS, TAG_GROUP_ORDER, NO_MATCH_COPY,
   emptyCopy, viewLinkHint, archiveConfirm, deleteForeverConfirm, freedCopy,
+  createLinkRefresher, shareEmptyCopy, needsClockIn, CLOCK_IN_NO_SHOP, CLOCK_IN_FAILED,
 } from '../utils/gallery';
+import useGalleryCaptureGuard from '../hooks/useGalleryCaptureGuard';
 
 const PAGE = 40;
 const MAX_WIDTH = 800;
@@ -53,7 +55,7 @@ function ActionsRow({ wrap, children }) {
 }
 
 export default function GalleryScreen({ navigation, route }) {
-  const { user } = useAuth();
+  const { user, activeLocation } = useAuth();
   const role = user && user.role;
   const canEdit = canEditGallery(role);
   const canSell = canSellGallery(role);
@@ -79,6 +81,9 @@ export default function GalleryScreen({ navigation, route }) {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [clockInNeeded, setClockInNeeded] = useState(false);
+  const [clockingIn, setClockingIn] = useState(false);
+  const clockInLock = useRef(false);
   const [moreError, setMoreError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -90,6 +95,7 @@ export default function GalleryScreen({ navigation, route }) {
 
   const pageRef = useRef(1);
   const reqRef = useRef(0);
+  const refresherRef = useRef(null);
 
   // "Tag them now" from the Upload screen opens the To tag filter (owner and manager only).
   const toTagParam = route && route.params && route.params.toTag;
@@ -118,9 +124,11 @@ export default function GalleryScreen({ navigation, route }) {
     if (page === 1) setLoading(true); else setLoadingMore(true);
     setError('');
     setMoreError(false);
+    if (page === 1) setClockInNeeded(false);
     try {
       const res = await api.galleryDesigns({ ...params, page });
       if (mine !== reqRef.current) return;
+      if (page === 1 && refresherRef.current) refresherRef.current.markLoaded();
       const rows = res.data || [];
       pageRef.current = page;
       setItems((prev) => {
@@ -134,6 +142,7 @@ export default function GalleryScreen({ navigation, route }) {
       if (mine !== reqRef.current) return;
       if (page === 1) {
         setItems([]);
+        setClockInNeeded(needsClockIn(e));
         setError((e && e.message) || "We couldn't load the gallery. Check the connection and tap Try again.");
       } else {
         setMoreError(true);
@@ -142,6 +151,46 @@ export default function GalleryScreen({ navigation, route }) {
       if (mine === reqRef.current) { setLoading(false); setLoadingMore(false); setRefreshing(false); }
     }
   }, [params]);
+
+  // Not clocked in (spec 2026-12-23 §5 case 5): clock in here, then load.
+  const clockIn = useCallback(async () => {
+    if (clockInLock.current) return;
+    if (!activeLocation || !activeLocation.id) { setError(CLOCK_IN_NO_SHOP); return; }
+    clockInLock.current = true;
+    setClockingIn(true);
+    try {
+      await api.clockIn({ location_id: activeLocation.id, method: 'manual' });
+      await load(1);
+    } catch (e) {
+      setError((e && e.message) || CLOCK_IN_FAILED);
+    } finally {
+      clockInLock.current = false;
+      setClockingIn(false);
+    }
+  }, [activeLocation, load]);
+
+  // Picture links end after about 10 minutes. When a tile picture stops
+  // loading, fetch the pages already shown again for fresh links, keeping
+  // the list and scroll where they are. Dropped if a new search starts.
+  const refreshLinks = useCallback(async () => {
+    const mine = reqRef.current;
+    const rows = [];
+    for (let page = 1; page <= pageRef.current; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await api.galleryDesigns({ ...params, page });
+      if (mine !== reqRef.current) return;
+      rows.push(...(res.data || []));
+    }
+    const seen = new Set();
+    setItems(rows.filter((d) => !seen.has(d.id) && seen.add(d.id)));
+  }, [params]);
+  const refreshRef = useRef(refreshLinks);
+  refreshRef.current = refreshLinks;
+  if (!refresherRef.current) refresherRef.current = createLinkRefresher({ refresh: () => refreshRef.current() });
+  const onImageError = useCallback(() => { refresherRef.current.onImageError(); }, []);
+
+  // Android: no screenshots of the gallery (no design is open here to log on iPhone).
+  useGalleryCaptureGuard(null);
 
   // Load page 1 on first mount and whenever a filter changes.
   useEffect(() => { load(1); }, [load]);
@@ -191,12 +240,16 @@ export default function GalleryScreen({ navigation, route }) {
     try {
       if (Platform.OS === 'web') {
         const r = await prepareWebByIds(api, [...selected], getApiOrigin());
-        if (r.items.length === 0) showAlert('Nothing to share', 'These designs have no photo yet.');
-        else setReady(r);
+        if (r.items.length === 0) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable, many: selected.size > 1 });
+          showAlert(c.title, c.message);
+        } else setReady(r);
       } else {
         const r = await shareNativeByIds(api, [...selected], getApiOrigin(), (i, n) => setWorking(`Share ${i} of ${n}`));
-        if (r.empty) showAlert('Nothing to share', 'These designs have no photo yet.');
-        else if (!r.cancelled) exitSelect();
+        if (r.empty) {
+          const c = shareEmptyCopy({ videoUnavailable: r.videoUnavailable, many: selected.size > 1 });
+          showAlert(c.title, c.message);
+        } else if (!r.cancelled) exitSelect();
       }
     } catch (e) {
       showAlert("Couldn't get the photos ready", 'Check the connection and tap Share again.');
@@ -366,7 +419,7 @@ export default function GalleryScreen({ navigation, route }) {
         accessibilityLabel={`Design ${item.code}${item.is_best ? ', best' : ''}`}
         style={[styles.tile, { width: colWidth, height: colWidth }, on && styles.tileOn]}
       >
-        {thumb ? <Image source={{ uri: thumb }} style={styles.tileImg} resizeMode="cover" /> : <View style={[styles.tileImg, { backgroundColor: Colors.surfaceAlt }]} />}
+        {thumb ? <Image source={{ uri: thumb }} style={styles.tileImg} resizeMode="cover" onError={onImageError} /> : <View style={[styles.tileImg, { backgroundColor: Colors.surfaceAlt }]} />}
         <View style={styles.codeBadge}><Text style={styles.codeText}>{item.code}</Text></View>
         {item.is_best ? <View style={styles.starBadge}><Ionicons name="star" size={14} color={Colors.warning} /></View> : null}
         <View style={styles.metaRow}>
@@ -461,6 +514,14 @@ export default function GalleryScreen({ navigation, route }) {
 
   const empty = loading ? (
     <ActivityIndicator style={{ marginTop: Spacing.xl }} color={Colors.primary} size="large" />
+  ) : error && clockInNeeded ? (
+    <View style={styles.emptyBox}>
+      <Text style={styles.emptyText}>{error}</Text>
+      <TouchableOpacity onPress={clockIn} disabled={clockingIn} style={styles.retryBtn} accessibilityRole="button" accessibilityState={{ busy: clockingIn }}>
+        {clockingIn ? <ActivityIndicator color={Colors.white} /> : <Text style={styles.retryText}>Clock in</Text>}
+      </TouchableOpacity>
+      <TouchableOpacity onPress={() => load(1)} disabled={clockingIn} style={styles.secondaryBtn} accessibilityRole="button"><Text style={styles.secondaryText}>Try again</Text></TouchableOpacity>
+    </View>
   ) : error ? (
     <View style={styles.emptyBox}>
       <Text style={styles.emptyText}>{error}</Text>
@@ -588,6 +649,8 @@ const styles = StyleSheet.create({
   emptyText: { fontSize: FontSize.md, color: Colors.textSecondary, textAlign: 'center' },
   retryBtn: { marginTop: Spacing.md, minHeight: 48, paddingHorizontal: Spacing.lg, borderRadius: BorderRadius.md, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   retryText: { color: Colors.white, fontSize: FontSize.md, fontWeight: '600' },
+  secondaryBtn: { marginTop: Spacing.sm, minHeight: 48, paddingHorizontal: Spacing.lg, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
+  secondaryText: { color: Colors.primary, fontSize: FontSize.md, fontWeight: '600' },
   actionBar: {
     position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: Colors.surface, borderTopWidth: 1, borderTopColor: Colors.border,
     paddingHorizontal: Spacing.md, paddingVertical: Spacing.sm,
