@@ -10,7 +10,7 @@ const { hasOpenRegister } = require('../utils/register-guard');
 const { payAdvance } = require('../utils/advance-payout');
 const { payVisibleIds, canSeePay } = require('../utils/pay-access');
 const { riderKmBlock } = require('../utils/rider-km-guard');
-const { endPasses } = require('../utils/shift-gate');
+const { endPasses, recheckLive } = require('../utils/shift-gate');
 
 // All attendance routes require auth
 router.use(authenticate);
@@ -234,6 +234,8 @@ router.post('/clock-out', authorize('owner', 'manager', 'employee', 'counter_sta
     // gate still ends the pass, because its clock-in is now clocked out.
     try {
       await endPasses(await getAsyncDb(), { userId, reason: 'clock_out' });
+      // Also drops their live updates if the counter is still locked on them.
+      recheckLive(userId);
     } catch (err) {
       console.error('End shift pass on clock-out failed:', err.message);
     }

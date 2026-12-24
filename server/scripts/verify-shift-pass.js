@@ -658,6 +658,37 @@ check('the code tile (key only) never changes who is on the shop device', async 
   assert(!(await hasLiveSession(db, staff.id)), 'not live after log out on the shop device');
 });
 
+check('locking the counter, clocking out and going home stops alerts; forgetting to clock in does not', async () => {
+  const { hasLiveSession, clearShiftSettingsCache, endPasses } = require('../utils/shift-gate');
+  await setShift({ shift_pass_required: '1' });
+  clearShiftSettingsCache();
+  const staff = await person('counter_staff');
+  const db = await getDb();
+  const iso = (msAgo = 0) => new Date(Date.now() - msAgo).toISOString();
+  await endPasses(db, { userId: staff.id, reason: 'logout' });
+  // The counter is locked, not logged out: the lock screen tile keeps the device fresh.
+  const onCounter = () => db.prepare('UPDATE shop_devices SET last_user_id = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ?').run(staff.id, shopDevice.id);
+  await onCounter();
+  // Clocked in at the counter: live.
+  await db.prepare('UPDATE attendance SET clock_out = CAST(? AS timestamp) WHERE user_id = ? AND clock_out IS NULL').run(iso(), staff.id);
+  const inRes = await api('POST', '/attendance/clock-in', staff.token, { location_id: TEST_LOCATION_ID, method: 'manual' }, from(shopDevice.key, IP_SHOP));
+  assert(inRes.status === 200 || inRes.status === 201, `clock in: ${inRes.status} ${inRes.body?.message}`);
+  await onCounter();
+  assert(await hasLiveSession(db, staff.id), 'clocked in on the counter');
+  // Clocks out (here, or on their own phone) and goes home; the counter stays locked on them.
+  const outRes = await api('POST', '/attendance/clock-out', staff.token, { method: 'manual' }, from(shopDevice.key, IP_SHOP));
+  assert(outRes.status === 200, `clock out: ${outRes.status} ${outRes.body?.message}`);
+  await onCounter();
+  assert(!(await hasLiveSession(db, staff.id)), 'no alerts after clocking out, even with the counter locked on them');
+  // Next morning, working at the counter without clocking in: alerts as before.
+  await db.prepare(`
+    UPDATE attendance SET clock_in = clock_in - INTERVAL '13 hours', clock_out = clock_out - INTERVAL '13 hours'
+    WHERE user_id = ? AND clock_out > CAST(? AS timestamp)
+  `).run(staff.id, iso(13 * 60 * 60 * 1000));
+  await onCounter();
+  assert(await hasLiveSession(db, staff.id), 'forgot to clock in: still gets alerts on the counter');
+});
+
 check('the Start shift code shows on a signed-out shop device', async () => {
   const signedOut = await fetch(`${API_BASE}/shift/code`, { headers: { 'X-Shop-Device': shopDevice.key, 'X-Forwarded-For': IP_SHOP } });
   const body = await signedOut.json();
@@ -857,6 +888,9 @@ check('signing in and out of the shop device moves live messages at once', async
   const db = await getDb();
   const device = { id: shopDevice.id, location_id: TEST_LOCATION_ID, name: 'Gate counter' };
   const staff = off.staff.user;
+  // Clocked in at the counter (someone who clocked out earlier is not live there).
+  const clockIn = await hub.post('/attendance/clock-in', staff.token, { location_id: TEST_LOCATION_ID, method: 'manual' }, from(shopDevice.key, IP_SHOP));
+  assert([200, 201].includes(clockIn.status) || /Already clocked in/.test(clockIn.body?.message || ''), `clock in: ${clockIn.status} ${clockIn.body?.message}`);
   // Two different people within the one-minute write throttle.
   await learnAddress(db, device, IP_SHOP, off.manager.user.id);
   await learnAddress(db, device, IP_SHOP, staff.id);

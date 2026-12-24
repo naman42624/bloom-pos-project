@@ -4,6 +4,7 @@
 // the Start shift code, while that phone is on the shop Wi-Fi (or within the
 // 3-minute grace). Owner, manager, rider, helper and customer are never gated.
 const { withinGrace } = require('./shift-rules');
+const { OPEN_CLOCK_IN_HOURS } = require('./open-clock-in');
 
 const GATED_ROLES = ['counter_staff', 'employee', 'florist_staff'];
 const OFF_SHIFT_MESSAGE = "You're not on shift. Sales, orders and photos open at the shop. Tap Start shift and scan the code on the counter screen.";
@@ -133,10 +134,17 @@ async function gateCheck(db, user, req) {
   return refusal('OFF_WIFI');
 }
 
+// A clock-out in the last 12 hours means the person went home: the counter
+// left locked on them (its code tile keeps it fresh) no longer counts.
+const CLOCKED_OUT_HOURS = 12;
+const hoursAgo = (h) => new Date(Date.now() - h * 60 * 60 * 1000).toISOString();
+
 // Which of these people are at work right now, as far as alerts are concerned:
 // push and live messages go only to them. People who are never gated always
 // are; a gated person needs an open pass, or to have been the person on a shop
-// device in the last 15 minutes. One query for the whole list. Returns a Set.
+// device in the last 15 minutes and either be clocked in or not have clocked
+// out in the last 12 hours (someone working at the counter who never clocked
+// in still hears orders, as before). One query for the whole list. Returns a Set.
 async function liveUserIds(db, userIds) {
   const ids = [...new Set((userIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
   if (ids.length === 0 || !(await shiftSettings(db)).required) return new Set(ids);
@@ -149,12 +157,24 @@ async function liveUserIds(db, userIds) {
         WHERE p.user_id = u.id AND p.ended_at IS NULL AND p.ends_at > CURRENT_TIMESTAMP
           AND a.id IS NOT NULL AND a.clock_out IS NULL
       )
-      OR EXISTS (
-        SELECT 1 FROM shop_devices d
-        WHERE d.last_user_id = u.id AND d.removed_at IS NULL AND d.last_seen_at > CURRENT_TIMESTAMP - INTERVAL '15 minutes'
+      OR (
+        EXISTS (
+          SELECT 1 FROM shop_devices d
+          WHERE d.last_user_id = u.id AND d.removed_at IS NULL AND d.last_seen_at > CURRENT_TIMESTAMP - INTERVAL '15 minutes'
+        )
+        AND (
+          EXISTS (
+            SELECT 1 FROM attendance a2
+            WHERE a2.user_id = u.id AND a2.clock_out IS NULL AND a2.clock_in > CAST(? AS timestamp)
+          )
+          OR NOT EXISTS (
+            SELECT 1 FROM attendance a3
+            WHERE a3.user_id = u.id AND a3.clock_out > CAST(? AS timestamp)
+          )
+        )
       )
     )
-  `).all(...ids, ...GATED_ROLES);
+  `).all(...ids, ...GATED_ROLES, hoursAgo(OPEN_CLOCK_IN_HOURS), hoursAgo(CLOCKED_OUT_HOURS));
   return new Set(rows.map((r) => Number(r.id)));
 }
 
