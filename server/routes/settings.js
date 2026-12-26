@@ -217,6 +217,13 @@ router.put(
         }
       }
 
+      // Managers see cost only when the owner turns this on (UX-007): '0' or '1'
+      if (Object.prototype.hasOwnProperty.call(settings, 'manager_sees_cost')) {
+        const v = String(settings.manager_sees_cost == null ? '' : settings.manager_sees_cost).trim();
+        if (v !== '0' && v !== '1') return res.status(400).json({ success: false, message: 'Turn the switch on or off.' });
+        settings.manager_sees_cost = v;
+      }
+
       // Gallery: the shop WhatsApp number (stored as digits with the country
       // code, or empty to clear it) and the default link life in days.
       if (Object.prototype.hasOwnProperty.call(settings, 'gallery_whatsapp_number')) {

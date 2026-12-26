@@ -791,6 +791,8 @@ function ensureCoreTables() {
   `);
   runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_bill_locks_location_month ON bill_locks((COALESCE(location_id, 0)), month)');
   runPsql("INSERT INTO settings (key, value, description) VALUES ('bill_spares_per_day', '3', 'Spare bill numbers kept free at the end of each shop day (0-10)') ON CONFLICT (key) DO NOTHING");
+  // Managers see what we paid only when the owner turns this on (flow analysis UX-007)
+  runPsql("INSERT INTO settings (key, value, description) VALUES ('manager_sees_cost', '0', 'Managers can see product and material cost (0 = no, 1 = yes)') ON CONFLICT (key) DO NOTHING");
   runPsql("INSERT INTO settings (key, value, description) VALUES ('bill_spares_from', '', 'First shop day that gets spare bills; set once by the server') ON CONFLICT (key) DO NOTHING");
   // Quick sale typed amounts (2026-11-10): bill name and HSN, always 0% GST
   runPsql(`INSERT INTO settings (key, value, description) VALUES ('quick_sale_label', 'Fresh Flowers', 'Name on the bill for a Quick sale amount typed with no button picked') ON CONFLICT (key) DO NOTHING`);

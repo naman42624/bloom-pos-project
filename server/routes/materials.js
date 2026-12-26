@@ -6,6 +6,7 @@ const fs = require('fs');
 const { getDb } = require('../config/database');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
+const { notForCustomers } = require('../utils/not-for-customers');
 
 const router = express.Router();
 
@@ -36,7 +37,7 @@ const upload = multer({
 
 // ─── GET /api/materials ──────────────────────────────────────
 // List materials with optional filters: ?category_id=&location_id=&search=&all=1
-router.get('/', authenticate, async (req, res, next) => {
+router.get('/', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { category_id, location_id, search, all } = req.query;
@@ -292,7 +293,7 @@ router.get('/metrics', authenticate, authorize('owner', 'manager'), async (req, 
 });
 
 // ─── GET /api/materials/:id ──────────────────────────────────
-router.get('/:id', authenticate, async (req, res, next) => {
+router.get('/:id', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const id = parseInt(req.params.id);
@@ -518,7 +519,7 @@ router.delete('/:id', authenticate, authorize('owner'), (req, res, next) => {
 
 // ─── GET /api/materials/low-stock ────────────────────────────
 // Returns materials that are below min_stock_alert at any location
-router.get('/low-stock', authenticate, (req, res, next) => {
+router.get('/low-stock', authenticate, notForCustomers, (req, res, next) => {
   try {
     const db = getDb();
     const { location_id } = req.query;

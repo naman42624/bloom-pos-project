@@ -204,6 +204,8 @@ export default function SaleDetailScreen({ route, navigation }) {
   // into a dead-end request. Delivery partners can't reach this screen at
   // all (no SaleDetail route in their stack), so no check needed for them.
   const canRecordPayment = !['florist_staff', 'customer'].includes(user?.role);
+  // Florists make the order; prices, totals, payments and bills are not theirs to see (UX-008)
+  const hideMoney = user?.role === 'florist_staff';
   // Delivery actions (assign, send again, mark delivered, print challan, …)
   // live in the shared DeliveryActionsPanel rendered in the Delivery section;
   // it decides per role what to show. The ref lets a sale refetch reload it too.
@@ -1489,8 +1491,8 @@ export default function SaleDetailScreen({ route, navigation }) {
                 ) : null}
               </View>
               <View style={{ alignItems: 'flex-end' }}>
-                <Text style={styles.itemTotal}>₹{Number(itemTotal || 0).toFixed(2)}</Text>
-                {item.tax_amount > 0 && <Text style={styles.itemTax}>incl. ₹{Number(item.tax_amount).toFixed(2)} tax</Text>}
+                {!hideMoney && <Text style={styles.itemTotal}>₹{Number(itemTotal || 0).toFixed(2)}</Text>}
+                {!hideMoney && item.tax_amount > 0 && <Text style={styles.itemTax}>incl. ₹{Number(item.tax_amount).toFixed(2)} tax</Text>}
                 {canEdit && sale.status !== 'cancelled' && !billed && !isPaperBill && (
                   <TouchableOpacity style={styles.itemEditBtn} onPress={() => openItemEditModal(item)}>
                     <Ionicons name="pencil" size={13} color={Colors.primary} />
@@ -1534,6 +1536,7 @@ export default function SaleDetailScreen({ route, navigation }) {
         </View>
       )}
 
+      {!hideMoney && (<>
       {/* Totals */}
       <View style={styles.totalsBox}>
         {isGstBill ? (
@@ -1642,6 +1645,7 @@ export default function SaleDetailScreen({ route, navigation }) {
           </TouchableOpacity>
         </View>
       )}
+      </>)}
 
       {/* Pre-order info */}
       {sale.pre_order && (
@@ -1723,6 +1727,7 @@ export default function SaleDetailScreen({ route, navigation }) {
         )}
       </View>
 
+      {!hideMoney && (<>
       {/* Receipt button */}
       <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.primary, alignSelf: 'stretch', marginHorizontal: 0, marginTop: Spacing.md }]} onPress={generateReceipt}>
         <Ionicons name="receipt" size={18} color={Colors.white} />
@@ -1778,6 +1783,7 @@ export default function SaleDetailScreen({ route, navigation }) {
         onClose={() => setBillSheetOpen(false)}
         onDone={fetchSale}
       />
+      </>)}
 
       {/* Order status transitions */}
       {sale.status === 'pending' && (

@@ -101,6 +101,13 @@ const PREFERENCE_SETTINGS = [
     iconColor: '#7C3AED',
   },
   {
+    key: 'manager_sees_cost',
+    label: 'Managers Can See Cost',
+    description: 'Show managers what you paid for products and materials, and the margin. Counter staff, florists, riders and customers never see it.',
+    icon: 'eye-outline',
+    iconColor: '#64748B',
+  },
+  {
     key: 'pref_manager_override',
     label: 'Manager Override',
     description: 'Assume only manager and owner are operating the system. Automatically manage pickup order tasks and staff attendance.',

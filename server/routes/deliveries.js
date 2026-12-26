@@ -511,6 +511,17 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
     `).get(req.params.id);
 
     if (!delivery) return res.status(404).json({ success: false, message: 'Delivery not found' });
+    // Riders open only their own deliveries, customers only their own orders'
+    // (flow analysis UX-102); anyone else's answers as not found.
+    if (req.user.role === 'delivery_partner' && Number(delivery.delivery_partner_id) !== Number(req.user.id)) {
+      return res.status(404).json({ success: false, message: 'Delivery not found' });
+    }
+    if (req.user.role === 'customer') {
+      const owner = await db.prepare('SELECT customer_id FROM sales WHERE id = ?').get(delivery.sale_id);
+      if (!owner || Number(owner.customer_id) !== Number(req.user.id)) {
+        return res.status(404).json({ success: false, message: 'Delivery not found' });
+      }
+    }
 
     // Sale items
     delivery.items = await db.prepare(`

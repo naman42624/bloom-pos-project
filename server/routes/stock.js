@@ -3,13 +3,14 @@ const { body, validationResult } = require('express-validator');
 const { getDb } = require('../config/database');
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
+const { notForCustomers } = require('../utils/not-for-customers');
 const { todayStr: localToday, nowLocal } = require('../utils/time');
 
 const router = express.Router();
 
 // ─── GET /api/stock?location_id=&material_id= ───────────────
 // Get stock levels
-router.get('/', authenticate, async (req, res, next) => {
+router.get('/', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { location_id, material_id, category_id } = req.query;
@@ -130,7 +131,7 @@ router.post(
 
 // ─── GET /api/stock/transactions ─────────────────────────────
 // Stock transaction history
-router.get('/transactions', authenticate, async (req, res, next) => {
+router.get('/transactions', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { material_id, location_id, type, from_date, to_date, limit } = req.query;
@@ -274,7 +275,7 @@ router.post(
 );
 
 // ─── GET /api/stock/reconcile?location_id=&date= ────────────
-router.get('/reconcile', authenticate, async (req, res, next) => {
+router.get('/reconcile', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { location_id, date } = req.query;
@@ -375,7 +376,7 @@ router.post(
 );
 
 // ─── GET /api/stock/transfers ────────────────────────────────
-router.get('/transfers', authenticate, async (req, res, next) => {
+router.get('/transfers', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { location_id, status } = req.query;

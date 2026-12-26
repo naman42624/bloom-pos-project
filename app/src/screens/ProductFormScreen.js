@@ -52,6 +52,9 @@ const PRODUCT_CATEGORIES = [
 
 export default function ProductFormScreen({ route, navigation }) {
   const { user } = useAuth();
+  // Cost fields only for people the server lets see cost: an edited product
+  // carries estimated_cost only then; a new one shows them to the owner.
+  const showCost = editProduct ? editProduct.estimated_cost != null : user?.role === 'owner';
   const editProduct = route.params?.product;
   const isEdit = !!editProduct;
   const canManageStock = user?.role === 'owner' || user?.role === 'manager';
@@ -653,6 +656,7 @@ export default function ProductFormScreen({ route, navigation }) {
                           placeholderTextColor={Colors.textLight}
                         />
                       </View>
+                      {showCost && (<>
                       <View style={styles.matFieldWrap}>
                         <Text style={styles.matFieldLabel}>Cost/Unit (₹)</Text>
                         <TextInput
@@ -670,13 +674,16 @@ export default function ProductFormScreen({ route, navigation }) {
                           ₹{Number((parseFloat(mat.quantity) || 0) * (parseFloat(mat.cost_per_unit) || 0)).toFixed(2)}
                         </Text>
                       </View>
+                      </>)}
                     </View>
                   </View>
                 ))}
-                <View style={styles.costSummary}>
-                  <Text style={styles.costSummaryLabel}>Estimated Cost</Text>
-                  <Text style={styles.costSummaryValue}>₹{Number(estimatedCost).toFixed(2)}</Text>
-                </View>
+                {showCost && (
+                  <View style={styles.costSummary}>
+                    <Text style={styles.costSummaryLabel}>Estimated Cost</Text>
+                    <Text style={styles.costSummaryValue}>₹{Number(estimatedCost).toFixed(2)}</Text>
+                  </View>
+                )}
               </>
             )}
 

@@ -9,6 +9,7 @@ const { safeParseJSON } = require('../utils/json');
 const { hasOpenRegister, lockOpenRegister, registerClosedError, REGISTER_CLOSED_MESSAGE } = require('../utils/register-guard');
 const { completeProductionTaskCore } = require('./production');
 const { computeOrderStage, getStageFlags } = require('../utils/order-stage');
+const { notForCustomers } = require('../utils/not-for-customers');
 const { computeRegisterClose, computeShutTimePayments, staffMoneyDrawerLines } = require('../utils/register-close');
 const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
@@ -230,6 +231,8 @@ router.get('/', authenticate, async (req, res, next) => {
     `;
     const params = [];
 
+    // A customer sees only their own orders (UX-001, PET-001)
+    if (req.user.role === 'customer') { sql += ' AND s.customer_id = ?'; params.push(req.user.id); }
     if (location_id) { sql += ' AND s.location_id = ?'; params.push(location_id); }
     if (order_type) { sql += ' AND s.order_type = ?'; params.push(order_type); }
     if (payment_status) { sql += ' AND s.payment_status = ?'; params.push(payment_status); }
@@ -362,7 +365,7 @@ router.get('/', authenticate, async (req, res, next) => {
 
 // ─── GET /api/sales/customer-lookup ──────────────────────────
 // Lookup customer by phone from past sales
-router.get('/customer-lookup', authenticate, async (req, res, next) => {
+router.get('/customer-lookup', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { phone } = req.query;
@@ -383,7 +386,7 @@ router.get('/customer-lookup', authenticate, async (req, res, next) => {
 });
 
 // ─── GET /api/sales/today-summary ────────────────────────────
-router.get('/today-summary', authenticate, async (req, res, next) => {
+router.get('/today-summary', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { location_id } = req.query;
@@ -582,7 +585,7 @@ router.delete('/drafts/:id', authenticate, authorize('owner', 'manager', 'employ
 // ═══════════════════════════════════════════════════════════════
 
 // ─── GET /api/sales/register/status ──────────────────────────
-router.get('/register/status', authenticate, async (req, res, next) => {
+router.get('/register/status', authenticate, notForCustomers, async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const { location_id } = req.query;
@@ -1846,6 +1849,10 @@ router.get('/:id', authenticate, async (req, res, next) => {
     `).get(req.params.id);
 
     if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
+    // A customer opens only their own orders; another's answers as not found (UX-001)
+    if (req.user.role === 'customer' && Number(sale.customer_id) !== Number(req.user.id)) {
+      return res.status(404).json({ success: false, message: 'Sale not found' });
+    }
 
     sale.items = await db.prepare(`
       SELECT si.*, p.sku as product_sku, p.image_url as product_image,
