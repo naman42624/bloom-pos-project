@@ -72,12 +72,12 @@ export default function InventoryMetricsScreen({ navigation }) {
           </Text>
         </View>
         <View style={{ alignItems: 'flex-end' }}>
-          <Text style={styles.listValue}>₹{item.total_value.toLocaleString()}</Text>
+          {item.total_value != null && <Text style={styles.listValue}>₹{item.total_value.toLocaleString()}</Text>}
           <Text style={styles.listSub}>Stock: {item.total_stock}</Text>
         </View>
       </View>
       <View style={styles.listMeta}>
-        <Text style={styles.listMetaText}>Avg Cost: ₹{item.avg_cost}</Text>
+        {item.avg_cost != null && <Text style={styles.listMetaText}>Avg Cost: ₹{item.avg_cost}</Text>}
       </View>
     </View>
   );
@@ -90,7 +90,7 @@ export default function InventoryMetricsScreen({ navigation }) {
           <Text style={styles.listSub}>{item.category_name} • {item.sku}</Text>
         </View>
         <View style={{ alignItems: 'flex-end' }}>
-          <Text style={styles.listValue}>₹{item.stock_value.toLocaleString()}</Text>
+          {item.stock_value != null && <Text style={styles.listValue}>₹{item.stock_value.toLocaleString()}</Text>}
           <Text style={[styles.listSub, item.is_low && { color: Colors.error, fontWeight: '700' }]}>
             Stock: {item.stock_qty} {item.unit || ''}
             {item.is_low ? ' ⚠️' : ''}
@@ -98,7 +98,7 @@ export default function InventoryMetricsScreen({ navigation }) {
         </View>
       </View>
       <View style={styles.listMeta}>
-        <Text style={styles.listMetaText}>Avg Cost: ₹{item.avg_cost}</Text>
+        {item.avg_cost != null && <Text style={styles.listMetaText}>Avg Cost: ₹{item.avg_cost}</Text>}
         {item.selling_price > 0 && (
           <Text style={styles.listMetaText}>Selling: ₹{item.selling_price}</Text>
         )}
@@ -153,13 +153,15 @@ export default function InventoryMetricsScreen({ navigation }) {
           icon="leaf"
           color={Colors.success}
         />
-        <MetricCard
-          title="Stock Value"
-          value={`₹${Math.round(data.total_stock_value).toLocaleString()}`}
-          subtitle="Estimated total"
-          icon="cash"
-          color={Colors.primary}
-        />
+        {data.total_stock_value != null && (
+          <MetricCard
+            title="Stock Value"
+            value={`₹${Math.round(data.total_stock_value).toLocaleString()}`}
+            subtitle="Estimated total"
+            icon="cash"
+            color={Colors.primary}
+          />
+        )}
         <MetricCard
           title="Total Units"
           value={data.total_stock_units.toLocaleString()}

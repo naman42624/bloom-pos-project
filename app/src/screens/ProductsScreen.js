@@ -183,10 +183,13 @@ export default function ProductsScreen({ navigation }) {
         <Ionicons name="chevron-forward" size={20} color={Colors.textLight} />
       </View>
       <View style={styles.priceRow}>
-        <View style={styles.priceItem}>
-          <Text style={styles.priceLabel}>Cost</Text>
-          <Text style={styles.priceValue}>₹{Number(item.estimated_cost || 0).toFixed(2)}</Text>
-        </View>
+        {/* Cost comes only for people allowed to see it (owner; manager if the owner allows) */}
+        {item.estimated_cost != null && (
+          <View style={styles.priceItem}>
+            <Text style={styles.priceLabel}>Cost</Text>
+            <Text style={styles.priceValue}>₹{Number(item.estimated_cost || 0).toFixed(2)}</Text>
+          </View>
+        )}
         <View style={styles.priceItem}>
           <Text style={styles.priceLabel}>Price</Text>
           <Text style={[styles.priceValue, { color: Colors.success }]}>₹{Number(item.selling_price || 0).toFixed(2)}</Text>

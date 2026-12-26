@@ -8,6 +8,7 @@ const fs = require('fs');
 const { getDb } = require('../config/database');
 const { getDb: getAsyncDb, withTransaction } = require('../config/database-async');
 const { authenticate, authorize } = require('../middleware/auth');
+const { dropCostInput } = require('../utils/cost-visibility');
 const { ensureLabelCode, labelUrl, ALPHABET, CODE_LENGTH } = require('../utils/label-code');
 const { publicUrlMissingInProduction, publicUrlHost, PUBLIC_APP_URL } = require('../utils/public-url');
 
@@ -341,6 +342,7 @@ router.post(
   '/',
   authenticate,
   authorize('owner', 'manager', 'employee', 'counter_staff'),
+  dropCostInput(),
   [
     body('name').trim().notEmpty().withMessage('Product name is required'),
     body('sku').optional({ nullable: true, checkFalsy: true }).trim(),
@@ -616,6 +618,7 @@ router.post(
   '/:id/materials',
   authenticate,
   authorize('owner', 'manager', 'employee', 'counter_staff'),
+  dropCostInput(),
   [
     body('material_id').isInt().withMessage('Material ID is required'),
     body('quantity').isFloat({ min: 0.01 }).withMessage('Quantity must be > 0'),
@@ -661,6 +664,7 @@ router.put(
   '/:id/materials/:materialId',
   authenticate,
   authorize('owner', 'manager'),
+  dropCostInput(),
   [
     body('quantity').isFloat({ min: 0.01 }).withMessage('Quantity must be > 0'),
     body('cost_per_unit').optional().isFloat({ min: 0 }),

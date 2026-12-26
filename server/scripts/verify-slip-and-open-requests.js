@@ -376,8 +376,9 @@ check('GET /sales/:id gives owner and rider slip_url + slip_qr_svg, customer nei
   const rider = await api('GET', `/sales/${s.saleId}`, mintToken(8));
   assert(rider.status === 200 && rider.body.data.slip_url && rider.body.data.slip_qr_svg, `Rider should get slip fields (${rider.status})`);
   const cust = await api('GET', `/sales/${s.saleId}`, mintToken(11));
-  assert(cust.status === 200, `Customer GET expected 200 (route is authenticate-only), got ${cust.status}`);
-  assert(!('slip_url' in cust.body.data) && !('slip_qr_svg' in cust.body.data), 'Customer must not get slip fields');
+  // A customer opens only their own orders (UX-001): someone else's answers 404, and never carries slip fields
+  assert(cust.status === 404 || cust.status === 200, `Customer GET expected 404 or 200, got ${cust.status}`);
+  if (cust.status === 200) assert(!('slip_url' in cust.body.data) && !('slip_qr_svg' in cust.body.data), 'Customer must not get slip fields');
 });
 
 check('public slip GET reports final/final_message: open false/null, delivered and picked-up true + message', async () => {

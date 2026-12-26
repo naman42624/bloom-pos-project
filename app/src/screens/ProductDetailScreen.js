@@ -187,6 +187,8 @@ export default function ProductDetailScreen({ route, navigation }) {
     );
   }
 
+  // The server sends cost only to people allowed to see it
+  const showCost = product.estimated_cost != null;
   const margin = (product.selling_price || 0) - (product.estimated_cost || 0);
   const marginPct = product.selling_price ? ((Number(margin) / Number(product.selling_price)) * 100).toFixed(1) : '0';
 
@@ -319,15 +321,17 @@ export default function ProductDetailScreen({ route, navigation }) {
             )}
           </View>
           <View style={styles.priceGrid}>
-            <View style={styles.priceBox}>
-              <Text style={styles.priceBoxLabel}>Estimated Cost</Text>
-              <Text style={styles.priceBoxValue}>₹{Number(product.estimated_cost || 0).toFixed(2)}</Text>
-            </View>
+            {showCost && (
+              <View style={styles.priceBox}>
+                <Text style={styles.priceBoxLabel}>Estimated Cost</Text>
+                <Text style={styles.priceBoxValue}>₹{Number(product.estimated_cost || 0).toFixed(2)}</Text>
+              </View>
+            )}
             <View style={styles.priceBox}>
               <Text style={styles.priceBoxLabel}>Selling Price</Text>
               <Text style={[styles.priceBoxValue, { color: Colors.success }]}>₹{Number(product.selling_price || 0).toFixed(2)}</Text>
             </View>
-            {canManage && (
+            {canManage && showCost && (
               <View style={styles.priceBox}>
                 <Text style={styles.priceBoxLabel}>Margin</Text>
                 <Text style={[styles.priceBoxValue, { color: margin >= 0 ? Colors.success : Colors.error }]}>
@@ -367,7 +371,9 @@ export default function ProductDetailScreen({ route, navigation }) {
                   <View style={styles.matInfo}>
                     <Text style={styles.matName}>{mat.material_name}</Text>
                     <Text style={styles.matDetail}>
-                      {mat.quantity} {mat.unit} × ₹{Number(unitCost).toFixed(2)} = ₹{Number(mat.quantity * unitCost).toFixed(2)}
+                      {showCost
+                        ? `${mat.quantity} ${mat.unit} × ₹${Number(unitCost).toFixed(2)} = ₹${Number(mat.quantity * unitCost).toFixed(2)}`
+                        : `${mat.quantity} ${mat.unit}`}
                     </Text>
                   </View>
                   {canManage && (
@@ -457,15 +463,19 @@ export default function ProductDetailScreen({ route, navigation }) {
               placeholderTextColor={Colors.textLight}
             />
 
-            <Text style={[styles.fieldLabel, { marginTop: Spacing.md }]}>Cost per Unit (₹)</Text>
-            <TextInput
-              style={styles.modalInput}
-              value={materialCost}
-              onChangeText={setMaterialCost}
-              keyboardType="decimal-pad"
-              placeholder="e.g. 25.00"
-              placeholderTextColor={Colors.textLight}
-            />
+            {showCost && (
+              <>
+                <Text style={[styles.fieldLabel, { marginTop: Spacing.md }]}>Cost per Unit (₹)</Text>
+                <TextInput
+                  style={styles.modalInput}
+                  value={materialCost}
+                  onChangeText={setMaterialCost}
+                  keyboardType="decimal-pad"
+                  placeholder="e.g. 25.00"
+                  placeholderTextColor={Colors.textLight}
+                />
+              </>
+            )}
 
             <TouchableOpacity
               style={[styles.modalBtn, addingMaterial && { opacity: 0.6 }]}
