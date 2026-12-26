@@ -105,6 +105,8 @@ const NO_OCCASION = { occasion: null, occasion_label: '', occasion_yearly: false
 export default function QuickCheckoutScreen({ navigation, route }) {
   const { user, settings, activeLocation } = useAuth();
   const billSettings = useBillSettings();
+  // Owner's Billing switch off: no buyer GSTIN box and no "Includes GST" line
+  const billingOn = billSettings.billing_enabled !== false;
   const timezone = settings?.timezone?.value || 'Asia/Kolkata';
   const { width } = useWindowDimensions();
   const isNarrowMobile = width < 380;
@@ -1571,7 +1573,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
 
     const validationErrors = [];
     if (totals.billError) validationErrors.push(`${totals.billError} Lower the discount.`);
-    if (buyerGstin.trim() && buyerGstin.trim().length !== 15) validationErrors.push('The buyer GSTIN needs 15 letters and numbers. Finish it or clear it.');
+    if (billingOn && buyerGstin.trim() && buyerGstin.trim().length !== 15) validationErrors.push('The buyer GSTIN needs 15 letters and numbers. Finish it or clear it.');
     setSubmitErrors([]);
 
     if (!selectedLocation) validationErrors.push('Please select a location.');
@@ -1802,7 +1804,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         discount_value: discVal,
         delivery_charges: delivery,
         notes: orderNotes || null,
-        ...(buyerGstin.trim() ? { buyer_gstin: buyerGstin.trim(), buyer_legal_name: buyerLegalName.trim() || null } : {}),
+        ...(billingOn && buyerGstin.trim() ? { buyer_gstin: buyerGstin.trim(), buyer_legal_name: buyerLegalName.trim() || null } : {}),
         delivery_address: needsDelivery ? customerAddress.trim() : null,
         sender_customer_id: needsDelivery ? (useCustomerAsSender ? (effectiveSenderId || null) : null) : null,
         receiver_customer_id: needsDelivery ? (effectiveReceiverId || null) : null,
@@ -2520,7 +2522,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
           <Text style={styles.label}>Occasion (optional)</Text>
           <OccasionPicker value={occasion} onChange={setOccasion} />
 
-          {showBuyerGstin ? (
+          {!billingOn ? null : showBuyerGstin ? (
             <>
               <Text style={styles.label}>Buyer GSTIN</Text>
               <TextInput
@@ -3210,7 +3212,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
               <Text style={styles.grandTotalLabel}>Grand Total</Text>
               <Text style={styles.grandTotalValue}>₹{Number(totals.finalTotal).toFixed(2)}</Text>
             </View>
-            <Text style={styles.gstIncludedText}>Includes GST ₹{Number(totals.taxTotal).toFixed(2)}</Text>
+            {billingOn && <Text style={styles.gstIncludedText}>Includes GST ₹{Number(totals.taxTotal).toFixed(2)}</Text>}
             {totals.billError ? (
               <Text style={styles.billErrorText}>{totals.billError} Lower the discount to place this order.</Text>
             ) : null}

@@ -25,6 +25,7 @@ import { printSaleBill } from '../../utils/printHelpers';
 import { useAuth } from '../../context/AuthContext';
 import { canGenerateBill } from '../../utils/billRules';
 import GenerateBillSheet from '../bill/GenerateBillSheet';
+import useBillSettings from '../../hooks/useBillSettings';
 import { showAlert } from '../../utils/alert';
 import { Colors, FontSize, Spacing, BorderRadius } from '../../constants/theme';
 import {
@@ -333,6 +334,8 @@ export default function QuickSalePanel({ locationId, navigation, helpSignal = 0,
     }
   };
 
+  // Owner's Billing switch off: no Print bill or Generate bill on a line
+  const billingOn = useBillSettings().billing_enabled !== false;
   const onPrint = (row) => { printSaleBill(row.saleId); };
   // The server says per line (can_bill); a line saved on this phone that the
   // roll does not list yet uses the roll's answer for a sale made just now.
@@ -503,8 +506,8 @@ export default function QuickSalePanel({ locationId, navigation, helpSignal = 0,
         onRetry={onRetry}
         onDismiss={onDismiss}
         onChangeMethod={onChangeMethod}
-        onPrint={onPrint}
-        onGenerateBill={onGenerateBill}
+        onPrint={billingOn ? onPrint : undefined}
+        onGenerateBill={billingOn ? onGenerateBill : undefined}
         canBillRow={canBillRow}
         billedIds={billedIds}
         onAddDetails={onAddDetails}

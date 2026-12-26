@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-nati
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
+import useBillSettings from '../hooks/useBillSettings';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
@@ -18,12 +19,14 @@ const REPORTS = [
 export default function ReportsHubScreen({ navigation }) {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
-  const visible = REPORTS.filter(r => !r.ownerOnly || isOwner);
+  // Owner's Billing switch off: no Accounting tile
+  const billingOn = useBillSettings().billing_enabled !== false;
+  const visible = REPORTS.filter(r => (!r.ownerOnly || isOwner) && (r.key !== 'Accounting' || billingOn));
   // Spare bills still empty from days before today (owner only)
   const [openSpares, setOpenSpares] = useState(0);
   useFocusEffect(useCallback(() => {
     if (!isOwner) return;
-    api.getBillSpareSummary().then(r => setOpenSpares(Number(r?.data?.open_older) || 0)).catch(() => {});
+    api.getBillSpareSummary().then(r => setOpenSpares(Number(r?.data?.open_older) || 0)).catch(() => setOpenSpares(0));
   }, [isOwner]));
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>

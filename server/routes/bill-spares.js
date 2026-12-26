@@ -20,7 +20,7 @@ const hb = require('../utils/hand-bill');
 const bl = require('../utils/bill-locks');
 
 const router = express.Router();
-router.use(authenticate, authorize('owner'));
+router.use(authenticate, authorize('owner'), require('../utils/billing').requireBilling());
 
 const GSTIN_MESSAGE = "That GSTIN doesn't look right. Check it with the customer, or leave it blank.";
 const CANCELLED_MESSAGE = "This sale was cancelled, so it can't get a bill.";

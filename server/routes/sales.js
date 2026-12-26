@@ -31,6 +31,7 @@ const { normalizeDateFields } = require('../utils/normalizeDates');
 const { computeBill } = require('../utils/gst');
 const { readGstSettings, readQuickSaleBill, cleanHsn, GSTIN_RE } = require('../utils/gst-settings');
 const { nextNumber: nextInvoiceNumber } = require('../utils/invoice-number');
+const { billingOn, requireBilling } = require('../utils/billing');
 const { planBill, writeBill } = require('../utils/sale-bill');
 const { generateSaleNumber } = require('../utils/sale-number');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
@@ -1708,7 +1709,7 @@ router.put('/:id', authenticate, authorize('owner', 'manager', 'employee', 'coun
 // ─── GET /api/sales/:id/invoice ──────────────────────────────
 // What the printed bill shows (utils/invoice-view.js): shop details from the
 // shop and owner bill settings, figures as saved on the sale. No cost data.
-router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), async (req, res, next) => {
+router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff', 'delivery_partner'), requireBilling(), async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const view = await buildInvoiceView(db, req.params.id);
@@ -1723,7 +1724,7 @@ router.get('/:id/invoice', authenticate, authorize('owner', 'manager', 'employee
 // whose bill day (the day it was fully paid) is today; the owner may bill any
 // day: the bill takes that day's first open spare number and is dated that
 // day, or, when none is left, a new number dated today.
-router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
+router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), requireBilling(), async (req, res, next) => {
   try {
     const saleId = Number(req.params.id);
     const clean = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
@@ -1816,7 +1817,7 @@ router.post('/:id(\\d+)/bill', authenticate, authorize('owner', 'manager', 'empl
 
 // ─── GET /api/sales/:id/credit-note ──────────────────────────
 // The printed credit note for this sale's refund (utils/invoice-view.js)
-router.get('/:id/credit-note', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), async (req, res, next) => {
+router.get('/:id/credit-note', authenticate, authorize('owner', 'manager', 'employee', 'counter_staff'), requireBilling(), async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const view = await buildCreditNoteView(db, req.params.id);
@@ -2642,7 +2643,8 @@ router.post(
         let billedAt = null;
         let billedBy = null;
         let billDate = null;
-        if (buyerGstin) {
+        // Billing turned off by the owner: no number, the buyer GSTIN is still saved
+        if (buyerGstin && await billingOn(db)) {
           const shop = await db.prepare('SELECT gst_number FROM locations WHERE id = ?').get(location_id);
           if (shop && String(shop.gst_number || '').trim()) {
             invoice = await nextInvoiceNumber(db, location_id, 'invoice', localToday(), { series: 'bill' });

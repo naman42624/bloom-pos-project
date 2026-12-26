@@ -119,7 +119,8 @@ router.get('/bill', async (req, res, next) => {
   try {
     const db = await getAsyncDb();
     const cfg = await readGstSettings(db);
-    res.json({ success: true, data: { round_off: cfg.roundOff, delivery_rate: cfg.deliveryRate, default_rate: cfg.defaultRate, default_hsn: cfg.defaultHsn } });
+    const billing = await require('../utils/billing').billingOn(db);
+    res.json({ success: true, data: { round_off: cfg.roundOff, delivery_rate: cfg.deliveryRate, default_rate: cfg.defaultRate, default_hsn: cfg.defaultHsn, billing_enabled: billing } });
   } catch (error) {
     next(error);
   }
@@ -215,6 +216,13 @@ router.put(
           const blocked = await helperCashOut(adb);
           if (blocked) return res.status(409).json({ success: false, message: blocked });
         }
+      }
+
+      // Billing on/off (utils/billing.js): only '0' or '1'
+      if (Object.prototype.hasOwnProperty.call(settings, 'billing_enabled')) {
+        const v = String(settings.billing_enabled == null ? '' : settings.billing_enabled).trim();
+        if (v !== '0' && v !== '1') return res.status(400).json({ success: false, message: 'Turn billing on or off.' });
+        settings.billing_enabled = v;
       }
 
       // Gallery: the shop WhatsApp number (stored as digits with the country
@@ -434,6 +442,8 @@ router.get('/shop-info', authorize('owner', 'manager', 'employee', 'counter_staf
     const row = await db.prepare("SELECT value FROM settings WHERE key = 'shop_name'").get();
     const qr = await db.prepare("SELECT value FROM settings WHERE key = 'upi_qr_image_url'").get();
     const data = { shop_name: row?.value || null, upi_qr_image_url: qr?.value || null };
+    // The owner's Billing switch (utils/billing.js): off hides bill buttons
+    data.billing_enabled = await require('../utils/billing').billingOn(db);
     // A1: a helper's phone asks for the counter's OK as soon as a discount
     // goes over this, before any money is taken.
     if (req.user.role === 'helper') data.helper_discount_limit = await helperDiscountLimit(db);

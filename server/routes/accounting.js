@@ -16,7 +16,7 @@ const { buildExport } = require('../utils/accounting-xlsx');
 const { buildInvoiceView, buildCreditNoteView } = require('../utils/invoice-view');
 
 const router = express.Router();
-router.use(authenticate, authorize('owner'));
+router.use(authenticate, authorize('owner'), require('../utils/billing').requireBilling());
 
 const KINDS = ['bill', 'credit_note', 'spare', 'not_used'];
 
