@@ -22,6 +22,7 @@ const COST_KEYS = new Set([
   'stock_value',
   'total_stock_value',
   'total_value',
+  'price_paid', // stock arrivals and PO receipts (stock by variant)
 ]);
 
 async function managerSeesCost(db) {

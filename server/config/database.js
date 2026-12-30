@@ -2216,11 +2216,96 @@ function createPrepared(sql) {
   };
 }
 
+// ─── Stock by variant (2026-12-30, docs/superpowers/specs/2026-12-30-stock-variants-design.md) ───
+// Additive only. Every material gets one default variant called "Standard".
+// Standard stores no count of its own: its count is material_stock minus the
+// other variants' rows at that shop, so every older writer of material_stock
+// (recipes, PO receive, adjust, transfers, undo) keeps working and lands on
+// Standard. New variant code (utils/stock-variants.js) writes the variant row
+// and material_stock together, so an item's stock is always the sum of its
+// variants. Safe to run on every boot.
+function ensureStockVariants() {
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS material_variants (
+      id SERIAL PRIMARY KEY,
+      material_id INTEGER NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+      label VARCHAR(80) NOT NULL,
+      colour VARCHAR(60),
+      design VARCHAR(60),
+      quality VARCHAR(60),
+      size VARCHAR(60),
+      pack_label VARCHAR(30),
+      pack_size DECIMAL(10,2) DEFAULT 1,
+      low_at DECIMAL(10,2),
+      selling_price DECIMAL(10,2),
+      avg_cost DECIMAL(12,4),
+      label_code VARCHAR(8),
+      is_default INTEGER DEFAULT 0,
+      sort_order INTEGER DEFAULT 0,
+      is_active INTEGER DEFAULT 1,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_material_variants_material ON material_variants(material_id)');
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_material_variants_one_default ON material_variants(material_id) WHERE is_default = 1');
+  runPsql('CREATE UNIQUE INDEX IF NOT EXISTS idx_material_variants_label_code ON material_variants(label_code)');
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS material_variant_stock (
+      id SERIAL PRIMARY KEY,
+      variant_id INTEGER NOT NULL REFERENCES material_variants(id) ON DELETE CASCADE,
+      location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+      quantity DECIMAL(10,2) NOT NULL DEFAULT 0,
+      last_counted_at TIMESTAMP,
+      last_counted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (variant_id, location_id)
+    )
+  `);
+  runPsql(`
+    CREATE TABLE IF NOT EXISTS purchase_receipts (
+      id SERIAL PRIMARY KEY,
+      purchase_order_item_id INTEGER NOT NULL REFERENCES purchase_order_items(id) ON DELETE CASCADE,
+      quantity_pieces DECIMAL(10,2) NOT NULL,
+      price_paid DECIMAL(12,4),
+      quality VARCHAR(50),
+      received_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  runPsql('CREATE INDEX IF NOT EXISTS idx_purchase_receipts_item ON purchase_receipts(purchase_order_item_id)');
+  ensureColumn('material_transactions', 'variant_id', 'INTEGER REFERENCES material_variants(id) ON DELETE SET NULL');
+  ensureColumn('material_transactions', 'qty_before', 'DECIMAL(10,2)');
+  ensureColumn('material_transactions', 'qty_after', 'DECIMAL(10,2)');
+  ensureColumn('material_transactions', 'price_paid', 'DECIMAL(12,4)');
+  ensureColumn('material_transactions', 'reason', 'VARCHAR(120)');
+  runPsql('CREATE INDEX IF NOT EXISTS idx_material_txn_variant ON material_transactions(variant_id)');
+  ensureColumn('sale_items', 'material_variant_id', 'INTEGER REFERENCES material_variants(id) ON DELETE SET NULL');
+  ensureColumn('sale_items', 'stock_taken', 'DECIMAL(10,2)');
+  ensureColumn('purchase_order_items', 'variant_id', 'INTEGER REFERENCES material_variants(id) ON DELETE SET NULL');
+  ensureColumn('materials', 'sold_as_is', 'INTEGER DEFAULT 0');
+  // One Standard variant per material (new materials get theirs on the next
+  // boot, or at once through utils/stock-variants.js defaultVariant)
+  runPsql(`
+    INSERT INTO material_variants (material_id, label, is_default, pack_size, created_by)
+    SELECT m.id, 'Standard', 1,
+      COALESCE(NULLIF(m.bundle_size_override, 0), CASE WHEN mc.has_bundle = 1 THEN NULLIF(mc.default_bundle_size, 0) END, 1),
+      m.created_by
+    FROM materials m LEFT JOIN material_categories mc ON mc.id = m.category_id
+    WHERE NOT EXISTS (SELECT 1 FROM material_variants v WHERE v.material_id = m.id AND v.is_default = 1)
+    ON CONFLICT DO NOTHING
+  `);
+  runPsql("INSERT INTO settings (key, value, description) VALUES ('stock_count_alert_pieces', '5', 'A count this many pieces off tells the owner') ON CONFLICT (key) DO NOTHING");
+  runPsql("INSERT INTO settings (key, value, description) VALUES ('stock_count_alert_percent', '20', 'A count this many percent off tells the owner') ON CONFLICT (key) DO NOTHING");
+}
+
 function getDb() {
   if (!initialized) {
     runPsql('SELECT 1');
     ensureCriticalTimestampColumns();
     ensureCompatibilityColumns();
+    ensureStockVariants();
 
     // ─── user_locations: backfill a missing unique constraint ─
     // Pre-existing bug (not introduced by any current sub-project): four
@@ -2287,4 +2372,4 @@ function closeDb() {
   initialized = false;
 }
 
-module.exports = { getDb, closeDb };
+module.exports = { getDb, closeDb, ensureStockVariants };
