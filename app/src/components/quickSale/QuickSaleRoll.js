@@ -202,7 +202,7 @@ export default function QuickSaleRoll({
                     onPress={fromSheet((row) => onChangeMethod(row, otherMethod))}
                   />
                 )}
-                <SheetButton icon="print-outline" label="Print bill" onPress={fromSheet(onPrint)} />
+                {onPrint && <SheetButton icon="print-outline" label="Print bill" onPress={fromSheet(onPrint)} />}
                 {onGenerateBill && canBillRow && canBillRow(sheetRow) && (
                   <SheetButton icon="document-text-outline" label="Generate bill" onPress={fromSheet(onGenerateBill)} />
                 )}

@@ -111,7 +111,10 @@ async function reserveDueSpares(db, { locationId = null, today } = {}) {
   `).all(...(one ? [Number(locationId)] : []));
   if (!scope.length) return 0;
   const locIds = scope.map((r) => Number(r.id));
-  const canBill = new Set(scope.filter((r) => Number(r.can_bill) === 1).map((r) => Number(r.id)));
+  // Billing turned off (utils/billing.js): every day is closed with 0 spares
+  const { billingOn } = require('./billing');
+  const on = await billingOn(db);
+  const canBill = new Set(on ? scope.filter((r) => Number(r.can_bill) === 1).map((r) => Number(r.id)) : []);
   const keys = allMode ? ['bill:all'] : locIds.map((id) => `bill:loc:${id}`).sort();
   for (const key of keys) {
     await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, hashtext(?))) x').get(SERIES_LOCK_NS, key);
@@ -165,6 +168,7 @@ function spareReminderText(n, oldest) {
 // the in-transaction notification write.
 async function runSpareReminders(db, today = todayStr(), opts = {}) {
   const day = asDay(today);
+  if (!(await require('./billing').billingOn(db))) return 0;
   const stat = await openOlderSpares(db, day);
   const n = stat.n;
   if (!n) return 0;

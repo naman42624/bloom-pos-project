@@ -497,7 +497,7 @@ export default function DashboardScreen({ navigation }) {
       if (isOwner) {
         api.getBillSpareSummary().then((r) => {
           if (latest.current(reqId)) setOpenSpares(Number(r?.data?.open_older) || 0);
-        }).catch(() => {});
+        }).catch(() => { if (latest.current(reqId)) setOpenSpares(0); }); // 409 while Billing is off
       }
       const locationRes = await api.getLocations();
       if (!latest.current(reqId)) return;

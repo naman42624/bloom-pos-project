@@ -198,6 +198,8 @@ export default function TakePaymentSheet({
 
   const totals = useMemo(() => basketTotal(basket, discount), [basket, discount]);
   const total = totals.total;
+  // Owner's Billing switch off (shop-info): no Share bill / Print
+  const billingOn = shopInfo?.billing_enabled !== false;
   const discountLimit = Number.isFinite(Number(shopInfo?.helper_discount_limit)) && shopInfo?.helper_discount_limit != null
     ? Number(shopInfo.helper_discount_limit) : null;
   const overLimit = discountLimit != null && !totals.error && totals.discountPct > discountLimit + 1e-9;
@@ -747,9 +749,9 @@ export default function TakePaymentSheet({
       <>
         <View style={styles.tick}><Ionicons name="checkmark" size={72} color={Colors.white} /></View>
         <Text style={styles.successTitle}>{`${formatRupees(savedTotal)} collected · ${methodsText(sale) || 'Cash'}`}</Text>
-        {sale?.sale_number ? <Text style={styles.successSub}>{`Bill ${sale.sale_number}`}</Text> : null}
+        {sale?.sale_number ? <Text style={styles.successSub}>{`${billingOn ? 'Bill' : 'Sale'} ${sale.sale_number}`}</Text> : null}
         {duplicate ? <Text style={styles.successSub}>Saved earlier — not charged twice.</Text> : null}
-        <View style={styles.shareRow}>
+        {billingOn && <View style={styles.shareRow}>
           <TouchableOpacity style={styles.shareBtn} onPress={shareBill} accessibilityRole="button" accessibilityLabel="Share bill on WhatsApp">
             <Ionicons name="logo-whatsapp" size={22} color={Colors.primary} />
             <Text style={styles.shareText}>Share bill on WhatsApp</Text>
@@ -758,7 +760,7 @@ export default function TakePaymentSheet({
             <Ionicons name="print-outline" size={22} color={Colors.primary} />
             <Text style={styles.shareText}>Print</Text>
           </TouchableOpacity>
-        </View>
+        </View>}
         <TouchableOpacity
           style={styles.primary}
           onPress={nextByHand}

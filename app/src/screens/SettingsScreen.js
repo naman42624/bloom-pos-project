@@ -8,7 +8,8 @@ import { useAuth } from '../context/AuthContext';
 import Button from '../components/Button';
 import DismissKeyboard from '../components/DismissKeyboard';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
-import { showAlert, appAlert } from '../utils/alert';
+import { showAlert, appAlert, showConfirm } from '../utils/alert';
+import { loadBillSettings } from '../hooks/useBillSettings';
 import { LIMIT_SETTINGS, limitSettingProblem } from '../utils/staffMoney';
 import KmRateCard from '../components/expenses/KmRateCard';
 import useSubmitGuard from '../hooks/useSubmitGuard';
@@ -86,6 +87,13 @@ const SUPPLIER_FIELD_OPTIONS = [
 
 // Owner-only boolean preference toggles
 const PREFERENCE_SETTINGS = [
+  {
+    key: 'billing_enabled',
+    label: 'Billing',
+    description: 'Bill numbers, Generate bill, receipts, spare and paper bills, Accounting and the GST lines. Turn off to hide all of it. Nothing is deleted.',
+    icon: 'document-text-outline',
+    iconColor: '#607D8B',
+  },
   {
     key: 'pref_walkin_auto_complete',
     label: 'Auto-Complete Walk-in Orders',
@@ -211,15 +219,25 @@ export default function SettingsScreen() {
     .concat(isOwner ? ['gallery_settings'] : [])
     .sort();
 
-  const handlePrefToggle = async (key, currentValue) => {
+  const handlePrefToggle = async (key, currentValue, confirmed = false) => {
     if (!isOwner) return;
     const newValue = currentValue === '1' ? '0' : '1';
+    if (key === 'billing_enabled' && newValue === '0' && !confirmed) {
+      showConfirm(
+        'Turn billing off?',
+        'Bills, receipts, spare bills, paper bills, Accounting and the GST lines will be hidden for everyone, and no new bill numbers are given. Nothing is deleted. You can turn it back on here any time.',
+        () => handlePrefToggle(key, currentValue, true),
+        { confirmLabel: 'Turn off', destructive: true },
+      );
+      return;
+    }
     try {
       await api.updateSettings({ [key]: newValue });
       setSettings((prev) => ({
         ...prev,
         [key]: { ...prev[key], value: newValue },
       }));
+      if (key === 'billing_enabled') loadBillSettings(); // open screens update at once
       if (refreshSettings) await refreshSettings();
     } catch (err) {
       appAlert('Error', err.message || 'Failed to update preference');
@@ -552,7 +570,7 @@ export default function SettingsScreen() {
             }
 
             if (key === 'bill_round_off') {
-              if (!isOwner) return null;
+              if (!isOwner || settings.billing_enabled?.value === '0') return null;
               return (
                 <TouchableOpacity
                   key={key}

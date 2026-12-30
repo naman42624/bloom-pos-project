@@ -12,6 +12,7 @@ import { resolveItemLineTotal } from '../utils/lineTotal';
 import { printSaleBill, printCreditNote } from '../utils/printHelpers';
 import { canGenerateBill, billHint, billLocksItems, showBilledRefund } from '../utils/billRules';
 import GenerateBillSheet from '../components/bill/GenerateBillSheet';
+import useBillSettings from '../hooks/useBillSettings';
 import { paymentRefText } from '../utils/spareRules';
 import { useAuth } from '../context/AuthContext';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
@@ -173,6 +174,8 @@ export default function SaleDetailScreen({ route, navigation }) {
   // A paper bill typed into a spare bill number (bills PR 2): the server
   // refuses Edit Sale on it; the owner changes it from Accounting → Spares
   const isPaperBill = sale?.entry_mode === 'spare';
+  // Owner's Billing switch off: no bills, receipts, credit notes or GST lines
+  const billingOn = useBillSettings().billing_enabled !== false;
   const billRule = canGenerateBill(sale);
   const billLine = billHint({ role: user?.role, sale });
   const [billSheetOpen, setBillSheetOpen] = useState(false);
@@ -1563,7 +1566,7 @@ export default function SaleDetailScreen({ route, navigation }) {
           <Text style={styles.grandLabel}>Grand Total</Text>
           <Text style={styles.grandVal}>₹{Number(sale.grand_total || 0).toFixed(2)}</Text>
         </View>
-        {isGstBill && (
+        {billingOn && isGstBill && (
           <Text style={styles.gstNote}>Includes GST ₹{gstIncluded.toFixed(2)}{sale.invoice_number ? ` · Bill no. ${sale.invoice_number}` : ''}</Text>
         )}
       </View>
@@ -1628,10 +1631,10 @@ export default function SaleDetailScreen({ route, navigation }) {
             </View>
             <Text style={[styles.payAmount, { color: Colors.error }]}>-₹{Number(sale.refund.amount || 0).toFixed(2)}</Text>
           </View>
-          {sale.refund.credit_note_number ? (
+          {billingOn && sale.refund.credit_note_number ? (
             <Text style={[styles.payRef, { marginTop: Spacing.xs }]}>Credit note no. {sale.refund.credit_note_number}</Text>
           ) : null}
-          <TouchableOpacity
+          {billingOn && (<TouchableOpacity
             style={styles.creditNoteBtn}
             onPress={() => printCreditNote(saleId)}
             accessibilityRole="button"
@@ -1639,7 +1642,7 @@ export default function SaleDetailScreen({ route, navigation }) {
           >
             <Ionicons name="print-outline" size={20} color={Colors.primary} />
             <Text style={styles.creditNoteBtnText}>{sale.refund.credit_note_number ? 'Print credit note' : 'Print refund receipt'}</Text>
-          </TouchableOpacity>
+          </TouchableOpacity>)}
         </View>
       )}
 
@@ -1723,7 +1726,8 @@ export default function SaleDetailScreen({ route, navigation }) {
         )}
       </View>
 
-      {/* Receipt button */}
+{billingOn && (<>
+            {/* Receipt button */}
       <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.primary, alignSelf: 'stretch', marginHorizontal: 0, marginTop: Spacing.md }]} onPress={generateReceipt}>
         <Ionicons name="receipt" size={18} color={Colors.white} />
         <Text style={styles.actionBtnText}>Share Receipt / PDF</Text>
@@ -1778,8 +1782,9 @@ export default function SaleDetailScreen({ route, navigation }) {
         onClose={() => setBillSheetOpen(false)}
         onDone={fetchSale}
       />
+      </>)}
 
-      {/* Order status transitions */}
+            {/* Order status transitions */}
       {sale.status === 'pending' && (
         <View style={styles.actions}>
           <TouchableOpacity style={[styles.actionBtn, { backgroundColor: Colors.info, flex: 1 }]} onPress={() => handleStatusTransition('preparing', 'Start Preparing')}>
