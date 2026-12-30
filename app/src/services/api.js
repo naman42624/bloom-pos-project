@@ -511,6 +511,40 @@ class ApiService {
   }
 
   // ─── Stock ──────────────────────────────────────────────
+  // ─── Stock by variant (server/routes/stock-items.js) ────
+  // params: { location_id, q, low: '1', sold_as_is: '1' }
+  getStockItems(params = {}) {
+    const query = new URLSearchParams(params).toString();
+    return this.request(`/stock-items${query ? `?${query}` : ''}`);
+  }
+  getStockVariantHistory(variantId, locationId) {
+    return this.request(`/stock-items/variants/${variantId}/history?location_id=${locationId}`);
+  }
+  createStockItem(body) {
+    return this.request('/stock-items', { method: 'POST', body: JSON.stringify(body) });
+  }
+  updateStockItem(materialId, body) {
+    return this.request(`/stock-items/${materialId}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+  addStockVariant(materialId, body) {
+    return this.request(`/stock-items/${materialId}/variants`, { method: 'POST', body: JSON.stringify(body) });
+  }
+  updateStockVariant(variantId, body) {
+    return this.request(`/stock-items/variants/${variantId}`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+  // body: { location_id, lines: [{ variant_id, packs, pack_size, price_per_pack, selling_price }] }
+  recordStockArrival(body) {
+    return this.request('/stock-items/arrivals', { method: 'POST', body: JSON.stringify(body) });
+  }
+  // body: { location_id, lines: [{ variant_id, counted }] }
+  saveStockCount(body) {
+    return this.request('/stock-items/counts', { method: 'POST', body: JSON.stringify(body) });
+  }
+  // body: { location_id, variant_id, quantity, reason }
+  recordThrownAway(body) {
+    return this.request('/stock-items/thrown-away', { method: 'POST', body: JSON.stringify(body) });
+  }
+
   getStock(params = {}) {
     const query = new URLSearchParams(params).toString();
     return this.request(`/stock${query ? `?${query}` : ''}`);

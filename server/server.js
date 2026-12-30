@@ -113,6 +113,7 @@ app.use('/api/materials', hideCost(), materialsRoutes);
 app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/purchase-orders', purchaseOrdersRoutes);
 app.use('/api/stock', hideCost(), stockRoutes);
+app.use('/api/stock-items', hideCost(), require('./routes/stock-items')); // stock by variant
 app.use('/api/products', hideCost(), productsRoutes);
 app.use('/api/sales', liveChanges(LIVE_ROUTE_KINDS['/api/sales']));
 app.use('/api/sales', salesRoutes);
