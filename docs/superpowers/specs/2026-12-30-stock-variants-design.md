@@ -1,6 +1,6 @@
 # Stock by variant — design (sub-project 8, part 1)
 
-Date: 2026-12-30. Status: draft, waiting for the owner's approval.
+Date: 2026-12-30. Status: approved by the owner 2026-12-30.
 Background: owner decisions of 2026-12-26 (inventory is not kept in the app yet; skip-stock and skip-assignment are deliberate; nothing may depend on stock being right) and the stock/purchasing issues in `docs/audit/2026-12-22-flow-analysis/REGISTER.md`.
 
 ## 1. Why
@@ -85,7 +85,7 @@ Anti-goals (a failure even if it works)
 2. **Stock arrived** (owner, manager, counter): pick item → variant (search, recent first), packs, pack size (pre-filled), price paid per pack, optional selling price, optional supplier → Save. Several lines per arrival. Target: 5 taps for a repeat line.
 3. **Count** (owner, manager, counter): pick an item (or "Running low"), type the shelf number for each variant, Save. The app shows the difference and records a `counted` row with before/after. Blank = not counted. A difference of more than a set amount tells the owner (replaces the add-only "Adjust", UX-022, and the broken reconcile, UX-060; every change has a person and a reason, UX-064).
 4. **Threw away** (owner, manager, counter, florist): item → variant → how many → optional reason (wilted / broken / other) → Save.
-5. **Item and variants** (owner, manager): name, category, sold as-is or loose, variants with their fields; add a variant in one line.
+5. **Item and variants** (owner, manager, counter): name, category, sold as-is or loose, variants with their fields; add a variant in one line.
 
 ### 6.4 Selling a variant
 
@@ -133,6 +133,6 @@ Unchanged in what they do. They still take stock from the item; for an item with
 
 Screen layout within `app-ui-quality` and `staff-ux-checklist`; route names; how the scanner disambiguates codes; the plan's task split (suggested: data + migration; arrivals/count/throw-away; checkout + labels; PO fixes; report).
 
-## 9. Open question for the owner
+## 9. Owner's answer (2026-12-30)
 
-- Who may create a new item or variant (a new teddy design)? Owner and manager only, or counter staff too? (This is also open question 3 from the flow analysis: "Should counter staff keep creating products?")
+- Owner, manager **and counter staff** may create a new item or variant (screen 5 in §6.3 is open to all three). This also answers flow-analysis question 3 for stock items.
