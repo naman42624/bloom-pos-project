@@ -1070,6 +1070,65 @@ check('final: a typed 20-digit run is two numbers, no 20-digit customer is creat
   assert(u && /9899500004/.test(u.phone), `phone ${JSON.stringify(u)}`);
 });
 
-async function allCleanup() { await ffCleanup(); await t8Cleanup(); await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
+// ---- Faster slip typing (2026-12-26) ----
+async function seCleanup() {
+  const db = await getDb();
+  const ids = (await db.prepare("SELECT id FROM users WHERE regexp_replace(phone, '\\D', '', 'g') LIKE '98995100%' OR name LIKE 'Se %'").all()).map((x) => x.id);
+  for (const id of ids) {
+    await db.prepare('DELETE FROM customer_slips WHERE sender_customer_id = ? OR receiver_customer_id = ?').run(id, id).catch(() => {});
+    await db.prepare('DELETE FROM customer_addresses WHERE customer_id = ?').run(id).catch(() => {});
+    await db.prepare('DELETE FROM users WHERE id = ?').run(id).catch(() => {});
+  }
+  await db.prepare("DELETE FROM customer_slips WHERE address LIKE 'Se %' OR items_text LIKE 'Se %'").run().catch(() => {});
+}
+check('slip typing: phone-match returns saved addresses newest first and the last slip as sender', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  await seCleanup();
+  const r1 = await h.api('POST', slipsUrl, t, { sender_name: 'Se Sender', sender_phone: '9899510001', receiver_name: 'Se Old', receiver_phone: '9899510002', address: 'Se 1 Old Road', relation: 'Friend', date: '2024-01-05' });
+  assert(r1.status === 201, `slip1 ${r1.status} ${JSON.stringify(r1.body)}`);
+  const r2 = await h.api('POST', slipsUrl, t, { sender_name: 'Se Sender', sender_phone: '9899510001', receiver_name: 'Se Wife', receiver_phone: '9899510003', address: 'Se 2 New Road', relation: 'Wife', date: '2024-06-05' });
+  assert(r2.status === 201, `slip2 ${r2.status}`);
+  const rc = await h.api('GET', `${chUrl}/phone-match?phone=9899510003`, t);
+  assert(rc.status === 200 && Array.isArray(rc.body.data.addresses) && rc.body.data.addresses[0] === 'Se 2 New Road', `receiver ${JSON.stringify(rc.body)}`);
+  const s = await h.api('GET', `${chUrl}/phone-match?phone=9899510001`, t);
+  const ls = s.body.data.last_slip;
+  assert(ls && ls.receiver_name === 'Se Wife' && ls.receiver_phone === '9899510003' && ls.relation === 'Wife' && ls.address === 'Se 2 New Road', `last ${JSON.stringify(s.body)}`);
+  assert(Array.isArray(s.body.data.addresses), 'sender addresses array');
+});
+check('slip typing: a matched customer with nothing gets empty addresses and no last slip', async () => {
+  const t = await t3Owner(); const db = await getDb();
+  await t5Cust(db, 'Se Bare', '9899510009');
+  const r = await h.api('GET', `${chUrl}/phone-match?phone=9899510009`, t);
+  assert(r.status === 200 && r.body.data && r.body.data.addresses.length === 0 && r.body.data.last_slip === null, JSON.stringify(r.body));
+});
+check('slip typing: address-suggest needs 3 letters, matches anywhere, treats % and _ literally', async () => {
+  const t = await t3Owner();
+  const a = await h.api('GET', `${chUrl}/address-suggest?q=Se`, t);
+  assert(a.status === 200 && Array.isArray(a.body.data) && a.body.data.length === 0, `short ${JSON.stringify(a.body)}`);
+  const b = await h.api('GET', `${chUrl}/address-suggest?q=${encodeURIComponent('new road')}`, t);
+  assert(b.status === 200 && b.body.data.includes('Se 2 New Road') && b.body.data.length <= 5, `match ${JSON.stringify(b.body)}`);
+  const c = await h.api('GET', `${chUrl}/address-suggest?q=${encodeURIComponent('%%%')}`, t);
+  assert(c.status === 200 && c.body.data.length === 0, `wildcard ${JSON.stringify(c.body)}`);
+  const d = await h.api('GET', `${chUrl}/address-suggest?q=${encodeURIComponent('Se_2')}`, t);
+  assert(d.status === 200 && !d.body.data.includes('Se 2 New Road'), `underscore ${JSON.stringify(d.body)}`);
+});
+check('slip typing: slip-recents lists common items and card messages', async () => {
+  const t = await t3Owner();
+  for (let i = 0; i < 2; i++) {
+    const r = await h.api('POST', slipsUrl, t, { sender_name: `Se Rec${i}`, items_text: 'Se Red roses', card_message: 'Se Happy day' });
+    assert(r.status === 201, `slip ${r.status}`);
+  }
+  const r = await h.api('GET', `${chUrl}/slip-recents`, t);
+  assert(r.status === 200 && Array.isArray(r.body.data.items) && Array.isArray(r.body.data.card_messages), JSON.stringify(r.body));
+  assert(r.body.data.items.length <= 5 && r.body.data.card_messages.length <= 5, 'cap 5');
+  assert(r.body.data.items.includes('Se Red roses') && r.body.data.card_messages.includes('Se Happy day'), JSON.stringify(r.body.data));
+});
+check('slip typing: counter_staff gets 403 on address-suggest and slip-recents', async () => {
+  const tok = jwt.sign({ id: 7778 }, process.env.JWT_SECRET);
+  assert((await h.api('GET', `${chUrl}/address-suggest?q=road`, tok)).status === 403, 'suggest');
+  assert((await h.api('GET', `${chUrl}/slip-recents`, tok)).status === 403, 'recents');
+});
+
+async function allCleanup() { await seCleanup(); await ffCleanup(); await t8Cleanup(); await t7Cleanup(); await t6Cleanup(); await t4Cleanup(); await t3Cleanup(); }
 
 h.run({ cleanup: allCleanup });
