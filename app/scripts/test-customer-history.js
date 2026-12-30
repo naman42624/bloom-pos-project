@@ -255,6 +255,15 @@ test('lastSlipLabel', () => {
   assert.strictEqual(sf.lastSlipLabel({ receiver_phone: '9800000001' }), 'Same as last time: 9800000001');
 });
 
+test('nameAfterMatch: fills an empty box, follows a corrected phone, never touches typed text', () => {
+  assert.deepStrictEqual(sf.nameAfterMatch('', '', { name: 'Asha' }), { name: 'Asha', auto: 'Asha' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Typed', '', { name: 'Asha' }), { name: 'Typed', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha', 'Asha', null), { name: '', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha', 'Asha', { name: 'Bina' }), { name: 'Bina', auto: 'Bina' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha K', 'Asha', { name: 'Bina' }), { name: 'Asha K', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('', '', null), { name: '', auto: '' });
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log(`PASS ${n}`); } catch (e) { failed++; console.log(`FAIL ${n}\n   ${e.message}`); }

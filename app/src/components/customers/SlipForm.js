@@ -11,7 +11,7 @@ import useSubmitGuard from '../../hooks/useSubmitGuard';
 import { appAlert, showConfirm } from '../../utils/alert';
 import { savedAsText } from '../../utils/customerNames';
 import { slipFormProblem, slipPayload, carryOver, emptySlip, slipToForm, lookupKey, slipDayText, RELATIONS,
-  swapParties, fillFromLastSlip, lastSlipLabel, shiftSlipDay } from '../../utils/slipForm';
+  swapParties, fillFromLastSlip, lastSlipLabel, shiftSlipDay, nameAfterMatch } from '../../utils/slipForm';
 import { makeLatest } from '../../utils/reminderLoad';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
@@ -97,6 +97,8 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
   const focus = (r) => () => { if (r.current && r.current.focus) r.current.focus(); };
   const latest = useRef({ sender: makeLatest(), receiver: makeLatest(), address: makeLatest() }).current;
   const [addrSug, setAddrSug] = useState([]);
+  // The name each phone match filled in, so a corrected phone can replace it (typed names are never touched).
+  const autoName = useRef({ sender: '', receiver: '' });
   const addrTimer = useRef(null);
   const [recents, setRecents] = useState({ items: [], card_messages: [] });
   const set = (k) => (v) => setF((p) => ({ ...p, [k]: v }));
@@ -117,10 +119,18 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
   useEffect(() => () => { if (addrTimer.current) clearTimeout(addrTimer.current); }, []);
 
   // Live match: when a phone has 10 digits, ask who it is. A late answer for an older number is ignored.
+  const applyName = useCallback((party, found) => {
+    setF((p) => {
+      const r = nameAfterMatch(p[`${party}_name`], autoName.current[party], found);
+      autoName.current[party] = r.auto;
+      return r.name === p[`${party}_name`] ? p : { ...p, [`${party}_name`]: r.name };
+    });
+  }, []);
+
   const lookup = useCallback((party, phone) => {
     const key = lookupKey(phone);
     const id = latest[party].next();
-    if (!key) { setMatch((m) => ({ ...m, [party]: null })); return; }
+    if (!key) { setMatch((m) => ({ ...m, [party]: null })); applyName(party, null); return; }
     api.phoneMatch(key).then((res) => {
       if (!latest[party].isCurrent(id)) return;
       const d = res && res.data;
@@ -131,9 +141,9 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
       setMatch((m) => ({ ...m, [party]: found }));
       setChoice((c) => ({ ...c, [party]: 'keep' }));
       // A known number fills an empty name box; a typed name is never replaced.
-      if (found) setF((p) => (String(p[`${party}_name`] || '').trim() ? p : { ...p, [`${party}_name`]: found.name }));
-    }).catch(() => { if (latest[party].isCurrent(id)) setMatch((m) => ({ ...m, [party]: null })); });
-  }, [latest]);
+      applyName(party, found);
+    }).catch(() => { if (latest[party].isCurrent(id)) { setMatch((m) => ({ ...m, [party]: null })); applyName(party, null); } });
+  }, [latest, applyName]);
 
   const onPhone = (party) => (v) => { set(`${party}_phone`)(v); lookup(party, v); };
 
@@ -170,9 +180,15 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
   };
 
   const swap = () => {
+    const a = autoName.current;
+    autoName.current = { sender: a.receiver, receiver: a.sender };
     setF((p) => swapParties(p));
     setMatch((m) => ({ sender: m.receiver, receiver: m.sender }));
     setChoice((c) => ({ sender: c.receiver, receiver: c.sender }));
+    // A lookup still on its way belongs to the old side: cancel it and ask again for both swapped numbers.
+    latest.sender.next(); latest.receiver.next();
+    if (lookupKey(f.receiver_phone)) lookup('sender', f.receiver_phone);
+    if (lookupKey(f.sender_phone)) lookup('receiver', f.sender_phone);
   };
 
   const buildResolve = () => {
@@ -204,7 +220,8 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
       setF((cur) => ({ ...emptySlip(), ...carryOver(cur) }));
       setMatch({ sender: null, receiver: null });
       setChoice({ sender: 'keep', receiver: 'keep' });
-      latest.address.next();
+      latest.address.next(); latest.sender.next(); latest.receiver.next();
+      autoName.current = { sender: '', receiver: '' };
       setAddrSug([]);
       loadRecents();
       setError('');

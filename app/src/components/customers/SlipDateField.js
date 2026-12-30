@@ -3,6 +3,11 @@ import React, { useRef, useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import DateTimePickerModal from '../DateTimePickerModal';
+
+let AndroidPicker = null;
+if (Platform.OS === 'android') {
+  try { AndroidPicker = require('@react-native-community/datetimepicker').DateTimePickerAndroid; } catch (e) { AndroidPicker = null; }
+}
 import { parseSlipDay, shiftSlipDay, slipDayToIso, isoToSlipDay } from '../../utils/slipForm';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
@@ -47,6 +52,14 @@ export default function SlipDateField({ value, onChange, onShift, disabled, inpu
       el.focus(); el.click();
       return;
     }
+    if (AndroidPicker) {
+      // Android: the phone's own date dialog, which also stops a date after today.
+      AndroidPicker.open({
+        value: new Date(`${calendarStart(value)}T00:00:00`), mode: 'date', maximumDate: new Date(),
+        onChange: (e, d) => { if (e && e.type === 'set' && d) onChange(isoToSlipDay(isoOf(d))); },
+      });
+      return;
+    }
     setOpen(true);
   };
 
@@ -70,7 +83,7 @@ export default function SlipDateField({ value, onChange, onShift, disabled, inpu
         <StepChip label="− 1 day" hint="One day earlier" disabled={disabled || !prev} onPress={() => (onShift ? onShift(-1) : onChange(prev))} />
         <StepChip label="+ 1 day" hint="One day later" disabled={disabled || !next} onPress={() => (onShift ? onShift(1) : onChange(next))} />
       </View>
-      {Platform.OS !== 'web' ? (
+      {Platform.OS === 'ios' || (Platform.OS === 'android' && !AndroidPicker) ? (
         <DateTimePickerModal visible={open} mode="date" title="Date on the slip" maximumDate={new Date()}
           value={new Date(`${calendarStart(value)}T00:00:00`)}
           onConfirm={(d) => { setOpen(false); onChange(isoToSlipDay(isoOf(d))); }} onCancel={() => setOpen(false)} />

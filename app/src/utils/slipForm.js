@@ -198,3 +198,14 @@ export function lastSlipLabel(last) {
   const addr = t(l.address) ? cut(t(l.address), 30) : '';
   return `Same as last time: ${[head, addr].filter(Boolean).join(', ')}`;
 }
+
+// The name box after a phone match changes. auto = the name the app filled in last time ('' if the box holds typed text).
+// Empty box -> the match fills it. A box still holding the app's own fill follows the new match (or clears).
+// Text the person typed is never touched.
+export function nameAfterMatch(current, auto, found) {
+  const cur = t(current);
+  const mine = !cur || (!!auto && cur === auto);
+  if (!mine) return { name: current, auto: '' };
+  if (found && found.name) return { name: found.name, auto: found.name };
+  return { name: '', auto: '' };
+}
