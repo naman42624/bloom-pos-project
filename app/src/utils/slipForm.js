@@ -120,3 +120,81 @@ export function reviewCount(d) {
   const x = d || {};
   return (x.clashes || []).length + (x.unlinked || []).length + (x.possible_same || []).length;
 }
+
+// ---- Faster slip typing (2026-12-26) ----
+// Day-first reading of a typed slip date. Mirrors server/utils/slip-dates.js parseSlipDate(value, 'dmy') for text. Change both together.
+const MONTH_NUM = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
+const pad2 = (n) => String(n).padStart(2, '0');
+function validDay(y, m, d) {
+  if (!(m >= 1 && m <= 12 && d >= 1 && d <= 31)) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+function fullYear(yy, nowYear) {
+  if (yy >= 100) return yy;
+  return yy <= (nowYear % 100) + 1 ? 2000 + yy : 1900 + yy;
+}
+
+// '11 Dec 2025' -> { iso: '2025-12-11', yearUnknown: false }; '11 Dec' -> { iso: '2000-12-11', yearUnknown: true }; unreadable -> null.
+export function parseSlipDay(text, nowYear = new Date().getFullYear()) {
+  const s = t(text);
+  if (!s) return null;
+  const ok = (y, m, d, yearUnknown = false) => (validDay(y, m, d) ? { iso: `${y}-${pad2(m)}-${pad2(d)}`, yearUnknown } : null);
+  let m;
+  if ((m = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/))) return ok(+m[1], +m[2], +m[3]);
+  if ((m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2}|\d{4})$/))) return ok(fullYear(+m[3], nowYear), +m[2], +m[1]);
+  if ((m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})$/))) return ok(2000, +m[2], +m[1], true);
+  if ((m = s.match(/^(\d{1,2})(?:st|nd|rd|th)?[\s\-.,\/]*([A-Za-z]{3,9})\.?(?:[\s\-.,\/]*(\d{2}|\d{4}))?$/))) {
+    const mon = MONTH_NUM[m[2].slice(0, 3).toLowerCase()];
+    if (mon) return m[3] ? ok(fullYear(+m[3], nowYear), mon, +m[1]) : ok(2000, mon, +m[1], true);
+  }
+  if ((m = s.match(/^([A-Za-z]{3,9})\.?[\s\-.]*(\d{1,2})(?:st|nd|rd|th)?(?:[\s\-.,]*(\d{2}|\d{4}))?$/))) {
+    const mon = MONTH_NUM[m[1].slice(0, 3).toLowerCase()];
+    if (mon) return m[3] ? ok(fullYear(+m[3], nowYear), mon, +m[2]) : ok(2000, mon, +m[2], true);
+  }
+  return null;
+}
+
+// The typed date moved by delta days, as '12 Dec 2025' ('12 Dec' when it has no year; it wraps inside the year). Null when unreadable.
+export function shiftSlipDay(text, delta) {
+  const p = parseSlipDay(text);
+  if (!p) return null;
+  const [y, mo, d] = p.iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d + Number(delta || 0)));
+  if (p.yearUnknown) dt.setUTCFullYear(2000);
+  return slipDayText(`${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`);
+}
+
+// For the calendar: a full date only ('' when the box has no year or cannot be read).
+export function slipDayToIso(text) {
+  const p = parseSlipDay(text);
+  return p && !p.yearUnknown ? p.iso : '';
+}
+export const isoToSlipDay = (iso) => slipDayText(iso);
+
+// "Swap sender ↔ receiver": phones and names change places, everything else stays.
+export function swapParties(f) {
+  const x = f || {};
+  return { ...x, sender_phone: x.receiver_phone, sender_name: x.receiver_name, receiver_phone: x.sender_phone, receiver_name: x.sender_name };
+}
+
+// "Same as last time": fills receiver name, phone, relation and address, but only boxes that are still empty.
+export function fillFromLastSlip(f, last) {
+  const x = { ...(f || {}) };
+  if (!last) return x;
+  for (const [k, v] of [['receiver_name', last.receiver_name], ['receiver_phone', last.receiver_phone], ['relation', last.relation], ['address', last.address]]) {
+    if (!t(x[k]) && t(v)) x[k] = t(v);
+  }
+  return x;
+}
+
+const cut = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+// 'Same as last time: Priya (Wife), Model Town'
+export function lastSlipLabel(last) {
+  const l = last || {};
+  const who = t(l.receiver_name) || t(l.receiver_phone);
+  const rel = t(l.relation);
+  const head = [who, who && rel ? `(${rel})` : rel].filter(Boolean).join(' ');
+  const addr = t(l.address) ? cut(t(l.address), 30) : '';
+  return `Same as last time: ${[head, addr].filter(Boolean).join(', ')}`;
+}
