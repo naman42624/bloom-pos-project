@@ -1147,6 +1147,12 @@ class ApiService {
   phoneMatch(phone) {
     return this.request(`/customer-history/phone-match?phone=${encodeURIComponent(phone)}`);
   }
+  addressSuggest(q) {
+    return this.request(`/customer-history/address-suggest?q=${encodeURIComponent(q)}`);
+  }
+  slipRecents() {
+    return this.request('/customer-history/slip-recents');
+  }
   getSlipReviewCount() {
     return this.request('/customer-history/review/count');
   }

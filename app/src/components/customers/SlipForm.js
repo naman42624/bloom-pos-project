@@ -6,10 +6,12 @@ import api from '../../services/api';
 import Button from '../Button';
 import OccasionPicker from '../OccasionPicker';
 import SavedAsNote from '../SavedAsNote';
+import SlipDateField from './SlipDateField';
 import useSubmitGuard from '../../hooks/useSubmitGuard';
 import { appAlert, showConfirm } from '../../utils/alert';
 import { savedAsText } from '../../utils/customerNames';
-import { slipFormProblem, slipPayload, carryOver, emptySlip, slipToForm, lookupKey, slipDayText, RELATIONS } from '../../utils/slipForm';
+import { slipFormProblem, slipPayload, carryOver, emptySlip, slipToForm, lookupKey, slipDayText, RELATIONS,
+  swapParties, fillFromLastSlip, lastSlipLabel, shiftSlipDay, nameAfterMatch } from '../../utils/slipForm';
 import { makeLatest } from '../../utils/reminderLoad';
 import { Colors, FontSize, Spacing, BorderRadius, TouchTarget } from '../../constants/theme';
 
@@ -27,23 +29,40 @@ function Chip({ label, on, onPress, hint }) {
   );
 }
 
+// A row of tap-to-fill suggestions. Values equal to what is already typed are left out.
+function Suggestions({ values, current, onPick, label, disabled }) {
+  const cur = String(current || '').trim().toLowerCase();
+  const list = (values || []).filter((v) => v && v.trim().toLowerCase() !== cur);
+  if (!list.length || disabled) return null;
+  return (
+    <View style={styles.row} accessibilityLabel={label}>
+      {list.map((v) => (
+        <TouchableOpacity key={v} style={styles.sug} onPress={() => onPick(v)} accessibilityRole="button" accessibilityLabel={`Fill: ${v}`}>
+          <Text style={styles.sugText} numberOfLines={1}>{v}</Text>
+        </TouchableOpacity>
+      ))}
+    </View>
+  );
+}
+
 // One phone box with the live "already a customer" match and the three name choices.
-function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, onPhone, onName, onChoice, phoneRef, disabled }) {
+function PartyBlock({ title, phoneLabel, nameLabel, phone, name, match, choice, onPhone, onName, onChoice, phoneRef, nameRef, onNameSubmit, disabled }) {
   const differs = !!(match && savedAsText(match.name, name));
   return (
     <View>
       <Text style={styles.label}>{phoneLabel}</Text>
       <TextInput ref={phoneRef} editable={!disabled} style={styles.input} value={phone} onChangeText={onPhone} placeholder="10-digit mobile number"
-        placeholderTextColor={Colors.textLight} keyboardType="phone-pad" accessibilityLabel={phoneLabel} />
+        placeholderTextColor={Colors.textLight} keyboardType="phone-pad" accessibilityLabel={phoneLabel}
+        returnKeyType="next" blurOnSubmit={false} onSubmitEditing={() => nameRef && nameRef.current && nameRef.current.focus()} />
       {match ? (
         <TouchableOpacity style={styles.match} onPress={() => onName(match.name)} accessibilityRole="button"
           accessibilityLabel={`${match.name}, ${match.order_count} orders. Tap to fill the name.`}>
-          <Text style={styles.matchText}>✓ {match.name} · {match.order_count} order{match.order_count === 1 ? '' : 's'} — tap to fill name</Text>
+          <Text style={styles.matchText}>✓ {match.name} · {match.order_count} order{match.order_count === 1 ? '' : 's'}{String(name || '').trim() === match.name ? '' : ' — tap to fill name'}</Text>
         </TouchableOpacity>
       ) : null}
       <Text style={styles.label}>{nameLabel}</Text>
-      <TextInput editable={!disabled} style={styles.input} value={name} onChangeText={onName} placeholder="Name as written on the slip"
-        placeholderTextColor={Colors.textLight} accessibilityLabel={nameLabel} />
+      <TextInput ref={nameRef} editable={!disabled} style={styles.input} value={name} onChangeText={onName} placeholder="Name as written on the slip"
+        placeholderTextColor={Colors.textLight} accessibilityLabel={nameLabel} returnKeyType="next" blurOnSubmit={false} onSubmitEditing={onNameSubmit} />
       {match ? <SavedAsNote savedName={match.name} typedName={name} /> : null}
       {differs ? (
         <View style={styles.choiceRow}>
@@ -74,7 +93,14 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const firstRef = useRef(null);
-  const latest = useRef({ sender: makeLatest(), receiver: makeLatest() }).current;
+  const refs = { senderName: useRef(null), receiverPhone: useRef(null), receiverName: useRef(null), address: useRef(null), items: useRef(null), amount: useRef(null) };
+  const focus = (r) => () => { if (r.current && r.current.focus) r.current.focus(); };
+  const latest = useRef({ sender: makeLatest(), receiver: makeLatest(), address: makeLatest() }).current;
+  const [addrSug, setAddrSug] = useState([]);
+  // The name each phone match filled in, so a corrected phone can replace it (typed names are never touched).
+  const autoName = useRef({ sender: '', receiver: '' });
+  const addrTimer = useRef(null);
+  const [recents, setRecents] = useState({ items: [], card_messages: [] });
   const set = (k) => (v) => setF((p) => ({ ...p, [k]: v }));
 
   useEffect(() => {
@@ -83,20 +109,87 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
     }).catch(() => {});
   }, []);
 
+  const loadRecents = useCallback(() => {
+    api.slipRecents().then((res) => {
+      const d = (res && res.data) || {};
+      setRecents({ items: Array.isArray(d.items) ? d.items : [], card_messages: Array.isArray(d.card_messages) ? d.card_messages : [] });
+    }).catch(() => {});
+  }, []);
+  useEffect(() => { if (active) loadRecents(); }, [active, loadRecents]);
+  useEffect(() => () => { if (addrTimer.current) clearTimeout(addrTimer.current); }, []);
+
   // Live match: when a phone has 10 digits, ask who it is. A late answer for an older number is ignored.
+  const applyName = useCallback((party, found) => {
+    setF((p) => {
+      const r = nameAfterMatch(p[`${party}_name`], autoName.current[party], found);
+      autoName.current[party] = r.auto;
+      return r.name === p[`${party}_name`] ? p : { ...p, [`${party}_name`]: r.name };
+    });
+  }, []);
+
   const lookup = useCallback((party, phone) => {
     const key = lookupKey(phone);
     const id = latest[party].next();
-    if (!key) { setMatch((m) => ({ ...m, [party]: null })); return; }
+    if (!key) { setMatch((m) => ({ ...m, [party]: null })); applyName(party, null); return; }
     api.phoneMatch(key).then((res) => {
       if (!latest[party].isCurrent(id)) return;
       const d = res && res.data;
-      setMatch((m) => ({ ...m, [party]: d && d.name ? { name: d.name, order_count: Number(d.order_count || 0) } : null }));
+      const found = d && d.name ? {
+        name: d.name, order_count: Number(d.order_count || 0),
+        addresses: Array.isArray(d.addresses) ? d.addresses : [], last_slip: d.last_slip || null,
+      } : null;
+      setMatch((m) => ({ ...m, [party]: found }));
       setChoice((c) => ({ ...c, [party]: 'keep' }));
-    }).catch(() => { if (latest[party].isCurrent(id)) setMatch((m) => ({ ...m, [party]: null })); });
-  }, [latest]);
+      // A known number fills an empty name box; a typed name is never replaced.
+      applyName(party, found);
+    }).catch(() => { if (latest[party].isCurrent(id)) { setMatch((m) => ({ ...m, [party]: null })); applyName(party, null); } });
+  }, [latest, applyName]);
 
   const onPhone = (party) => (v) => { set(`${party}_phone`)(v); lookup(party, v); };
+
+  // Address typeahead: asks after a short pause; an answer for older text is ignored.
+  const onAddress = (v) => {
+    set('address')(v);
+    if (addrTimer.current) clearTimeout(addrTimer.current);
+    const id = latest.address.next();
+    const q = String(v || '').trim();
+    if (q.length < 3) { setAddrSug([]); return; }
+    addrTimer.current = setTimeout(() => {
+      api.addressSuggest(q).then((res) => {
+        if (latest.address.isCurrent(id)) setAddrSug(Array.isArray(res && res.data) ? res.data : []);
+      }).catch(() => { if (latest.address.isCurrent(id)) setAddrSug([]); });
+    }, 250);
+  };
+  const pickAddress = (v) => { latest.address.next(); setAddrSug([]); set('address')(v); };
+
+  // The receiver's saved addresses; with no receiver number typed, the sender's.
+  const savedAddrs = lookupKey(f.receiver_phone)
+    ? ((match.receiver && match.receiver.addresses) || [])
+    : ((match.sender && match.sender.addresses) || []);
+  const curAddr = String(f.address || '').trim().toLowerCase();
+  const typed = addrSug.filter((a) => a.toLowerCase() !== curAddr && !savedAddrs.some((x) => x.toLowerCase() === a.toLowerCase()));
+
+  const lastSlip = match.sender && match.sender.last_slip;
+  const lastFill = lastSlip ? fillFromLastSlip(f, lastSlip) : null;
+  const lastUseful = !!lastFill && ['receiver_name', 'receiver_phone', 'relation', 'address'].some((k) => lastFill[k] !== f[k]);
+  const useLastSlip = () => {
+    if (!lastFill) return;
+    const phoneChanged = lastFill.receiver_phone !== f.receiver_phone;
+    setF(lastFill);
+    if (phoneChanged) lookup('receiver', lastFill.receiver_phone);
+  };
+
+  const swap = () => {
+    const a = autoName.current;
+    autoName.current = { sender: a.receiver, receiver: a.sender };
+    setF((p) => swapParties(p));
+    setMatch((m) => ({ sender: m.receiver, receiver: m.sender }));
+    setChoice((c) => ({ sender: c.receiver, receiver: c.sender }));
+    // A lookup still on its way belongs to the old side: cancel it and ask again for both swapped numbers.
+    latest.sender.next(); latest.receiver.next();
+    if (lookupKey(f.receiver_phone)) lookup('sender', f.receiver_phone);
+    if (lookupKey(f.sender_phone)) lookup('receiver', f.sender_phone);
+  };
 
   const buildResolve = () => {
     const r = {};
@@ -127,6 +220,10 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
       setF((cur) => ({ ...emptySlip(), ...carryOver(cur) }));
       setMatch({ sender: null, receiver: null });
       setChoice({ sender: 'keep', receiver: 'keep' });
+      latest.address.next(); latest.sender.next(); latest.receiver.next();
+      autoName.current = { sender: '', receiver: '' };
+      setAddrSug([]);
+      loadRecents();
       setError('');
       setTimeout(() => { if (firstRef.current && firstRef.current.focus) firstRef.current.focus(); }, 120);
     } catch (e) {
@@ -180,16 +277,37 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
           </View>
 
           <PartyBlock title="Sender" phoneLabel="Sender phone" nameLabel="Sender name" phone={f.sender_phone} name={f.sender_name}
-            match={match.sender} choice={choice.sender} phoneRef={firstRef} disabled={busy}
+            match={match.sender} choice={choice.sender} phoneRef={firstRef} nameRef={refs.senderName} onNameSubmit={focus(refs.receiverPhone)} disabled={busy}
             onPhone={onPhone('sender')} onName={set('sender_name')} onChoice={(k) => setChoice((c) => ({ ...c, sender: k }))} />
+          {lastUseful && !busy ? (
+            <TouchableOpacity style={styles.last} onPress={useLastSlip} accessibilityRole="button"
+              accessibilityLabel={`${lastSlipLabel(lastSlip)}. Tap to fill the receiver, relation and address.`}>
+              <Text style={styles.lastText} numberOfLines={2}>↺ {lastSlipLabel(lastSlip)}</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          <TouchableOpacity style={styles.swap} onPress={swap} disabled={busy} accessibilityRole="button"
+            accessibilityLabel="Swap sender and receiver">
+            <Text style={styles.swapText}>⇅ Swap sender ↔ receiver</Text>
+          </TouchableOpacity>
 
           <PartyBlock title="Receiver" phoneLabel="Receiver phone" nameLabel="Receiver name" phone={f.receiver_phone} name={f.receiver_name}
-            match={match.receiver} choice={choice.receiver} disabled={busy}
+            match={match.receiver} choice={choice.receiver} phoneRef={refs.receiverPhone} nameRef={refs.receiverName} onNameSubmit={focus(refs.address)} disabled={busy}
             onPhone={onPhone('receiver')} onName={set('receiver_name')} onChoice={(k) => setChoice((c) => ({ ...c, receiver: k }))} />
 
           <Text style={styles.label}>Address</Text>
-          <TextInput editable={!busy} style={[styles.input, styles.multi]} value={f.address} onChangeText={set('address')} multiline
+          <Suggestions values={savedAddrs} current={f.address} onPick={pickAddress} label="Saved addresses" disabled={busy} />
+          <TextInput ref={refs.address} editable={!busy} style={[styles.input, styles.multi]} value={f.address} onChangeText={onAddress} multiline
             placeholder="Where it was delivered" placeholderTextColor={Colors.textLight} accessibilityLabel="Address" />
+          {typed.length > 0 && !busy ? (
+            <View style={styles.drop} accessibilityLabel="Matching addresses">
+              {typed.map((a) => (
+                <TouchableOpacity key={a} style={styles.dropRow} onPress={() => pickAddress(a)} accessibilityRole="button" accessibilityLabel={`Fill: ${a}`}>
+                  <Text style={styles.dropText} numberOfLines={2}>{a}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          ) : null}
 
           <Text style={styles.label}>Receiver is the sender's</Text>
           <View style={styles.row}>
@@ -203,9 +321,8 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
             onChange={(o) => setF((p) => ({ ...p, ...o }))} />
 
           <Text style={styles.label}>Date on the slip</Text>
-          <TextInput style={[styles.input, f.no_date && styles.inputOff]} value={f.no_date ? '' : f.slip_date} editable={!f.no_date && !busy}
-            onChangeText={set('slip_date')} placeholder="For example 11 Dec 2025 or 11/12/2025" placeholderTextColor={Colors.textLight}
-            accessibilityLabel="Date on the slip" />
+          <SlipDateField value={f.slip_date} onChange={set('slip_date')} disabled={f.no_date || busy}
+            onShift={(d) => setF((p) => ({ ...p, slip_date: shiftSlipDay(p.slip_date, d) || p.slip_date }))} />
           <View style={styles.row}>
             <Chip label="Year unknown" on={f.year_unknown} onPress={() => setF((p) => ({ ...p, year_unknown: !p.year_unknown, no_date: false }))}
               hint="Year unknown. Only the day and month will be saved." />
@@ -215,13 +332,15 @@ export default function SlipForm({ active = true, slip = null, onDone, onCancel 
           <Text style={styles.label}>Card message</Text>
           <TextInput editable={!busy} style={[styles.input, styles.multi]} value={f.card_message} onChangeText={set('card_message')} multiline
             placeholder="What the card said" placeholderTextColor={Colors.textLight} accessibilityLabel="Card message" />
+          <Suggestions values={recents.card_messages} current={f.card_message} onPick={set('card_message')} label="Recent card messages" disabled={busy} />
 
           <Text style={styles.label}>Items</Text>
-          <TextInput editable={!busy} style={styles.input} value={f.items_text} onChangeText={set('items_text')} placeholder="For example, Red roses bouquet"
-            placeholderTextColor={Colors.textLight} accessibilityLabel="Items" />
+          <TextInput ref={refs.items} editable={!busy} style={styles.input} value={f.items_text} onChangeText={set('items_text')} placeholder="For example, Red roses bouquet"
+            placeholderTextColor={Colors.textLight} accessibilityLabel="Items" returnKeyType="next" blurOnSubmit={false} onSubmitEditing={focus(refs.amount)} />
+          <Suggestions values={recents.items} current={f.items_text} onPick={set('items_text')} label="Recent items" disabled={busy} />
 
           <Text style={styles.label}>Amount (₹)</Text>
-          <TextInput editable={!busy} style={styles.input} value={f.amount} onChangeText={set('amount')} keyboardType="numeric" placeholder="Optional"
+          <TextInput ref={refs.amount} editable={!busy} style={styles.input} value={f.amount} onChangeText={set('amount')} keyboardType="numeric" placeholder="Optional"
             placeholderTextColor={Colors.textLight} accessibilityLabel="Amount in rupees" />
 
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
@@ -262,5 +381,14 @@ const styles = StyleSheet.create({
   matchText: { fontSize: FontSize.sm, fontWeight: '700', color: Colors.text },
   error: { fontSize: FontSize.md, color: Colors.error, fontWeight: '600', marginVertical: Spacing.sm },
   done: { fontSize: FontSize.md, color: Colors.success, fontWeight: '700', marginVertical: Spacing.sm },
+  sug: { minHeight: TouchTarget.minHeight, maxWidth: '100%', paddingHorizontal: Spacing.md, justifyContent: 'center', borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.primaryGlow, marginRight: Spacing.sm, marginBottom: Spacing.sm },
+  sugText: { fontSize: FontSize.md, fontWeight: '600', color: Colors.text },
+  drop: { borderWidth: 1, borderColor: Colors.border, borderRadius: BorderRadius.md, backgroundColor: Colors.white, marginBottom: Spacing.sm, overflow: 'hidden' },
+  dropRow: { minHeight: TouchTarget.minHeight, justifyContent: 'center', paddingHorizontal: Spacing.md, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: Colors.border },
+  dropText: { fontSize: FontSize.md, color: Colors.text },
+  last: { minHeight: TouchTarget.minHeight, justifyContent: 'center', paddingHorizontal: Spacing.md, paddingVertical: 6, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: Colors.primary, backgroundColor: Colors.primaryGlow, marginTop: Spacing.xs, marginBottom: Spacing.xs },
+  lastText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
+  swap: { minHeight: TouchTarget.minHeight, justifyContent: 'center', alignSelf: 'flex-start', paddingHorizontal: Spacing.sm, marginTop: Spacing.xs },
+  swapText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   hint: { fontSize: FontSize.xs, color: Colors.textLight, textAlign: 'center', marginTop: Spacing.sm },
 });

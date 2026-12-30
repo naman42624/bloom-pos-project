@@ -152,7 +152,62 @@ router.get('/phone-match', guard(async (req, res) => {
   const slips = await db.prepare('SELECT COUNT(*) AS n FROM customer_slips WHERE sender_customer_id = ?').get(u.id);
   const sales = await db.prepare(`SELECT COUNT(*) AS n FROM sales WHERE COALESCE(sender_customer_id, customer_id) = ?
     AND status <> 'cancelled' AND undone_at IS NULL AND entry_mode IS DISTINCT FROM 'close_topup'`).get(u.id);
-  res.json({ success: true, data: { id: u.id, name: u.name, order_count: Number(slips.n || 0) + Number(sales.n || 0) } });
+  res.json({
+    success: true,
+    data: {
+      id: u.id, name: u.name, order_count: Number(slips.n || 0) + Number(sales.n || 0),
+      addresses: await savedAddresses(db, u.id), last_slip: await lastSlipAsSender(db, u.id),
+    },
+  });
+}));
+
+// Saved addresses of one customer for the slip form: newest first, same text only once, at most 4.
+async function savedAddresses(db, customerId) {
+  const rows = await db.prepare(`SELECT BTRIM(COALESCE(NULLIF(BTRIM(address_line_1), ''), address)) AS a FROM customer_addresses
+    WHERE customer_id = ? ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 50`).all(customerId);
+  const seen = new Set(); const out = [];
+  for (const r of rows) {
+    const a = String(r.a || '').trim(); const k = a.toLowerCase();
+    if (!a || seen.has(k)) continue;
+    seen.add(k); out.push(a);
+    if (out.length === 4) break;
+  }
+  return out;
+}
+
+// The newest slip this customer sent, so the form can offer "Same as last time".
+async function lastSlipAsSender(db, customerId) {
+  const s = await db.prepare(`SELECT receiver_name, receiver_phone_raw, relation, address, slip_date FROM customer_slips
+    WHERE sender_customer_id = ? ORDER BY COALESCE(slip_date, created_at::date) DESC, id DESC LIMIT 1`).get(customerId);
+  if (!s) return null;
+  const v = (x) => String(x || '').trim();
+  if (!v(s.receiver_name) && !v(s.receiver_phone_raw) && !v(s.relation) && !v(s.address)) return null;
+  const d = s.slip_date instanceof Date ? s.slip_date.toISOString().slice(0, 10) : (s.slip_date ? String(s.slip_date).slice(0, 10) : null);
+  return { receiver_name: v(s.receiver_name), receiver_phone: v(s.receiver_phone_raw), relation: v(s.relation), address: v(s.address), slip_date: d };
+}
+
+// Typeahead for the slip Address box: addresses the shop has seen (saved addresses and slips), most used first.
+router.get('/address-suggest', guard(async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  if (q.length < 3) return res.json({ success: true, data: [] });
+  const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+  const db = await getDb();
+  const rows = await db.prepare(`WITH a AS (
+      SELECT BTRIM(COALESCE(NULLIF(BTRIM(address_line_1), ''), address)) AS a FROM customer_addresses
+      UNION ALL SELECT BTRIM(address) FROM customer_slips
+    )
+    SELECT MAX(a) AS a, COUNT(*) AS n FROM a WHERE a IS NOT NULL AND a <> '' AND a ILIKE ?
+    GROUP BY LOWER(a) ORDER BY COUNT(*) DESC, MIN(length(a)) ASC LIMIT 5`).all(like);
+  res.json({ success: true, data: rows.map((r) => r.a) });
+}));
+
+// The most common recent Items and Card message values, offered as tap buttons on the slip form.
+router.get('/slip-recents', guard(async (req, res) => {
+  const db = await getDb();
+  const top = (col) => db.prepare(`WITH s AS (SELECT id, BTRIM(${col}) AS v FROM customer_slips ORDER BY id DESC LIMIT 500)
+    SELECT MAX(v) AS v FROM s WHERE v IS NOT NULL AND v <> '' GROUP BY LOWER(v) ORDER BY COUNT(*) DESC, MAX(id) DESC LIMIT 5`).all();
+  const [items, cards] = await Promise.all([top('items_text'), top('card_message')]);
+  res.json({ success: true, data: { items: items.map((r) => r.v), card_messages: cards.map((r) => r.v) } });
 }));
 
 router.get('/review/count', guard(async (req, res) => {

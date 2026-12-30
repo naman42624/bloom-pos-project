@@ -206,6 +206,64 @@ test('occasionProblem only for Other + yearly + empty label', () => {
   assert.strictEqual(app.occasionProblem({ occasion: 'other', occasion_label: ' ', occasion_yearly: true }), 'Type what the occasion is, or switch off Every year.');
 });
 
+const serverDates = require('../../server/utils/slip-dates.js');
+test('parseSlipDay reads what the server reads (day first)', () => {
+  const yr = new Date().getFullYear();
+  for (const v of ['11/12/2025', '11-12-25', '11 Dec 2025', '11 Dec', '2025-12-11', 'Dec 11, 2025', '5/3', '31/02/2025', 'hello', '']) {
+    const srv = serverDates.parseSlipDate(v, 'dmy', yr);
+    const mine = sf.parseSlipDay(v);
+    if (!srv.date) assert.strictEqual(mine, null, v);
+    else assert.deepStrictEqual(mine, { iso: srv.date, yearUnknown: !!srv.yearUnknown }, v);
+  }
+  assert.deepStrictEqual(sf.parseSlipDay('11 Dec'), { iso: '2000-12-11', yearUnknown: true });
+});
+test('shiftSlipDay moves the day and keeps a no-year date without a year', () => {
+  assert.strictEqual(sf.shiftSlipDay('11 Dec 2025', 1), '12 Dec 2025');
+  assert.strictEqual(sf.shiftSlipDay('31/12/2025', 1), '1 Jan 2026');
+  assert.strictEqual(sf.shiftSlipDay('1 Mar 2024', -1), '29 Feb 2024');
+  assert.strictEqual(sf.shiftSlipDay('11 Dec', -1), '10 Dec');
+  assert.strictEqual(sf.shiftSlipDay('31 Dec', 1), '1 Jan');
+  assert.strictEqual(sf.shiftSlipDay('1 Jan', -1), '31 Dec');
+  assert.strictEqual(sf.shiftSlipDay('28 Feb', 1), '29 Feb');
+  assert.strictEqual(sf.shiftSlipDay('', 1), null);
+  assert.strictEqual(sf.shiftSlipDay('next week', 1), null);
+});
+test('slipDayToIso / isoToSlipDay for the calendar', () => {
+  assert.strictEqual(sf.slipDayToIso('11 Dec 2025'), '2025-12-11');
+  assert.strictEqual(sf.slipDayToIso('11 Dec'), '');
+  assert.strictEqual(sf.slipDayToIso('nonsense'), '');
+  assert.strictEqual(sf.isoToSlipDay('2025-12-11'), '11 Dec 2025');
+  assert.strictEqual(sf.isoToSlipDay(''), '');
+});
+test('swapParties swaps phones and names only', () => {
+  const f = { ...sf.emptySlip(), sender_phone: '1', sender_name: 'A', receiver_phone: '2', receiver_name: 'B', address: 'X', relation: 'Wife' };
+  const g = sf.swapParties(f);
+  assert.deepStrictEqual([g.sender_phone, g.sender_name, g.receiver_phone, g.receiver_name, g.address, g.relation], ['2', 'B', '1', 'A', 'X', 'Wife']);
+});
+test('fillFromLastSlip fills only empty boxes', () => {
+  const last = { receiver_name: 'Priya', receiver_phone: '9800000001', relation: 'Wife', address: '5 Model Town' };
+  const a = sf.fillFromLastSlip(sf.emptySlip(), last);
+  assert.deepStrictEqual([a.receiver_name, a.receiver_phone, a.relation, a.address], ['Priya', '9800000001', 'Wife', '5 Model Town']);
+  const b = sf.fillFromLastSlip({ ...sf.emptySlip(), receiver_name: 'Typed', address: 'My addr', relation: ' ' }, last);
+  assert.deepStrictEqual([b.receiver_name, b.receiver_phone, b.relation, b.address], ['Typed', '9800000001', 'Wife', 'My addr']);
+  assert.deepStrictEqual(sf.fillFromLastSlip(sf.emptySlip(), null), sf.emptySlip());
+});
+test('lastSlipLabel', () => {
+  assert.strictEqual(sf.lastSlipLabel({ receiver_name: 'Priya', relation: 'Wife', address: 'Model Town' }), 'Same as last time: Priya (Wife), Model Town');
+  assert.strictEqual(sf.lastSlipLabel({ receiver_name: 'Priya', relation: '', address: '' }), 'Same as last time: Priya');
+  assert.strictEqual(sf.lastSlipLabel({ receiver_name: '', relation: '', address: '1234567890123456789012345678901234567890' }), 'Same as last time: 123456789012345678901234567890…');
+  assert.strictEqual(sf.lastSlipLabel({ receiver_phone: '9800000001' }), 'Same as last time: 9800000001');
+});
+
+test('nameAfterMatch: fills an empty box, follows a corrected phone, never touches typed text', () => {
+  assert.deepStrictEqual(sf.nameAfterMatch('', '', { name: 'Asha' }), { name: 'Asha', auto: 'Asha' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Typed', '', { name: 'Asha' }), { name: 'Typed', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha', 'Asha', null), { name: '', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha', 'Asha', { name: 'Bina' }), { name: 'Bina', auto: 'Bina' });
+  assert.deepStrictEqual(sf.nameAfterMatch('Asha K', 'Asha', { name: 'Bina' }), { name: 'Asha K', auto: '' });
+  assert.deepStrictEqual(sf.nameAfterMatch('', '', null), { name: '', auto: '' });
+});
+
 let failed = 0;
 for (const { n, f } of tests) {
   try { f(); console.log(`PASS ${n}`); } catch (e) { failed++; console.log(`FAIL ${n}\n   ${e.message}`); }
