@@ -130,6 +130,7 @@ export default function ProductionQueueScreen({ navigation, route }) {
   const [viewedImage, setViewedImage] = useState(null);
 
   const isOwner = user?.role === 'owner';
+  const isFloristStaff = user?.role === 'florist_staff'; // only the florist stack has the Stock screens
   const isManager = user?.role === 'owner' || user?.role === 'manager';
 
   // Date filter for production tasks
@@ -1225,6 +1226,25 @@ export default function ProductionQueueScreen({ navigation, route }) {
                       <Text style={styles.filterToggleText}>{showFilters ? 'Hide' : 'Filter'}</Text>
                     </TouchableOpacity>
 
+                    {isFloristStaff && (<>
+                      <TouchableOpacity
+                        style={[styles.historyBtn, { height: 44, minWidth: 80 }]}
+                        onPress={() => navigation.navigate('StockOverview')}
+                        accessibilityRole="button"
+                      >
+                        <Ionicons name="cube-outline" size={20} color={Colors.primary} />
+                        <Text style={styles.historyBtnText}>Stock</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.historyBtn, { height: 44, minWidth: 80 }]}
+                        onPress={() => navigation.navigate('StockThrownAway')}
+                        accessibilityRole="button"
+                      >
+                        <Ionicons name="trash-outline" size={20} color={Colors.primary} />
+                        <Text style={styles.historyBtnText}>Threw away</Text>
+                      </TouchableOpacity>
+</>
+                    )}
                     <TouchableOpacity
                       style={[styles.historyBtn, { height: 40, borderWidth: 0, backgroundColor: 'transparent', paddingHorizontal: 0, minWidth: 70 }]}
                       onPress={() => navigation.navigate('CompletedTasks')}
@@ -1281,6 +1301,25 @@ export default function ProductionQueueScreen({ navigation, route }) {
                           />
                         </View>
                       )}
+                      {isFloristStaff && (<>
+                        <TouchableOpacity
+                          style={[styles.historyBtn, { height: 44, minWidth: 90 }]}
+                          onPress={() => navigation.navigate('StockOverview')}
+                          accessibilityRole="button"
+                        >
+                          <Ionicons name="cube-outline" size={20} color={Colors.primary} />
+                          <Text style={styles.historyBtnText}>Stock</Text>
+                        </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.historyBtn, { height: 44, minWidth: 90 }]}
+                        onPress={() => navigation.navigate('StockThrownAway')}
+                        accessibilityRole="button"
+                      >
+                        <Ionicons name="trash-outline" size={20} color={Colors.primary} />
+                        <Text style={styles.historyBtnText}>Threw away</Text>
+                      </TouchableOpacity>
+</>
+                    )}
                       <TouchableOpacity
                         style={[styles.historyBtn, { height: 42, minWidth: 100 }]}
                         onPress={() => navigation.navigate('CompletedTasks')}

@@ -45,6 +45,11 @@ import PurchaseOrdersScreen from '../screens/PurchaseOrdersScreen';
 import PurchaseOrderDetailScreen from '../screens/PurchaseOrderDetailScreen';
 import PurchaseOrderFormScreen from '../screens/PurchaseOrderFormScreen';
 import StockOverviewScreen from '../screens/StockOverviewScreen';
+import StockArrivedScreen from '../screens/StockArrivedScreen';
+import StockCountScreen from '../screens/StockCountScreen';
+import StockThrownAwayScreen from '../screens/StockThrownAwayScreen';
+import StockItemFormScreen from '../screens/StockItemFormScreen';
+import StockVariantHistoryScreen from '../screens/StockVariantHistoryScreen';
 import InventoryMetricsScreen from '../screens/InventoryMetricsScreen';
 import StockAdjustScreen from '../screens/StockAdjustScreen';
 import StockTransfersScreen from '../screens/StockTransfersScreen';
@@ -307,8 +312,14 @@ function InventoryStack() {
       <Stack.Screen
         name="StockOverview"
         component={StockOverviewScreen}
-        options={{ title: 'Inventory' }}
+        options={{ title: 'Stock' }}
       />
+      {/* Stock by variant */}
+      <Stack.Screen name="StockArrived" component={StockArrivedScreen} options={{ title: 'Stock arrived' }} />
+      <Stack.Screen name="StockCount" component={StockCountScreen} options={{ title: 'Count' }} />
+      <Stack.Screen name="StockThrownAway" component={StockThrownAwayScreen} options={{ title: 'Threw away' }} />
+      <Stack.Screen name="StockItemForm" component={StockItemFormScreen} options={{ title: 'Item' }} />
+      <Stack.Screen name="StockVariantHistory" component={StockVariantHistoryScreen} options={{ title: 'History' }} />
       {/* Categories */}
       <Stack.Screen name="Categories" component={CategoriesScreen} options={{ title: 'Categories' }} />
       <Stack.Screen name="CategoryDetail" component={CategoryDetailScreen} options={{ title: 'Category' }} />
@@ -585,6 +596,9 @@ function FloristStack() {
   return (
     <Stack.Navigator screenOptions={stackScreenOptions}>
       <Stack.Screen name="ProductionQueue" component={ProductionQueueScreen} options={{ title: 'Production Queue' }} />
+      <Stack.Screen name="StockOverview" component={StockOverviewScreen} options={{ title: 'Stock' }} />
+      <Stack.Screen name="StockThrownAway" component={StockThrownAwayScreen} options={{ title: 'Threw away' }} />
+      <Stack.Screen name="StockVariantHistory" component={StockVariantHistoryScreen} options={{ title: 'History' }} />
       <Stack.Screen name="CompletedTasks" component={CompletedTasksScreen} options={{ title: 'Completed Tasks' }} />
       <Stack.Screen name="SaleDetail" component={SaleDetailScreen} options={{ title: 'Sale Details' }} />
     </Stack.Navigator>
