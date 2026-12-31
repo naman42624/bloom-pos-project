@@ -8,7 +8,8 @@
  * this file writes the variant row and material_stock together.
  *
  * Counts may go below 0 ("Count needed"); nothing here ever refuses a move
- * for lack of stock. Writes must run inside withMoneyTx. Each move takes the
+ * for lack of stock. Writes must run inside withMoneyTx (or withTransaction,
+ * used by quick-sale undo). Each move takes the
  * item's advisory lock first (STOCK_LOCK_NS, material id), then rows.
  */
 const STOCK_LOCK_NS = 41020;
@@ -23,7 +24,7 @@ function httpError(status, message) {
 }
 
 function needTx(db) {
-  if (!db || !db.isMoneyTx) throw new Error('stock-variants writes must run inside withMoneyTx');
+  if (!db || !(db.isMoneyTx || db.inTx)) throw new Error('stock-variants writes must run inside withMoneyTx or withTransaction');
 }
 
 // The item's Standard variant; made if missing unless { create: false }.

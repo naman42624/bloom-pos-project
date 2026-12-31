@@ -27,7 +27,15 @@ export default function QRScannerScreen({ navigation, route }) {
       // Inventory (not POS) is a lookup: owner/manager may open a switched-off
       // product here so it can be switched back on.
       const res = await api.scanProductQR(data, undefined, fromPOS ? undefined : 'lookup');
-      if (res.success && res.data) {
+      if (res.success && res.data && res.data.kind === 'variant') {
+        // A stock kind's label (stock PR 3): its history in Inventory; the
+        // older POS cart has no kind lines, Quick Checkout sells them.
+        if (fromPOS) {
+          setError('This is a stock item. Sell it from Quick Checkout: Full order, then Scan.');
+          return;
+        }
+        navigation.replace('StockVariantHistory', { variantId: res.data.variant_id, title: res.data.name });
+      } else if (res.success && res.data) {
         if (fromPOS) {
           // The older POS cart has no size or typed-price question, so such an
           // item is not added at its base price.

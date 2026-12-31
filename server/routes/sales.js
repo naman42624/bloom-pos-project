@@ -14,6 +14,8 @@ const { computeRegisterClose, computeShutTimePayments, staffMoneyDrawerLines } =
 const { buildTrackingUrl } = require('../utils/tracking-token');
 const { slipUrl } = require('../utils/slip-token');
 const { reverseSaleEffects } = require('../utils/sale-reversal');
+const { variantForSale, variantLineName, priceOf: priceOfVariant } = require('../utils/variant-sell');
+const { moveVariant, STOCK_LOCK_NS } = require('../utils/stock-variants');
 const { assertValidSeller } = require('../utils/seller');
 const { affectsDues, allowsCod } = require('../utils/open-balance');
 const { stripOwnerOnly, stripOwnerPayments } = require('../utils/owner-only');
@@ -2148,6 +2150,8 @@ router.post(
     body('items').isArray({ min: 1 }).withMessage('At least one item is required'),
     body('items.*.product_id').optional({ nullable: true }).isInt(),
     body('items.*.material_id').optional({ nullable: true }).isInt(),
+    // A stock kind sold as it is (stock PR 3): the line names the kind
+    body('items.*.material_variant_id').optional({ nullable: true }).isInt({ min: 1 }),
     body('items.*.quantity').isInt({ min: 1 }),
     body('items.*.unit_price').isFloat({ min: 0 }),
     body('items.*.tax_rate').optional().isFloat({ min: 0, max: 100 }),
@@ -2336,9 +2340,20 @@ router.post(
         const quickCfg = entryMode === 'quick' ? await readQuickSaleBill(db) : null;
         const processedItems = [];
         for (const item of items) processedItems.push(await (async () => {
-          let name, unitPrice, taxRate = 0, productId = null, materialId = null, hsn = null;
+          let name, unitPrice, taxRate = 0, productId = null, materialId = null, hsn = null, variantId = null;
 
-          if (item.material_id) {
+          if (item.material_variant_id) {
+            // A stock kind sold as it is (spec §6.4). GST: materials carry no
+            // HSN or rate of their own yet, so the custom-item rule applies
+            // (what the line sends, else the shop default; spec §7.6).
+            const v = await variantForSale(db, item.material_variant_id);
+            name = item.product_name || variantLineName(v);
+            unitPrice = item.unit_price != null ? item.unit_price : (priceOfVariant(v) || 0);
+            taxRate = item.tax_rate != null && item.tax_rate !== '' ? Number(item.tax_rate) || 0 : gstCfg.defaultRate;
+            hsn = cleanHsn(item.hsn_code);
+            materialId = v.material_id;
+            variantId = v.id;
+          } else if (item.material_id) {
             // Raw material sale
             const material = await db.prepare('SELECT id, name FROM materials WHERE id = ? AND is_active = 1').get(item.material_id);
             if (!material) throw new Error(`Material ID ${item.material_id} not found or inactive`);
@@ -2390,7 +2405,7 @@ router.post(
             ? Math.round(Number(unitPrice || 0) * (100 + rate)) / 100
             : Math.round(Number(unitPrice || 0) * 100) / 100;
 
-          return { product_id: productId, material_id: materialId, product_name: name, quantity: qty, shelf_price: shelfPrice, tax_rate: rate, hsn_code: hsn || gstCfg.defaultHsn || null, special_instructions: item.special_instructions || null, image_url: item.image_url || null, custom_materials: item.custom_materials || null, fulfill_from_stock: item.fulfill_from_stock, gallery_design_id: item.gallery_design_id };
+          return { product_id: productId, material_id: materialId, material_variant_id: variantId, product_name: name, quantity: qty, shelf_price: shelfPrice, tax_rate: rate, hsn_code: hsn || gstCfg.defaultHsn || null, special_instructions: item.special_instructions || null, image_url: item.image_url || null, custom_materials: item.custom_materials || null, fulfill_from_stock: item.fulfill_from_stock, gallery_design_id: item.gallery_design_id };
         })());
 
         // GST bill maths (utils/gst.js, shared with the app): discount off the
@@ -2723,6 +2738,9 @@ router.post(
             item.custom_materials ? JSON.stringify(item.custom_materials) : null,
             item.hsn_code || null, item.gross_amount, item.discount_amount, item.taxable_value, item.cgst_amount, item.sgst_amount
           );
+          if (item.material_variant_id) {
+            await db.prepare('UPDATE sale_items SET material_variant_id = ? WHERE id = ?').run(item.material_variant_id, res.lastInsertRowid);
+          }
           if (item.gallery_design_id != null) {
             const galleryId = await resolveGalleryDesignId(db, item.gallery_design_id);
             if (galleryId) await db.prepare('UPDATE sale_items SET gallery_design_id = ? WHERE id = ?').run(galleryId, res.lastInsertRowid);
@@ -2736,7 +2754,29 @@ router.post(
         const logMaterialTx = db.prepare(`INSERT INTO material_transactions (material_id, location_id, type, quantity, reference_type, reference_id, notes, created_by) VALUES (?, ?, 'usage', ?, 'sale', ?, ?, ?)`);
         const getBOM = db.prepare('SELECT material_id, quantity FROM product_materials WHERE product_id = ?');
         const getReadyStock = db.prepare('SELECT quantity FROM product_stock WHERE product_id = ? AND location_id = ?');
-        
+
+        // A stock kind comes off its own count, even below 0 — a sale is never
+        // refused for stock. stock_taken records the pieces so Undo / Cancel
+        // give back exactly that (utils/sale-reversal.js). Item locks are taken
+        // in id order first, so two sales can't wait on each other.
+        const variantMaterialIds = [...new Set(saleItemIds.filter((it) => it.material_variant_id).map((it) => Number(it.material_id)))].sort((a, b) => a - b);
+        for (const mid of variantMaterialIds) {
+          await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, ?)) x').get(STOCK_LOCK_NS, mid);
+        }
+        const takeMaterial = async (item) => {
+          if (item.material_variant_id) {
+            await moveVariant(db, {
+              variantId: item.material_variant_id, locationId: location_id, delta: -item.quantity, type: 'sold',
+              userId: req.user.id, referenceType: 'sale', referenceId: saleId, notes: `Sale ${saleNumber}`,
+            });
+            await db.prepare('UPDATE sale_items SET materials_deducted = 1, stock_taken = ? WHERE id = ?').run(item.quantity, item.sale_item_id);
+            return;
+          }
+          await deductMaterialStock.run(item.quantity, item.material_id, location_id);
+          await logMaterialTx.run(item.material_id, location_id, item.quantity, saleId, `Sale ${saleNumber}`, req.user.id);
+          await db.prepare('UPDATE sale_items SET materials_deducted = 1 WHERE id = ?').run(item.sale_item_id);
+        };
+
         let assignedTaskIds = [];
 
         const insertTaskToDb = async (saleId, saleItemId, productId, locId, qty, priority, notes, createdAt) => {
@@ -2765,9 +2805,7 @@ router.post(
           // Walk-in, all products in stock: deduct from product_stock
           for (const item of saleItemIds) {
             if (item.material_id) {
-              await deductMaterialStock.run(item.quantity, item.material_id, location_id);
-              await logMaterialTx.run(item.material_id, location_id, item.quantity, saleId, `Sale ${saleNumber}`, req.user.id);
-              await db.prepare('UPDATE sale_items SET materials_deducted = 1 WHERE id = ?').run(item.sale_item_id);
+              await takeMaterial(item);
             } else if (item.product_id) {
               await deductProductStock.run(item.quantity, item.product_id, location_id);
               await db.prepare('UPDATE sale_items SET from_product_stock = 1, materials_deducted = 1 WHERE id = ?').run(item.sale_item_id);
@@ -2777,9 +2815,7 @@ router.post(
           // Create production tasks — for walk-in, use partial ready stock; for others, always full production
           for (const item of saleItemIds) {
             if (item.material_id) {
-              await deductMaterialStock.run(item.quantity, item.material_id, location_id);
-              await logMaterialTx.run(item.material_id, location_id, item.quantity, saleId, `Sale ${saleNumber}`, req.user.id);
-              await db.prepare('UPDATE sale_items SET materials_deducted = 1 WHERE id = ?').run(item.sale_item_id);
+              await takeMaterial(item);
             } else if (item.product_id) {
               let toMake = item.quantity;
 

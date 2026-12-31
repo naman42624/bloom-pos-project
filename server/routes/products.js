@@ -10,6 +10,8 @@ const { getDb: getAsyncDb, withTransaction } = require('../config/database-async
 const { authenticate, authorize } = require('../middleware/auth');
 const { dropCostInput } = require('../utils/cost-visibility');
 const { ensureLabelCode, labelUrl, ALPHABET, CODE_LENGTH } = require('../utils/label-code');
+const { loadVariantByCode, variantLineName, isOn: isVariantOn, priceOf: priceOfVariant, variantInStock, ensureVariantLabelCode, MSG: VARIANT_MSG } = require('../utils/variant-sell');
+const { readGstSettings } = require('../utils/gst-settings');
 const { publicUrlMissingInProduction, publicUrlHost, PUBLIC_APP_URL } = require('../utils/public-url');
 
 const router = express.Router();
@@ -557,7 +559,11 @@ router.post(
   '/labels',
   authenticate,
   authorize('owner', 'manager', 'employee', 'counter_staff', 'florist_staff'),
-  [body('product_ids').isArray({ min: 1, max: 200 }), body('product_ids.*').isInt({ min: 1 })],
+  [
+    body('product_ids').optional().isArray({ max: 200 }), body('product_ids.*').isInt({ min: 1 }),
+    // Stock kinds sold as they are (stock PR 3)
+    body('variant_ids').optional().isArray({ max: 200 }), body('variant_ids.*').isInt({ min: 1 }),
+  ],
   async (req, res, next) => {
     try {
       const errors = validationResult(req);
@@ -567,8 +573,12 @@ router.post(
       if (publicUrlMissingInProduction()) {
         return res.status(409).json({ success: false, message: "Labels can't be printed yet — the shop's web address isn't set up. Ask the owner." });
       }
+      const ids = [...new Set((req.body.product_ids || []).map(Number))];
+      const variantIds = [...new Set((req.body.variant_ids || []).map(Number))];
+      if (ids.length + variantIds.length === 0 || ids.length + variantIds.length > 200) {
+        return res.status(400).json({ success: false, message: 'Tick between 1 and 200 items to print.' });
+      }
       const db = await getAsyncDb();
-      const ids = [...new Set(req.body.product_ids.map(Number))];
       const host = publicUrlHost(PUBLIC_APP_URL);
       const out = [];
       for (const id of ids) {
@@ -589,6 +599,28 @@ router.post(
           url,
           url_host: host,
           options: options.map((o) => ({ label: o.label, price: Number(o.price) })),
+          qr_data_url: await QRCode.toDataURL(url, { width: 300, margin: 1 }),
+        });
+      }
+      for (const vid of variantIds) {
+        const v = await db.prepare(`
+          SELECT v.id, v.label, v.is_default, v.selling_price, m.name AS material_name
+          FROM material_variants v JOIN materials m ON m.id = v.material_id WHERE v.id = ?
+        `).get(vid);
+        if (!v) continue;
+        const code = await ensureVariantLabelCode(db, vid);
+        const url = labelUrl(code);
+        const price = priceOfVariant(v);
+        out.push({
+          variant_id: v.id,
+          name: variantLineName(v),
+          price: price == null ? null : price,
+          price_mode: 'fixed',
+          price_hint: null,
+          label_code: code,
+          url,
+          url_host: host,
+          options: [],
           qr_data_url: await QRCode.toDataURL(url, { width: 300, margin: 1 }),
         });
       }
@@ -839,6 +871,7 @@ router.get('/:id/qr', authenticate, async (req, res, next) => {
 const SCAN_UNKNOWN = 'This isn\'t one of our product codes. Try Find by name.';
 const SCAN_OFF = 'Not for sale right now — ask the counter.';
 const SCAN_SOLD = 'This one-off item is already sold. Check with the counter.';
+const SCAN_UPDATE = 'This is a stock label. Update the app to scan it, or find the item by name.';
 const SCAN_CODE_RE = new RegExp(`^[${ALPHABET}]{${CODE_LENGTH}}$`);
 
 // Returns { id } or { code } or null. Bare codes and URL codes are uppercased first.
@@ -880,6 +913,39 @@ router.post('/scan', authenticate, async (req, res, next) => {
     const product = parsed.id
       ? await db.prepare(`SELECT ${cols} FROM products WHERE id = ?`).get(parsed.id)
       : await db.prepare(`SELECT ${cols} FROM products WHERE label_code = ?`).get(parsed.code);
+    if (!product && parsed.code) {
+      // Not a product: maybe a stock kind's label (stock PR 3). Only an app
+      // that knows kinds asks for them; an older app would read the answer's
+      // id as a product id, so it gets a plain message instead.
+      const kind = await loadVariantByCode(db, parsed.code);
+      if (kind) {
+        if (!req.body.accept_variants) return res.status(409).json({ success: false, message: SCAN_UPDATE });
+        if (!isVariantOn(kind)) return res.status(409).json({ success: false, message: SCAN_OFF });
+        const price = priceOfVariant(kind);
+        if (price == null) return res.status(409).json({ success: false, message: VARIANT_MSG.NO_PRICE(variantLineName(kind)) });
+        const locationId = Number(req.body.location_id) || null;
+        const gstCfg = await readGstSettings(db);
+        return res.json({
+          success: true,
+          data: {
+            kind: 'variant',
+            variant_id: kind.id,
+            material_id: kind.material_id,
+            label_code: kind.label_code,
+            name: variantLineName(kind),
+            image_url: kind.image_url || null,
+            selling_price: price,
+            price_mode: 'fixed',
+            price_hint: null,
+            is_one_off: 0,
+            is_active: 1,
+            in_stock: locationId ? await variantInStock(db, kind, locationId) : false,
+            tax_percentage: gstCfg.defaultRate,
+            options: [],
+          },
+        });
+      }
+    }
     if (!product) return unknown(404);
 
     // Inventory lookup (purpose 'lookup') by owner/manager may open a

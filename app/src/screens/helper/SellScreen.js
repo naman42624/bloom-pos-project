@@ -162,6 +162,20 @@ export default function SellScreen() {
   }, [handleAccessEnded]);
 
   const putInBasket = useCallback((product, { option = null, price = null } = {}) => {
+    if (product && product.kind === 'variant') {
+      // A stock kind's label (stock PR 3): its own price and GST come with the scan
+      const unit = Number(product.selling_price) || 0;
+      setBasket((b) => addLine(b, {
+        variant_id: product.variant_id,
+        code: product.label_code,
+        name: product.name,
+        unit_price: unit,
+        price_mode: 'fixed',
+        tax_rate: taxOf(product) ?? 0,
+      }));
+      if (cleared) setCleared(null);
+      return `Added ${product.name} · ${formatRupees(unit)}`;
+    }
     const known = taxOf(product);
     if (known != null) taxCache.current.set(product.id, known);
     const rate = taxCache.current.has(product.id) ? taxCache.current.get(product.id) : null;
@@ -318,29 +332,41 @@ export default function SellScreen() {
   // and tax, and whether each is still for sale. -> refreshPrices result.
   const refreshBasket = useCallback(async () => {
     const current = basketRef.current;
-    const ids = [...new Set(current.map((l) => l.product_id))];
+    const ids = [...new Set(current.filter((l) => l.variant_id == null).map((l) => l.product_id))];
     const byId = {};
+    const byVariant = {};
     let ended = false;
-    await Promise.all(ids.map((id) => api.getProduct(id)
-      .then((r) => { byId[id] = r?.data || null; })
-      .catch((err) => {
-        if (handleAccessEnded(err)) { ended = true; return; }
-        // 404: switched off or gone. Anything else (network): leave the line.
-        if (err && err.status === 404) byId[id] = null;
-      })));
+    // Stock kinds are priced again by scanning their code once more
+    const kinds = [...new Map(current.filter((l) => l.variant_id != null && l.code).map((l) => [l.variant_id, l.code])).entries()];
+    await Promise.all([
+      ...ids.map((id) => api.getProduct(id)
+        .then((r) => { byId[id] = r?.data || null; })
+        .catch((err) => {
+          if (handleAccessEnded(err)) { ended = true; return; }
+          // 404: switched off or gone. Anything else (network): leave the line.
+          if (err && err.status === 404) byId[id] = null;
+        })),
+      ...kinds.map(([vid, code]) => api.scanProductQR(code, locationId || undefined)
+        .then((r) => { byVariant[vid] = r?.data && Number(r.data.variant_id) === Number(vid) ? r.data : null; })
+        .catch((err) => {
+          if (handleAccessEnded(err)) { ended = true; return; }
+          // 404/409: gone, hidden or no price now. Network: leave the line.
+          if (err && (err.status === 404 || err.status === 409)) byVariant[vid] = null;
+        })),
+    ]);
     if (ended) return null;
     for (const [id, p] of Object.entries(byId)) {
       const rate = taxOf(p);
       if (p && rate != null) taxCache.current.set(Number(id), rate);
     }
     // Lines added while loading are kept as they are.
-    const r = refreshPrices(basketRef.current, byId);
+    const r = refreshPrices(basketRef.current, byId, byVariant);
     setBasket(r.basket);
     basketRef.current = r.basket;
     setTaxReady(taxesKnown(r.basket));
     setPriceNotes(r.changes);
     return r;
-  }, [handleAccessEnded]);
+  }, [handleAccessEnded, locationId]);
 
   const openPay = guard(async () => {
     unlockAudio();

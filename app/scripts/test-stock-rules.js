@@ -100,6 +100,20 @@ test('history time: a date-only value shows the date alone, never a made-up hour
   assert.strictEqual(r.fmtWhen('rubbish'), 'rubbish');
 });
 
+test('a sale and its undo read in plain words', () => {
+  assert.deepStrictEqual(r.historyLine({ type: 'sold', quantity: '3.00' }), { what: 'Sold', change: '−3' });
+  assert.deepStrictEqual(r.historyLine({ type: 'return', quantity: '2.00' }), { what: 'Given back (sale undone)', change: '+2' });
+});
+
+test('the checkout picker shows only sold-as-is kinds with a price', () => {
+  const items = [
+    { material_id: 1, name: 'Teddy', sold_as_is: true, variants: [{ id: 10, label: 'Standard', is_default: 1, qty: 0 }, { id: 11, label: 'Brown', is_default: 0, qty: 2, selling_price: 450 }, { id: 12, label: 'White', is_default: 0, qty: 1, selling_price: null }] },
+    { material_id: 2, name: 'Rose', sold_as_is: false, variants: [{ id: 20, label: 'Standard', is_default: 1, qty: 50, selling_price: 30 }] },
+  ];
+  assert.deepStrictEqual(r.pickerRows(items, [], '', { sellable: true }).map((r) => r.variant.id), [11]);
+  assert.deepStrictEqual(r.pickerRows(items, [], '').map((r) => r.variant.id).sort(), [11, 12, 20]);
+});
+
 let failed = 0;
 for (const t of tests) {
   try { t.fn(); console.log(`  ok   ${t.name}`); } catch (e) { failed += 1; console.log(`  FAIL ${t.name}\n       ${e.message}`); }

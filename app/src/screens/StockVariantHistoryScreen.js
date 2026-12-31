@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, FlatList, RefreshControl, ActivityIndicator } from 'react-native';
 import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
+import { Ionicons } from '@expo/vector-icons';
 import Button from '../components/Button';
 import { historyLine, fmtQty, fmtWhen } from '../utils/stockRules';
 import { Colors, FontSize, Spacing } from '../constants/theme';
@@ -18,6 +19,8 @@ export default function StockVariantHistoryScreen({ navigation, route }) {
   const [error, setError] = useState('');
 
   useEffect(() => { if (title) navigation.setOptions({ title }); }, [navigation, title]);
+  // Labels live on the Inventory stack (not the florist's)
+  const canPrint = !!variantId && (navigation.getState?.().routeNames || []).includes('QRLabel');
 
   const load = useCallback(async () => {
     setError('');
@@ -47,6 +50,15 @@ export default function StockVariantHistoryScreen({ navigation, route }) {
       keyExtractor={(t) => String(t.id)}
       contentContainerStyle={styles.content}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} colors={[Colors.primary]} />}
+      ListHeaderComponent={canPrint ? (
+        <Button
+          title="Print label"
+          variant="outline"
+          icon={<Ionicons name="qr-code-outline" size={20} color={Colors.primary} style={{ marginRight: Spacing.xs }} />}
+          onPress={() => navigation.navigate('QRLabel', { variantId })}
+          style={{ alignSelf: 'flex-start', marginBottom: Spacing.md }}
+        />
+      ) : null}
       ListEmptyComponent={<View style={styles.empty}><Text style={styles.emptyText}>Nothing recorded for this yet.</Text></View>}
       renderItem={({ item: t }) => {
         const line = historyLine(t);

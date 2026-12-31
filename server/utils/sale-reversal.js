@@ -1,4 +1,5 @@
 const { affectsDues } = require('./open-balance');
+const { moveVariant, STOCK_LOCK_NS } = require('./stock-variants');
 
 /**
  * Reverses the side effects of a sale: customer totals, open production
@@ -38,9 +39,29 @@ async function reverseSaleEffects(db, sale, { paymentTotal, userId }) {
   // Cancel any pending/in-progress production tasks
   await db.prepare("UPDATE production_tasks SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE sale_id = ? AND status NOT IN ('completed', 'cancelled')").run(sale.id);
 
-  const items = await db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(sale.id);
+  const items = await db.prepare('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id').all(sale.id);
+
+  // A stock kind line gives back exactly the pieces it took (stock_taken),
+  // then stock_taken goes to 0 so a second reversal gives nothing. Item locks
+  // in id order first, as POST /sales takes them.
+  const kindLines = items.filter((it) => it.material_variant_id && Number(it.stock_taken) > 0);
+  const kindMaterialIds = [...new Set(kindLines.map((it) => Number(it.material_id)))].sort((a, b) => a - b);
+  for (const mid of kindMaterialIds) {
+    await db.prepare('SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(?, ?)) x').get(STOCK_LOCK_NS, mid);
+  }
 
   for (const item of items) {
+    if (item.material_variant_id) {
+      const taken = Number(item.stock_taken) || 0;
+      if (taken > 0) {
+        await moveVariant(db, {
+          variantId: item.material_variant_id, locationId: sale.location_id, delta: taken, type: 'return',
+          userId, referenceType: 'sale_cancel', referenceId: sale.id, notes: `Cancel ${sale.sale_number}`,
+        });
+        await db.prepare('UPDATE sale_items SET stock_taken = 0 WHERE id = ?').run(item.id);
+      }
+      continue;
+    }
     if (item.from_product_stock && item.product_id) {
       // Was fulfilled from product_stock → return to product_stock
       const existing = await db.prepare('SELECT id FROM product_stock WHERE product_id = ? AND location_id = ?').get(item.product_id, sale.location_id);

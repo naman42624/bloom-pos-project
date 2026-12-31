@@ -4,6 +4,8 @@
 // A basket is an array of lines, newest first:
 //   { key, product_id, option_id, name, unit_price, price_mode, tax_rate, qty }
 // tax_rate is the product's tax % (null while it is not known yet).
+// A stock kind scanned by its label (stock PR 3) has product_id null and
+// variant_id + code (its label code, used to price it again) instead.
 //
 // Money maths: utils/gst.js, the same file the server uses for a helper sale
 // (server/utils/helper-sale.js). Prices include GST and the discount comes off
@@ -26,15 +28,17 @@ export function parseAmount(raw) {
   return Number(s);
 }
 
-const lineKey = ({ product_id, option_id, unit_price }) => (
-  `${product_id}:${option_id == null ? '' : option_id}:${round2(Number(unit_price) || 0)}`
+const lineKey = ({ product_id, option_id, unit_price, variant_id }) => (variant_id != null
+  ? `v${variant_id}:${round2(Number(unit_price) || 0)}`
+  : `${product_id}:${option_id == null ? '' : option_id}:${round2(Number(unit_price) || 0)}`
 );
 
 // Adds one piece. The same product + size + price goes onto its existing line.
-export function addLine(basket, { product_id, option_id = null, name, unit_price, price_mode = 'fixed', tax_rate = null }) {
+export function addLine(basket, { product_id = null, option_id = null, name, unit_price, price_mode = 'fixed', tax_rate = null, variant_id = null, code = null }) {
   const list = Array.isArray(basket) ? basket : [];
   const line = {
-    product_id,
+    product_id: variant_id != null ? null : product_id,
+    ...(variant_id != null ? { variant_id, code } : {}),
     option_id: option_id == null ? null : option_id,
     name,
     unit_price: round2(Number(unit_price) || 0),
@@ -95,6 +99,7 @@ export function basketTotal(basket, discount) {
 // The POST /api/sales body for a helper sale.
 export function toSalePayload(basket, { locationId, payments, discount, override, clientRef }) {
   const items = (basket || []).map((l) => {
+    if (l.variant_id != null) return { material_variant_id: l.variant_id, quantity: l.qty };
     const item = { product_id: l.product_id };
     if (l.option_id != null) item.option_id = l.option_id;
     item.quantity = l.qty;
@@ -129,15 +134,15 @@ export function toSalePayload(basket, { locationId, payments, discount, override
 //   same     -> the saved sale is exactly this basket
 //   leftover -> basket lines (or extra pieces) the saved sale does not have
 export function compareSaved(basket, saleItems) {
-  const keyOf = (productId, name) => `${Number(productId)}|${String(name || '').trim()}`;
+  const keyOf = (productId, name) => `${productId}|${String(name || '').trim()}`;
   const remaining = new Map();
   for (const i of saleItems || []) {
-    const k = keyOf(i.product_id, i.product_name);
+    const k = keyOf(i.material_variant_id ? `v${Number(i.material_variant_id)}` : Number(i.product_id), i.product_name);
     remaining.set(k, (remaining.get(k) || 0) + (Number(i.quantity) || 0));
   }
   const leftover = [];
   for (const l of basket || []) {
-    const k = keyOf(l.product_id, l.name);
+    const k = keyOf(l.variant_id != null ? `v${Number(l.variant_id)}` : Number(l.product_id), l.name);
     const have = remaining.get(k) || 0;
     const take = Math.min(l.qty, have);
     if (have) remaining.set(k, have - take);
@@ -161,11 +166,14 @@ export const repickText = (name) => `Scan or pick ${name} again — its price ha
 // the typed price is kept (a line that had no typed price must be picked
 // again), sizes -> the size's price. Blocked lines get unavailable: true,
 // and repick: true + blocked_text when they only need picking again.
+// variantsById[variant_id]: a stock kind's scan answer, same three cases.
 // -> { basket, changes: [{ name, price }], blocked: [key] }
-export function refreshPrices(basket, productsById) {
+export function refreshPrices(basket, productsById, variantsById = {}) {
   const changes = [];
   const updated = (basket || []).map((l) => {
-    const p = productsById ? productsById[l.product_id] : undefined;
+    const p = l.variant_id != null
+      ? (variantsById ? variantsById[l.variant_id] : undefined)
+      : (productsById ? productsById[l.product_id] : undefined);
     if (p === undefined) return l;
     const { unavailable, repick, blocked_text: blockedText, ...base } = l;
     if (p === null) return { ...base, unavailable: true };

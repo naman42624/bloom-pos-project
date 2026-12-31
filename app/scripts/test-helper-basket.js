@@ -354,6 +354,41 @@ test('refreshPrices: sizes added to a plain product blocks the line', () => {
   assert.ok(!again.basket[0].unavailable && !again.basket[0].repick && !again.basket[0].blocked_text);
 });
 
+// ── Stock kinds scanned by their label (stock PR 3) ──
+const kind = { variant_id: 41, code: 'ABCDEFGH', name: 'Teddy · Brown', unit_price: 450, price_mode: 'fixed', tax_rate: 0 };
+test('a kind line has no product id and merges with itself only', () => {
+  let basket = b.addLine([], kind);
+  basket = b.addLine(basket, kind);
+  basket = b.addLine(basket, { ...rose, product_id: 41 });
+  assert.strictEqual(basket.length, 2);
+  const k = basket.find((l) => l.variant_id === 41);
+  assert.strictEqual(k.qty, 2); assert.strictEqual(k.product_id, null); assert.strictEqual(k.code, 'ABCDEFGH');
+});
+test('the sale body sends a kind as material_variant_id + quantity only', () => {
+  const basket = b.addLine(b.addLine([], kind), rose);
+  const body = b.toSalePayload(basket, { locationId: 4, payments: [{ method: 'upi', amount: 480 }], clientRef: 'x' });
+  assert.deepStrictEqual(body.items.find((i) => i.material_variant_id), { material_variant_id: 41, quantity: 1 });
+  assert.ok(body.items.find((i) => i.product_id === 1));
+});
+test('compareSaved matches a kind line against the saved kind line', () => {
+  const basket = b.addLine([], kind);
+  const same = b.compareSaved(basket, [{ product_id: null, material_variant_id: 41, product_name: 'Teddy · Brown', quantity: 1 }]);
+  assert.strictEqual(same.same, true);
+  const other = b.compareSaved(basket, [{ product_id: 41, product_name: 'Teddy · Brown', quantity: 1 }]);
+  assert.strictEqual(other.same, false);
+});
+test('refreshPrices prices a kind from its scan answer; gone = unavailable; not loaded = left', () => {
+  const basket = b.addLine(b.addLine([], kind), rose);
+  let r = b.refreshPrices(basket, { 1: { id: 1, selling_price: 30, price_mode: 'fixed' } }, { 41: { variant_id: 41, selling_price: 500, price_mode: 'fixed', options: [], tax_percentage: 5 } });
+  const k = r.basket.find((l) => l.variant_id === 41);
+  assert.strictEqual(k.unit_price, 500); assert.strictEqual(k.tax_rate, 5);
+  assert.deepStrictEqual(r.changes, [{ name: 'Teddy · Brown', price: 500 }]);
+  r = b.refreshPrices(basket, {}, { 41: null });
+  assert.strictEqual(r.basket.find((l) => l.variant_id === 41).unavailable, true);
+  r = b.refreshPrices(basket, {}, {});
+  assert.strictEqual(r.basket.find((l) => l.variant_id === 41).unit_price, 450);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

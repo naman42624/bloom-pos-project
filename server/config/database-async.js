@@ -331,6 +331,7 @@ async function getDb() {
 async function withTransaction(fn) {
   const client = await pool.connect();
   const tx = {
+    inTx: true, // utils/stock-variants.js checks it is inside a real transaction
     prepare(sql) {
       const normalized = normalizeSql(sql);
       return {

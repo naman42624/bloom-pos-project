@@ -655,8 +655,8 @@ class ApiService {
   }
 
   // ─── Product QR ─────────────────────────────────────────
-  getLabels(productIds) {
-    return this.request('/products/labels', { method: 'POST', body: JSON.stringify({ product_ids: productIds }) });
+  getLabels(productIds, variantIds = []) {
+    return this.request('/products/labels', { method: 'POST', body: JSON.stringify({ product_ids: productIds, variant_ids: variantIds }) });
   }
 
   getProductQR(productId, size = 300) {
@@ -666,7 +666,8 @@ class ApiService {
   // locationId (optional): lets the server say whether a one-off tag is already sold here.
   // purpose 'lookup' (Inventory scan): owner/manager may open a switched-off product.
   scanProductQR(payload, locationId, purpose) {
-    const body = { payload };
+    // This app can sell stock kinds, so it asks for them (stock PR 3)
+    const body = { payload, accept_variants: true };
     if (locationId) body.location_id = locationId;
     if (purpose) body.purpose = purpose;
     return this.request('/products/scan', { method: 'POST', body: JSON.stringify(body) });

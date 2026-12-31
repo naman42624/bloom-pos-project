@@ -15,7 +15,7 @@ function loadModule(file) {
 
 const {
   blankLine, isBlankLine, buildScannedLine, mergeScannedLine, parseTypedPrice, productLineFields, readyQtyFor,
-  sheetModeFor,
+  sheetModeFor, buildVariantLine, variantPick,
 } = loadModule(path.join(__dirname, '../src/utils/scanAddLine.js'));
 
 const rose = { id: 7, name: 'Rose', selling_price: 120, tax_percentage: 5, stock: [{ location_id: 4, quantity: 3 }], total_ready_qty: 3 };
@@ -124,7 +124,7 @@ test('one-off already in the order is not added twice', () => {
 test('picker fields match the scanned line fields', () => {
   const listRow = { id: 7, name: 'Rose', selling_price: 120, tax_percentage: 5, ready_qty: 0 };
   const f = productLineFields(listRow, { materials: [] });
-  assert.deepStrictEqual(Object.keys(f).sort(), ['baseMaterial', 'baseProduct', 'fulfill_from_stock', 'materials', 'name', 'price', 'tax_percentage', 'tax_rate'].sort());
+  assert.deepStrictEqual(Object.keys(f).sort(), ['baseMaterial', 'baseProduct', 'baseVariant', 'fulfill_from_stock', 'materials', 'name', 'price', 'tax_percentage', 'tax_rate'].sort());
   assert.strictEqual(f.fulfill_from_stock, false);
   assert.ok(!('materials' in productLineFields(listRow)));
 });
@@ -160,6 +160,45 @@ test('a picked sized product builds the same line as a scanned one', () => {
   assert.strictEqual(line.name, 'Bouquet (Medium)');
   assert.strictEqual(line.price, '650');
   assert.strictEqual(line.scan_price_mode, 'option');
+});
+
+// ── Stock kinds (stock PR 3) ──
+const kindScan = { kind: 'variant', variant_id: 41, material_id: 9, name: 'Teddy · Brown · Medium', selling_price: 450, tax_percentage: 5, label_code: 'ABCDEFGH' };
+test('a kind line carries the kind, the item, its price and GST', () => {
+  const l = buildVariantLine(kindScan);
+  assert.strictEqual(l.name, 'Teddy · Brown · Medium');
+  assert.deepStrictEqual(l.baseVariant, { id: 41, material_id: 9, name: 'Teddy · Brown · Medium' });
+  assert.strictEqual(l.baseMaterial.id, 9);
+  assert.strictEqual(l.baseProduct, null);
+  assert.strictEqual(l.price, '450');
+  assert.strictEqual(l.tax_rate, 5);
+  assert.strictEqual(isBlankLine(l), false);
+});
+test('scanning the same kind again adds 1; a different kind is a new line', () => {
+  let r = mergeScannedLine([blankLine()], buildVariantLine(kindScan));
+  assert.strictEqual(r.result, 'added'); assert.strictEqual(r.items.length, 1);
+  r = mergeScannedLine(r.items, buildVariantLine(kindScan));
+  assert.strictEqual(r.result, 'merged'); assert.strictEqual(r.items[0].quantity, '2');
+  r = mergeScannedLine(r.items, buildVariantLine({ ...kindScan, variant_id: 42, name: 'Teddy · White' }));
+  assert.strictEqual(r.result, 'added'); assert.strictEqual(r.items.length, 2);
+});
+test('a kind never merges into a product line, nor a product into a kind line', () => {
+  const prod = buildScannedLine({ id: 41, name: 'Rose', selling_price: 450 });
+  let r = mergeScannedLine([prod], buildVariantLine(kindScan));
+  assert.strictEqual(r.result, 'added');
+  r = mergeScannedLine([buildVariantLine(kindScan)], prod);
+  assert.strictEqual(r.result, 'added');
+});
+test('picking a product onto a kind line drops the kind', () => {
+  const fields = productLineFields({ id: 3, name: 'Bouquet', selling_price: 900 });
+  assert.strictEqual(fields.baseVariant, null);
+  assert.strictEqual(fields.baseMaterial, null);
+});
+test('a Stock picker row becomes the same shape as a kind scan', () => {
+  const item = { material_id: 9, name: 'Teddy' };
+  assert.deepStrictEqual(variantPick({ item, variant: { id: 41, label: 'Brown', is_default: 0, selling_price: 450 } }),
+    { variant_id: 41, material_id: 9, name: 'Teddy · Brown', selling_price: 450, tax_percentage: null });
+  assert.strictEqual(variantPick({ item, variant: { id: 40, label: 'Standard', is_default: 1, selling_price: 99 } }).name, 'Teddy');
 });
 
 let failed = 0;
