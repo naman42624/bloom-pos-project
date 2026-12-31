@@ -40,7 +40,9 @@ import SavedAsNote from '../components/SavedAsNote';
 import {
   blankLine, bomToLineMaterials, productLineFields, buildScannedLine, mergeScannedLine, isBlankLine, formatRupees,
   sheetModeFor,
+  buildVariantLine, variantPick,
 } from '../utils/scanAddLine';
+import StockPicker from '../components/stock/StockPicker';
 import { requestToForm } from '../utils/orderRequestPrefill';
 
 // Quick sale | Counter order | Phone & online, remembered on this device
@@ -831,10 +833,29 @@ export default function QuickCheckoutScreen({ navigation, route }) {
     setShowScan(true);
   };
 
+  // A stock kind (stock PR 3): one line at the kind's price; the same kind
+  // scanned again adds 1. The server takes it off the kind's count.
+  const addKindLine = (kind) => {
+    const line = buildVariantLine({
+      ...kind,
+      tax_percentage: kind.tax_percentage ?? billSettings.default_rate ?? 0,
+    });
+    const preview = mergeScannedLine(itemsRef.current, line);
+    setItems((prev) => mergeScannedLine(prev, line).items);
+    if (preview.result === 'merged') return `${line.name}: now ${preview.items[preview.index].quantity}`;
+    return `Added ${line.name}, ${formatRupees(line.price)}`;
+  };
+  const [showStockPicker, setShowStockPicker] = useState(false);
+  const pickFromStock = (row) => {
+    setShowStockPicker(false);
+    addKindLine(variantPick(row));
+  };
+
   // Called by ScanAddModal for each accepted item. The scan answer is
   // selling-only, so the full product is loaded for tax and stock, exactly as
   // the picker path has it.
   const handleScanAdd = async ({ product, option, price }) => {
+    if (product && product.kind === 'variant') return addKindLine(product);
     let full;
     try {
       const res = await api.getProduct(product.id);
@@ -1741,6 +1762,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
         hsn_code: resolveItemHsn(item) || null,
         product_id: item.baseProduct?.id || null,
         material_id: item.baseMaterial?.id || null,
+        material_variant_id: item.baseVariant?.id || null,
         product_name: item.name,
         product_sku: item.baseProduct?.sku || item.baseMaterial?.sku || '',
         quantity: parseInt(item.quantity) || 1,
@@ -2614,6 +2636,24 @@ export default function QuickCheckoutScreen({ navigation, route }) {
             </TouchableOpacity>
           </View>
 
+          <TouchableOpacity
+            style={styles.fromGalleryBtn}
+            onPress={() => setShowStockPicker(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Add an item from stock"
+          >
+            <Ionicons name="cube-outline" size={20} color={Colors.primary} />
+            <Text style={styles.fromGalleryText}>From stock</Text>
+          </TouchableOpacity>
+          <StockPicker
+            visible={showStockPicker}
+            sellable
+            title="Add from stock"
+            locationId={scanLocationId}
+            onPick={pickFromStock}
+            onClose={() => setShowStockPicker(false)}
+          />
+
           {canSellGallery(user?.role) && (
             <TouchableOpacity
               style={styles.fromGalleryBtn}
@@ -2699,6 +2739,12 @@ export default function QuickCheckoutScreen({ navigation, route }) {
                     <Ionicons name="gift" size={16} color={Colors.primary} />
                   )}
                   <Text style={styles.baseProductTagText}>Based on: {item.baseProduct.name}</Text>
+                </View>
+              )}
+              {item.baseVariant && (
+                <View style={styles.baseProductTag}>
+                  <Ionicons name="cube-outline" size={16} color={Colors.primary} />
+                  <Text style={styles.baseProductTagText}>From stock: {item.baseVariant.name} — comes off the stock count</Text>
                 </View>
               )}
 
@@ -2809,6 +2855,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
               )}
 
               {/* Materials */}
+              {!item.baseVariant && (
               <View style={styles.materialsSection}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text style={styles.label}>Materials Used</Text>
@@ -2841,6 +2888,7 @@ export default function QuickCheckoutScreen({ navigation, route }) {
                   </View>
                 ))}
               </View>
+              )}
 
               {/* Special Instructions & Image */}
               <View style={[styles.fieldRow, { flexWrap: 'nowrap', alignItems: 'center' }]}>

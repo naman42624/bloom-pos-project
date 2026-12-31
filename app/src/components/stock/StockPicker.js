@@ -23,7 +23,7 @@ export async function noteRecentPick(variantId) {
   } catch { /* recent picks are a nicety */ }
 }
 
-export default function StockPicker({ visible, locationId, title = 'Pick what', onPick, onClose }) {
+export default function StockPicker({ visible, locationId, title = 'Pick what', onPick, onClose, sellable = false }) {
   const [items, setItems] = useState([]);
   const [recent, setRecent] = useState([]);
   const [search, setSearch] = useState('');
@@ -46,7 +46,7 @@ export default function StockPicker({ visible, locationId, title = 'Pick what', 
 
   useEffect(() => { if (visible) { setSearch(''); load(); } }, [visible, locationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const rows = useMemo(() => pickerRows(items, recent, search), [items, recent, search]);
+  const rows = useMemo(() => pickerRows(items, recent, search, { sellable }), [items, recent, search, sellable]);
 
   const pick = (row) => {
     noteRecentPick(row.variant.id);
@@ -89,7 +89,7 @@ export default function StockPicker({ visible, locationId, title = 'Pick what', 
             contentContainerStyle={{ paddingBottom: Spacing.xxl }}
             ListEmptyComponent={(
               <View style={styles.empty}>
-                <Text style={styles.emptyText}>{search ? `Nothing called "${search}". Check the spelling, or add it as a new item on the Stock screen.` : 'No stock items yet. Add one with "New item" on the Stock screen.'}</Text>
+                <Text style={styles.emptyText}>{search ? `Nothing called "${search}". Check the spelling, or add it as a new item on the Stock screen.` : sellable ? 'Nothing to sell from stock yet. On the Stock screen, give an item "Comes off by itself when sold" and a selling price.' : 'No stock items yet. Add one with "New item" on the Stock screen.'}</Text>
               </View>
             )}
             renderItem={({ item: row, index }) => {
@@ -102,6 +102,7 @@ export default function StockPicker({ visible, locationId, title = 'Pick what', 
                   <TouchableOpacity style={styles.row} onPress={() => pick(row)} accessibilityRole="button" accessibilityLabel={`${row.title}, ${fmtQty(row.variant.qty)} in stock`}>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.rowTitle}>{row.title}</Text>
+                      {sellable ? <Text style={styles.price}>{`₹${Number(row.variant.selling_price).toLocaleString('en-IN')}`}</Text> : null}
                       {status ? <StockStatusChip status={status} /> : null}
                     </View>
                     <Text style={styles.qty}>{fmtQty(row.variant.qty)}</Text>
@@ -117,6 +118,7 @@ export default function StockPicker({ visible, locationId, title = 'Pick what', 
 }
 
 const styles = StyleSheet.create({
+  price: { fontSize: FontSize.md, color: Colors.textSecondary, marginTop: 2 },
   wrap: { flex: 1, width: '100%', maxWidth: 800, alignSelf: 'center', backgroundColor: Colors.background, paddingTop: Spacing.lg },
   header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: Spacing.md, marginBottom: Spacing.sm },
   title: { flex: 1, fontSize: FontSize.lg, fontWeight: '700', color: Colors.text },

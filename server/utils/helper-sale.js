@@ -45,6 +45,8 @@ function fail(status, message) {
 
 const toPaise = (n) => Math.round(Number(n) * 100);
 const { computeBill } = require('./gst');
+const { variantForSale, variantLineName, priceOf: priceOfVariant } = require('./variant-sell');
+const { readGstSettings } = require('./gst-settings');
 
 async function readSettings(db, keys) {
   const placeholders = keys.map(() => '?').join(', ');
@@ -138,8 +140,32 @@ async function normalizeHelperSale(db, body, user) {
 
   const lines = [];
   const billLines = [];
+  let defaultRate = null;
   for (const item of items) {
     if (!item || typeof item !== 'object') fail(400, MSG.BAD_ITEMS);
+    if (item.material_variant_id != null && item.material_variant_id !== '') {
+      // A stock kind scanned by its label (stock PR 3): the kind's own price,
+      // the shop's default GST (the rule POST /sales applies to it), never
+      // refused for stock.
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 9999) fail(400, MSG.BAD_ITEMS);
+      let kind;
+      try {
+        kind = await variantForSale(db, item.material_variant_id, { requirePrice: true });
+      } catch (err) {
+        fail(err.status === 404 || err.status === 409 ? 409 : 400, err.status === 404 ? MSG.OFF : err.message);
+      }
+      if (defaultRate == null) defaultRate = (await readGstSettings(db)).defaultRate;
+      const unitPrice = priceOfVariant(kind);
+      billLines.push({ unitPrice, qty, taxRate: defaultRate });
+      lines.push({
+        material_variant_id: kind.id,
+        product_name: variantLineName(kind),
+        quantity: qty,
+        unit_price: unitPrice,
+      });
+      continue;
+    }
     const productId = Number(item.product_id);
     if (item.material_id || !Number.isInteger(productId) || productId <= 0) fail(400, MSG.CUSTOM_ITEM);
     const qty = Number(item.quantity);

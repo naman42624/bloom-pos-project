@@ -4,8 +4,10 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { printHtml } from '../utils/printHelpers';
 import { buildLabelSheetHtml } from '../utils/labelSheetHtml';
+import { pickerRows } from '../utils/stockRules';
 import { Colors, FontSize, Spacing, BorderRadius } from '../constants/theme';
 
 const LAYOUT_CHIPS = [
@@ -21,8 +23,11 @@ const MSG_PRODUCTS = 'You can print up to 200 products at once.';
 const MSG_LABELS = 'That is too many labels for one print. Print in smaller batches.';
 const numOf = (v) => Math.max(1, Math.min(MAX_COUNT, parseInt(v, 10) || 1));
 
+// Products and stock kinds share one list, keyed "p<id>" / "v<id>" (stock PR 3)
 export default function LabelSheetScreen({ route }) {
-  const preselect = route?.params?.productId;
+  const { activeLocation } = useAuth();
+  const locationId = activeLocation?.id || null;
+  const preselect = route?.params?.variantId ? `v${route.params.variantId}` : route?.params?.productId ? `p${route.params.productId}` : null;
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -47,13 +52,19 @@ export default function LabelSheetScreen({ route }) {
         all = all.concat(list);
         if (list.length < 100) break;
       }
-      setProducts(all);
+      // Stock kinds sold as they are (teddies, vases) get labels too
+      let kinds = [];
+      try {
+        const st = locationId ? await api.getStockItems({ sold_as_is: 1, location_id: locationId }) : { data: [] };
+        kinds = pickerRows(st.data || [], [], '').map((r) => ({ key: `v${r.variant.id}`, name: r.title, category: 'Stock' }));
+      } catch (e) { kinds = []; }
+      setProducts([...all.map((p) => ({ key: `p${p.id}`, name: p.name, category: p.category })), ...kinds]);
     } catch (e) {
       setLoadError('Could not load the products. Check the connection and tap Try again.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [locationId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -70,10 +81,10 @@ export default function LabelSheetScreen({ route }) {
 
   // A preselected product that is not in the active list (switched off)
   // cannot be shown alone, so fall back to the full list.
-  const onlyPicked = !showAll && products.some((p) => counts[p.id] !== undefined);
-  const shown = onlyPicked ? products.filter((p) => counts[p.id] !== undefined) : visible;
+  const onlyPicked = !showAll && products.some((p) => counts[p.key] !== undefined);
+  const shown = onlyPicked ? products.filter((p) => counts[p.key] !== undefined) : visible;
 
-  const selectedIds = Object.keys(counts).map(Number);
+  const selectedIds = Object.keys(counts);
   const isCard = layout === 'price_card';
   const sumLabels = (c) => Object.keys(c).reduce((s, id) => s + numOf(c[id]), 0);
   const totalLabels = isCard ? selectedIds.length : sumLabels(counts);
@@ -98,9 +109,9 @@ export default function LabelSheetScreen({ route }) {
     const n = { ...counts };
     let hitCap = false;
     products.filter((p) => p.category === category).forEach((p) => {
-      if (n[p.id] !== undefined) return;
+      if (n[p.key] !== undefined) return;
       if (Object.keys(n).length >= MAX_PRODUCTS) { hitCap = true; return; }
-      n[p.id] = 1;
+      n[p.key] = 1;
     });
     if (!isCard && sumLabels(n) > MAX_LABELS) { setError(MSG_LABELS); return; }
     setCounts(n);
@@ -115,10 +126,12 @@ export default function LabelSheetScreen({ route }) {
     setPrinting(true);
     setError('');
     try {
-      const res = await api.getLabels(selectedIds);
+      const productIds = selectedIds.filter((k) => k[0] === 'p').map((k) => Number(k.slice(1)));
+      const variantIds = selectedIds.filter((k) => k[0] === 'v').map((k) => Number(k.slice(1)));
+      const res = await api.getLabels(productIds, variantIds);
       const rows = res.data || [];
       if (!rows.length) { setError('None of these products could be found. Refresh and try again.'); return; }
-      const items = rows.map((r) => ({ ...r, count: numOf(counts[r.product_id]) }));
+      const items = rows.map((r) => ({ ...r, count: numOf(counts[r.variant_id ? `v${r.variant_id}` : `p${r.product_id}`]) }));
       const html = buildLabelSheetHtml({ layout, items, showPrice, date: new Date() });
       await printHtml(html, 'Labels');
     } catch (e) {
@@ -146,7 +159,7 @@ export default function LabelSheetScreen({ route }) {
     <View style={styles.container}>
       <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
         <View style={styles.column}>
-          <Text style={styles.heading}>{onlyPicked ? '1. How many labels?' : '1. Pick the products'}</Text>
+          <Text style={styles.heading}>{onlyPicked ? '1. How many labels?' : '1. Pick what to label'}</Text>
           {!onlyPicked && <>
           <TextInput
             style={styles.input}
@@ -175,27 +188,27 @@ export default function LabelSheetScreen({ route }) {
 
           {shown.length === 0 && <Text style={styles.msg}>No products match.</Text>}
           {shown.map((p) => {
-            const on = counts[p.id] !== undefined;
+            const on = counts[p.key] !== undefined;
             return (
-              <View key={p.id} style={[styles.row, on && styles.rowOn]}>
-                <TouchableOpacity style={styles.rowMain} onPress={() => toggle(p.id)} accessibilityRole="checkbox" accessibilityState={{ checked: on }}>
+              <View key={p.key} style={[styles.row, on && styles.rowOn]}>
+                <TouchableOpacity style={styles.rowMain} onPress={() => toggle(p.key)} accessibilityRole="checkbox" accessibilityState={{ checked: on }}>
                   <View style={[styles.box, on && styles.boxOn]}>{on && <Text style={styles.tick}>{'✓'}</Text>}</View>
                   <Text style={styles.rowName} numberOfLines={2}>{p.name}</Text>
                 </TouchableOpacity>
                 {on && (
                   !isCard && <View style={styles.stepper}>
-                    <TouchableOpacity style={styles.stepBtn} onPress={() => step(p.id, -1)} accessibilityLabel="Fewer labels"><Text style={styles.stepText}>-</Text></TouchableOpacity>
+                    <TouchableOpacity style={styles.stepBtn} onPress={() => step(p.key, -1)} accessibilityLabel="Fewer labels"><Text style={styles.stepText}>-</Text></TouchableOpacity>
                     <TextInput
                       style={styles.countInput}
-                      value={String(counts[p.id])}
-                      onChangeText={(t) => typeCount(p.id, t)}
-                      onBlur={() => fixCount(p.id)}
+                      value={String(counts[p.key])}
+                      onChangeText={(t) => typeCount(p.key, t)}
+                      onBlur={() => fixCount(p.key)}
                       keyboardType="number-pad"
                       maxLength={2}
                       selectTextOnFocus
                       accessibilityLabel="Number of labels"
                     />
-                    <TouchableOpacity style={styles.stepBtn} onPress={() => step(p.id, 1)} accessibilityLabel="More labels"><Text style={styles.stepText}>+</Text></TouchableOpacity>
+                    <TouchableOpacity style={styles.stepBtn} onPress={() => step(p.key, 1)} accessibilityLabel="More labels"><Text style={styles.stepText}>+</Text></TouchableOpacity>
                   </View>
                 )}
               </View>

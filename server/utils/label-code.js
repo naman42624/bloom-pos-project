@@ -23,9 +23,12 @@ async function ensureLabelCode(db, productId, gen = generateLabelCode) {
     const row = await db.prepare('SELECT label_code FROM products WHERE id = ?').get(productId);
     if (!row) throw new Error('Product not found');
     if (row.label_code) return row.label_code;
+    const code = gen();
+    // One code space with stock kinds (utils/variant-sell.js)
+    if (await db.prepare('SELECT 1 AS ok FROM material_variants WHERE label_code = ?').get(code)) continue;
     try {
       await db.prepare('UPDATE products SET label_code = ? WHERE id = ? AND label_code IS NULL')
-        .run(gen(), productId);
+        .run(code, productId);
     } catch (err) {
       // database-async rethrows a plain Error, so .code is lost: match the message too
       if (err && (err.code === '23505' || /duplicate key|idx_products_label_code/i.test(err.message || ''))) continue;

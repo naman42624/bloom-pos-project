@@ -59,12 +59,18 @@ function showInPicker(item, v) {
 
 // Picker rows: recent picks first (in that order), then by item name, with
 // Standard before an item's kinds. search matches item or kind, any case.
-export function pickerRows(items, recentIds = [], search = '') {
+// sellable: checkout's "From stock" — only sold-as-is items' kinds that
+// have a selling price (stock PR 3)
+export const isSellableKind = (item, v) => Number(item && item.sold_as_is) === 1
+  && v && v.selling_price != null && v.selling_price !== '' && v.is_active !== 0;
+
+export function pickerRows(items, recentIds = [], search = '', { sellable = false } = {}) {
   const q = String(search || '').trim().toLowerCase();
   const all = [];
   for (const item of items || []) {
     for (const v of item.variants || []) {
       if (!showInPicker(item, v)) continue;
+      if (sellable && !isSellableKind(item, v)) continue;
       const title = variantName(item, v);
       if (q && !title.toLowerCase().includes(q)) continue;
       all.push({ item, variant: v, title });
@@ -109,8 +115,8 @@ export function diffWords(diff) {
 
 // One history row in words. Older rows store the amount without a sign, so
 // the sign comes from the kind of movement; a by-hand change has none.
-const IN_TYPES = { arrived: 'Came in', purchase: 'Came in (purchase order)', transfer_in: 'Came from another shop', return: 'Given back' };
-const OUT_TYPES = { usage: 'Sold or used', sale: 'Sold', transfer_out: 'Sent to another shop', wastage: 'Thrown away', thrown_away: 'Thrown away' };
+const IN_TYPES = { arrived: 'Came in', purchase: 'Came in (purchase order)', transfer_in: 'Came from another shop', return: 'Given back (sale undone)' };
+const OUT_TYPES = { usage: 'Sold or used', sale: 'Sold', sold: 'Sold', transfer_out: 'Sent to another shop', wastage: 'Thrown away', thrown_away: 'Thrown away' };
 export function historyLine(t) {
   const q = Math.abs(Number(t && t.quantity) || 0);
   const type = (t && t.type) || '';

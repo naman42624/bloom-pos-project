@@ -6,6 +6,7 @@ const express = require('express');
 const router = express.Router();
 const { getDb: getAsyncDb } = require('../config/database-async');
 const { ALPHABET, CODE_LENGTH } = require('../utils/label-code');
+const { loadVariantByCode, variantLineName, isOn, priceOf, variantInStock } = require('../utils/variant-sell');
 
 // Own in-memory per-IP fixed-window limiter (same shape as routes/track.js,
 // deliberately not sharing state with it).
@@ -43,7 +44,25 @@ router.get('/:code', async (req, res, next) => {
       FROM products
       WHERE label_code = ? AND is_active = 1
     `).get(code);
-    if (!p) return res.status(404).json({ success: false, message: NOT_FOUND });
+    if (!p) {
+      // A stock kind's label (stock PR 3): name, price, yes/no — never a count or cost
+      const kind = await loadVariantByCode(db, code);
+      if (!kind || !isOn(kind)) return res.status(404).json({ success: false, message: NOT_FOUND });
+      const shopRow = await db.prepare("SELECT value FROM settings WHERE key = 'shop_name'").get();
+      return res.json({
+        success: true,
+        data: {
+          shop_name: (shopRow && shopRow.value) || 'Our shop',
+          name: variantLineName(kind),
+          image_url: kind.image_url || null,
+          price: priceOf(kind),
+          price_mode: 'fixed',
+          price_hint: null,
+          options: [],
+          available: await variantInStock(db, kind),
+        },
+      });
+    }
 
     const opts = await db.prepare(`
       SELECT label, price FROM product_options

@@ -9,6 +9,7 @@ export const blankLine = () => ({
   tax_rate: null,
   tax_percentage: null,
   baseMaterial: null,
+  baseVariant: null, // a stock kind sold as it is (stock PR 3)
   materials: [],
   price: '',
   quantity: '1',
@@ -22,6 +23,7 @@ export const blankLine = () => ({
 export const isBlankLine = (line) => !!line
   && !String(line.name || '').trim()
   && !line.baseProduct
+  && !line.baseVariant
   && !String(line.price ?? '').trim()
   && ['', '1'].includes(String(line.quantity ?? '').trim());
 
@@ -60,6 +62,7 @@ export const productLineFields = (product, { materials = null, locationId = null
     tax_rate: product.tax_percentage ?? null,
     tax_percentage: product.tax_percentage ?? null,
     baseMaterial: null,
+    baseVariant: null, // picking a product onto a stock line replaces the kind
     price: String(product.selling_price || 0),
     fulfill_from_stock: readyQtyFor(product, locationId) > 0,
   };
@@ -87,7 +90,36 @@ export const buildScannedLine = (product, { option = null, price = null, materia
   return line;
 };
 
+// A line for a stock kind (stock PR 3), from a scan answer
+// ({ variant_id, material_id, name, selling_price, tax_percentage }) or from
+// the Stock picker ({ item, variant } via variantPick). Sold at the kind's
+// price; the server takes it off the kind's count.
+export const buildVariantLine = (kind) => ({
+  ...blankLine(),
+  name: kind.name,
+  baseVariant: { id: kind.variant_id, material_id: kind.material_id, name: kind.name },
+  baseMaterial: { id: kind.material_id, name: kind.name },
+  tax_rate: kind.tax_percentage ?? null,
+  tax_percentage: kind.tax_percentage ?? null,
+  price: String(Number(kind.selling_price) || 0),
+  scan_price_mode: 'fixed',
+  is_one_off: 0,
+});
+
+// The Stock picker's row → the same shape a kind scan answers with
+export const variantPick = ({ item, variant }) => ({
+  variant_id: variant.id,
+  material_id: item.material_id,
+  name: !variant || variant.is_default ? item.name : `${item.name} · ${variant.label}`,
+  selling_price: variant.selling_price,
+  tax_percentage: null,
+});
+
 const sameScannedThing = (a, b) => {
+  if (a && b && (a.baseVariant || b.baseVariant)) {
+    return !!a.baseVariant && !!b.baseVariant && Number(a.baseVariant.id) === Number(b.baseVariant.id)
+      && Number(a.price) === Number(b.price);
+  }
   if (!a || !b || !a.baseProduct || !b.baseProduct) return false;
   if (Number(a.baseProduct.id) !== Number(b.baseProduct.id)) return false;
   const aOpt = a.option_id ?? null;
@@ -110,7 +142,7 @@ const sameScannedThing = (a, b) => {
 // Returns { items, result: 'merged' | 'added' | 'already_in_order', index }.
 export const mergeScannedLine = (items, line) => {
   const list = Array.isArray(items) ? items : [];
-  if (line.is_one_off === 1) {
+  if (line.is_one_off === 1 && line.baseProduct) {
     const at = list.findIndex((it) => it.baseProduct && Number(it.baseProduct.id) === Number(line.baseProduct.id));
     if (at !== -1) return { items: list, result: 'already_in_order', index: at };
   }
